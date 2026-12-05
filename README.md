@@ -120,6 +120,10 @@ Settings:
 - **Corners**: the shape of cards and controls.
 - **Panel size**: width 380 to 900 px (450 by default) and height (Auto, or
   360 to 1000 px), also set by dragging the panel's corner; **Reset size**.
+  From 680 px wide the pages use two columns: the Map beside the agent card
+  (or what runs now and what finished today), cards side by side, taller
+  timelines with titles, and on Stats summary cards and, for 30 days or All,
+  a 30-day chart.
 - **Topics**: every topic of the tasks kept, each with a **Recorded** switch.
   Switched off, a topic gets no new entries (also not a task that started
   before you switched it off). A topic that is off and still has kept tasks

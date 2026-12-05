@@ -1160,6 +1160,62 @@ Panel {
     }
   }
 
+  // Settings → Keep history (config.json retention_days, written by monitor.py).
+  // A component because it sits in the left column when narrow (old order) and in
+  // the right one when wide.
+  component KeepHistorySection: Column {
+    spacing: Style.space(4)
+    Row {
+      spacing: Style.space(10)
+      Text {
+        id: keepLabel
+        anchors.verticalCenter: parent.verticalCenter
+        width: root.settingsLabelWidth
+        textFormat: Text.PlainText
+        text: root.t("keepHistory")
+        wrapMode: Text.WordWrap
+        color: root.dim
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+      }
+      CompactDropdown {
+        id: keepPicker
+        anchors.verticalCenter: parent.verticalCenter
+        width: fitWidth
+        fontSize: Style.font.caption
+        rowHeight: keepLabel.implicitHeight + Style.space(6)
+        popupRowHeight: keepLabel.implicitHeight + Style.space(8)
+        controlRadius: root.corners.control
+        popupRadius: root.corners.radius
+        showLabel: false
+        fontFamily: root.font
+        options: [
+          { value: "30", label: root.tn("keepDays", 30) },
+          { value: "90", label: root.tn("keepDays", 90) },
+          { value: "365", label: root.tn("keepDays", 365) },
+          { value: "forever", label: root.t("keepForever") }
+        ]
+        value: root.retentionValue
+        onChanged: function(picked) {
+          root.setRetention(picked)
+          keepPicker.value = Qt.binding(function() { return root.retentionValue })
+        }
+      }
+    }
+    Caption {
+      x: root.settingsLabelWidth + Style.space(10)
+      width: parent.width - x
+      text: root.t("keepHint")
+    }
+    Caption {
+      visible: !!root.settingsInfo.problem
+      x: root.settingsLabelWidth + Style.space(10)
+      width: parent.width - x
+      text: root.settingsInfo.problem || ""
+      color: Commons.Color.urgent
+    }
+  }
+
   // A running or paused work with its live clock (Today, and the Map overview).
   component LiveCard: Rectangle {
     id: liveCard
@@ -1434,39 +1490,53 @@ Panel {
 
             SubHeader { title: root.t("help"); onBack: root.helpOpen = false }
 
-            HelpSection { title: root.t("helpWhatTitle"); lines: [root.t("helpWhat1"), root.t("helpWhat2")] }
-            HelpSection {
-              title: root.t("helpStartTitle")
-              numbered: true
-              lines: [root.t("helpStart1"), root.t("helpStart2"), root.t("helpStart3")]
-            }
-            HelpSection {
-              title: root.t("helpRecordTitle")
-              lines: [root.t("helpRecordYes"), root.t("helpRecordNo"), root.t("helpRecordSecrets"),
-                      root.t("helpRecordWhere", [root.dataFolder]), root.t("helpRecordKeep"),
-                      root.t("helpTopics")]
-            }
-            HelpSection {
-              title: root.t("helpNumbersTitle")
-              lines: [root.t("helpNumbers1"), root.t("helpNumbers2"), root.t("helpNumbers3"), root.t("helpNumbers4")]
-            }
-            HelpSection {
-              title: root.t("helpReadTitle")
-              lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats"), root.t("helpKeys"),
-                      root.t("helpResize")]
-            }
-            HelpSection {
-              title: root.t("helpOffTitle")
-              lines: [root.t("helpOff1"), root.t("helpOff2"), root.t("helpOff3")]
-            }
-            HelpSection {
-              title: root.t("helpTroubleTitle")
-              lines: [root.t("helpTrouble1"), root.t("helpTrouble2"), root.t("helpTrouble3"),
-                      root.t("helpTrouble4"), root.t("helpTrouble5")]
-            }
-            HelpSection {
-              title: root.t("helpManualTitle")
-              lines: [root.t("helpManual1"), root.t("helpManual2")]
+            // Wide: two columns of sections (the narrow order read left, then right).
+            Grid {
+              columns: root.wide ? 2 : 1
+              columnSpacing: root.colGap * 2
+              rowSpacing: Style.space(14)
+              Column {
+                width: root.wide ? Math.max(0, Math.floor((root.pageWidth - root.colGap * 2) / 2)) : root.pageWidth
+                spacing: Style.space(14)
+                HelpSection { title: root.t("helpWhatTitle"); lines: [root.t("helpWhat1"), root.t("helpWhat2")] }
+                HelpSection {
+                  title: root.t("helpStartTitle")
+                  numbered: true
+                  lines: [root.t("helpStart1"), root.t("helpStart2"), root.t("helpStart3")]
+                }
+                HelpSection {
+                  title: root.t("helpRecordTitle")
+                  lines: [root.t("helpRecordYes"), root.t("helpRecordNo"), root.t("helpRecordSecrets"),
+                          root.t("helpRecordWhere", [root.dataFolder]), root.t("helpRecordKeep"),
+                          root.t("helpTopics")]
+                }
+                HelpSection {
+                  title: root.t("helpNumbersTitle")
+                  lines: [root.t("helpNumbers1"), root.t("helpNumbers2"), root.t("helpNumbers3"), root.t("helpNumbers4")]
+                }
+              }
+              Column {
+                width: root.wide ? Math.max(0, Math.floor((root.pageWidth - root.colGap * 2) / 2)) : root.pageWidth
+                spacing: Style.space(14)
+                HelpSection {
+                  title: root.t("helpReadTitle")
+                  lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats"), root.t("helpKeys"),
+                          root.t("helpResize")]
+                }
+                HelpSection {
+                  title: root.t("helpOffTitle")
+                  lines: [root.t("helpOff1"), root.t("helpOff2"), root.t("helpOff3")]
+                }
+                HelpSection {
+                  title: root.t("helpTroubleTitle")
+                  lines: [root.t("helpTrouble1"), root.t("helpTrouble2"), root.t("helpTrouble3"),
+                          root.t("helpTrouble4"), root.t("helpTrouble5")]
+                }
+                HelpSection {
+                  title: root.t("helpManualTitle")
+                  lines: [root.t("helpManual1"), root.t("helpManual2")]
+                }
+              }
             }
 
             MorePlugins {
@@ -1491,426 +1561,392 @@ Panel {
 
             SubHeader { title: root.t("settings"); onBack: { root.settingsOpen = false; root.confirmClear = false } }
 
-            Row {
-              spacing: Style.space(10)
-              Text {
-                id: languageLabel
-                anchors.verticalCenter: parent.verticalCenter
-                width: root.settingsLabelWidth
-                textFormat: Text.PlainText
-                text: root.t("language")
-                wrapMode: Text.WordWrap
-                color: root.dim
-                font.family: root.font
-                font.pixelSize: Style.font.caption
-              }
-              CompactDropdown {
-                id: languagePicker
-                anchors.verticalCenter: parent.verticalCenter
-                width: fitWidth
-                fontSize: Style.font.caption
-                rowHeight: languageLabel.implicitHeight + Style.space(6)
-                popupRowHeight: languageLabel.implicitHeight + Style.space(8)
-                controlRadius: root.corners.control
-                popupRadius: root.corners.radius
-                showLabel: false
-                fontFamily: root.font
-                options: [{ value: "auto", label: root.t("systemLanguage", [I18n.languageName(root.systemLang)]) }]
-                  .concat(I18n.LANGUAGES.map(function(l) { return { value: l.code, label: l.name } }))
-                value: root.languageSetting
-                // Picking cuts the value binding inside the dropdown; restore it.
-                onChanged: function(picked) {
-                  if (root.hostWidget) root.hostWidget.setLanguage(picked)
-                  languagePicker.value = Qt.binding(function() { return root.languageSetting })
-                }
-              }
-            }
-
-            // How long finished works are kept (config.json retention_days, written by monitor.py).
-            Column {
-              width: parent.width
-              spacing: Style.space(4)
-              Row {
-                spacing: Style.space(10)
-                Text {
-                  id: keepLabel
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: root.settingsLabelWidth
-                  textFormat: Text.PlainText
-                  text: root.t("keepHistory")
-                  wrapMode: Text.WordWrap
-                  color: root.dim
-                  font.family: root.font
-                  font.pixelSize: Style.font.caption
-                }
-                CompactDropdown {
-                  id: keepPicker
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: fitWidth
-                  fontSize: Style.font.caption
-                  rowHeight: keepLabel.implicitHeight + Style.space(6)
-                  popupRowHeight: keepLabel.implicitHeight + Style.space(8)
-                  controlRadius: root.corners.control
-                  popupRadius: root.corners.radius
-                  showLabel: false
-                  fontFamily: root.font
-                  options: [
-                    { value: "30", label: root.tn("keepDays", 30) },
-                    { value: "90", label: root.tn("keepDays", 90) },
-                    { value: "365", label: root.tn("keepDays", 365) },
-                    { value: "forever", label: root.t("keepForever") }
-                  ]
-                  value: root.retentionValue
-                  onChanged: function(picked) {
-                    root.setRetention(picked)
-                    keepPicker.value = Qt.binding(function() { return root.retentionValue })
-                  }
-                }
-              }
-              Caption {
-                x: root.settingsLabelWidth + Style.space(10)
-                width: parent.width - x
-                text: root.t("keepHint")
-              }
-              Caption {
-                visible: !!root.settingsInfo.problem
-                x: root.settingsLabelWidth + Style.space(10)
-                width: parent.width - x
-                text: root.settingsInfo.problem || ""
-                color: Commons.Color.urgent
-              }
-            }
-
-            // Corners of the cards and controls; "Like windows" is Hyprland's rounding.
-            Column {
-              width: parent.width
-              spacing: Style.space(4)
-              Row {
-                spacing: Style.space(10)
-                Text {
-                  id: cornersLabel
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: root.settingsLabelWidth
-                  textFormat: Text.PlainText
-                  text: root.t("corners")
-                  wrapMode: Text.WordWrap
-                  color: root.dim
-                  font.family: root.font
-                  font.pixelSize: Style.font.caption
-                }
-                CompactDropdown {
-                  id: cornersPicker
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: fitWidth
-                  fontSize: Style.font.caption
-                  rowHeight: cornersLabel.implicitHeight + Style.space(6)
-                  popupRowHeight: cornersLabel.implicitHeight + Style.space(8)
-                  controlRadius: root.corners.control
-                  popupRadius: root.corners.radius
-                  showLabel: false
-                  fontFamily: root.font
-                  options: Corners.options(root.t, Style.cornerRadius)
-                  value: root.cornersSetting
-                  onChanged: function(picked) {
-                    if (root.hostWidget) root.hostWidget.setCorners(picked)
-                    cornersPicker.value = Qt.binding(function() { return root.cornersSetting })
-                  }
-                }
-              }
-              Caption {
-                x: root.settingsLabelWidth + Style.space(10)
-                width: parent.width - x
-                text: root.t("cornersHint")
-              }
-            }
-
-            // Panel size (also set by dragging the panel's corner grip), in the
-            // widget's shell.json entry; Reset size goes back to 450 px and auto height.
-            Column {
-              width: parent.width
-              spacing: Style.space(4)
-              Row {
-                id: sizeRow
-                width: parent.width
-                spacing: Style.space(10)
-                Text {
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: root.settingsLabelWidth
-                  textFormat: Text.PlainText
-                  text: root.t("panelSize")
-                  wrapMode: Text.WordWrap
-                  color: root.dim
-                  font.family: root.font
-                  font.pixelSize: Style.font.caption
-                }
-                Flow {
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: sizeRow.width - root.settingsLabelWidth - sizeRow.spacing
+            // Wide: appearance left (language, corners, size), history and data right
+            // (keep history, topics, clear all). Narrow keeps the old order, so Keep
+            // history shows in the left column there.
+            Grid {
+              columns: root.wide ? 2 : 1
+              columnSpacing: root.colGap * 2
+              rowSpacing: Style.space(12)
+              Column {
+                width: root.wide ? Math.max(0, Math.floor((root.pageWidth - root.colGap * 2) / 2)) : root.pageWidth
+                spacing: Style.space(12)
+                Row {
                   spacing: Style.space(10)
-                  Row {
-                    spacing: Style.space(4)
-                    Text {
-                      anchors.verticalCenter: parent.verticalCenter
-                      textFormat: Text.PlainText
-                      text: root.t("panelWidth")
-                      color: root.dim
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                    }
-                    Button {
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: "\u2212"
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(6)
-                      verticalPadding: Style.space(2)
-                      enabled: root.panelWidthSetting > root.panelWidthMin
-                      onClicked: if (root.hostWidget) root.hostWidget.setPanelWidth(root.panelWidthSetting - 30)
-                    }
-                    Text {
-                      anchors.verticalCenter: parent.verticalCenter
-                      textFormat: Text.PlainText
-                      text: root.panelWidthSetting + " px"
-                      color: root.fg
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                    }
-                    Button {
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: "+"
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(6)
-                      verticalPadding: Style.space(2)
-                      enabled: root.panelWidthSetting < root.panelWidthMax
-                      onClicked: if (root.hostWidget) root.hostWidget.setPanelWidth(root.panelWidthSetting + 30)
-                    }
+                  Text {
+                    id: languageLabel
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: root.settingsLabelWidth
+                    textFormat: Text.PlainText
+                    text: root.t("language")
+                    wrapMode: Text.WordWrap
+                    color: root.dim
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
                   }
-                  Row {
-                    spacing: Style.space(4)
-                    Text {
-                      anchors.verticalCenter: parent.verticalCenter
-                      textFormat: Text.PlainText
-                      text: root.t("panelHeight")
-                      color: root.dim
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                    }
-                    // − steps down to the minimum, then to Auto; + from Auto starts at 600 px.
-                    Button {
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: "\u2212"
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(6)
-                      verticalPadding: Style.space(2)
-                      enabled: root.panelHeightSetting > 0
-                      onClicked: {
-                        if (!root.hostWidget) return
-                        var h = root.panelHeightSetting
-                        root.hostWidget.setPanelHeight(h <= root.panelHeightMin ? 0 : Math.max(root.panelHeightMin, h - 40))
-                      }
-                    }
-                    Text {
-                      anchors.verticalCenter: parent.verticalCenter
-                      textFormat: Text.PlainText
-                      text: root.panelHeightSetting > 0 ? root.panelHeightSetting + " px" : root.t("panelHeightAuto")
-                      color: root.fg
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                    }
-                    Button {
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: "+"
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      fontSize: Style.font.caption
-                      horizontalPadding: Style.space(6)
-                      verticalPadding: Style.space(2)
-                      enabled: root.panelHeightSetting < root.panelHeightMax
-                      onClicked: {
-                        if (!root.hostWidget) return
-                        var h = root.panelHeightSetting
-                        root.hostWidget.setPanelHeight(h === 0 ? 600 : h + 40)
-                      }
-                    }
-                  }
-                  Button {
-                    text: root.t("resetSize")
-                    iconText: "\u{F0450}"
-                    bordered: true
-                    radius: root.corners.control
-                    foreground: root.fg
-                    fontFamily: root.font
+                  CompactDropdown {
+                    id: languagePicker
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: fitWidth
                     fontSize: Style.font.caption
-                    iconSize: Style.font.caption
-                    enabled: root.panelWidthSetting !== root.panelWidthDefault || root.panelHeightSetting !== 0
-                    onClicked: if (root.hostWidget) root.hostWidget.resetPanelGeometry()
+                    rowHeight: languageLabel.implicitHeight + Style.space(6)
+                    popupRowHeight: languageLabel.implicitHeight + Style.space(8)
+                    controlRadius: root.corners.control
+                    popupRadius: root.corners.radius
+                    showLabel: false
+                    fontFamily: root.font
+                    options: [{ value: "auto", label: root.t("systemLanguage", [I18n.languageName(root.systemLang)]) }]
+                      .concat(I18n.LANGUAGES.map(function(l) { return { value: l.code, label: l.name } }))
+                    value: root.languageSetting
+                    // Picking cuts the value binding inside the dropdown; restore it.
+                    onChanged: function(picked) {
+                      if (root.hostWidget) root.hostWidget.setLanguage(picked)
+                      languagePicker.value = Qt.binding(function() { return root.languageSetting })
+                    }
                   }
                 }
-              }
-              Caption {
-                x: root.settingsLabelWidth + Style.space(10)
-                width: parent.width - x
-                text: root.t("panelSizeHint")
-              }
-            }
 
-            // Topics: switch a topic off and AI Monitor stores nothing for it (config.json
-            // muted_topics, written by monitor.py). Rows = the topics of the works kept plus
-            // the muted ones; no free text field. A muted topic with kept tasks offers to
-            // delete them, asking twice like Clear all history.
-            Column {
-              width: parent.width
-              spacing: Style.space(6)
-              Row {
-                spacing: Style.space(10)
-                Text {
-                  width: root.settingsLabelWidth
-                  textFormat: Text.PlainText
-                  text: root.t("topicsTitle")
-                  wrapMode: Text.WordWrap
-                  color: root.dim
-                  font.family: root.font
-                  font.pixelSize: Style.font.caption
-                }
-                Caption {
-                  width: settingsPage.width - root.settingsLabelWidth - Style.space(10)
-                  text: root.t("topicsHint")
-                }
-              }
-              Caption {
-                visible: root.topicsInfo.length === 0
-                x: root.settingsLabelWidth + Style.space(10)
-                width: settingsPage.width - x
-                text: root.t("topicsEmpty")
-              }
-              Repeater {
-                model: root.topicsInfo
+                KeepHistorySection { visible: !root.wide; width: parent.width }
+
+                // Corners of the cards and controls; "Like windows" is Hyprland's rounding.
                 Column {
-                  id: topicRow
-                  required property var modelData
-                  readonly property bool confirming: root.topicConfirmKey === topicRow.modelData.key
-                  x: root.settingsLabelWidth + Style.space(10)
-                  width: settingsPage.width - root.settingsLabelWidth - Style.space(10)
+                  width: parent.width
                   spacing: Style.space(4)
-                  Item {
-                    width: topicRow.width
-                    height: Math.max(topicSwitch.implicitHeight, topicName.implicitHeight)
+                  Row {
+                    spacing: Style.space(10)
                     Text {
-                      id: topicName
-                      anchors.left: parent.left
-                      anchors.right: topicState.left
-                      anchors.rightMargin: Style.space(8)
+                      id: cornersLabel
                       anchors.verticalCenter: parent.verticalCenter
+                      width: root.settingsLabelWidth
                       textFormat: Text.PlainText
-                      elide: Text.ElideRight
-                      text: topicRow.modelData.works > 0
-                        ? topicRow.modelData.topic + " · " + root.tn("worksN", topicRow.modelData.works)
-                        : topicRow.modelData.topic
-                      color: topicRow.modelData.muted ? root.dim : root.fg
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                    }
-                    Text {
-                      id: topicState
-                      anchors.right: topicSwitch.left
-                      anchors.rightMargin: Style.space(6)
-                      anchors.verticalCenter: parent.verticalCenter
-                      textFormat: Text.PlainText
-                      text: topicRow.modelData.muted ? root.t("topicNotRecorded") : root.t("topicRecorded")
+                      text: root.t("corners")
+                      wrapMode: Text.WordWrap
                       color: root.dim
                       font.family: root.font
                       font.pixelSize: Style.font.caption
                     }
-                    ToggleSwitch {
-                      id: topicSwitch
-                      anchors.right: parent.right
+                    CompactDropdown {
+                      id: cornersPicker
                       anchors.verticalCenter: parent.verticalCenter
-                      cursorRing: false
-                      rounded: root.corners.pill > 0
-                      foreground: root.fg
-                      checked: !topicRow.modelData.muted
-                      busy: root.topicBusyKey !== ""
-                      onToggled: root.setTopicRecorded(topicRow.modelData, topicRow.modelData.muted)
+                      width: fitWidth
+                      fontSize: Style.font.caption
+                      rowHeight: cornersLabel.implicitHeight + Style.space(6)
+                      popupRowHeight: cornersLabel.implicitHeight + Style.space(8)
+                      controlRadius: root.corners.control
+                      popupRadius: root.corners.radius
+                      showLabel: false
+                      fontFamily: root.font
+                      options: Corners.options(root.t, Style.cornerRadius)
+                      value: root.cornersSetting
+                      onChanged: function(picked) {
+                        if (root.hostWidget) root.hostWidget.setCorners(picked)
+                        cornersPicker.value = Qt.binding(function() { return root.cornersSetting })
+                      }
                     }
-                  }
-                  Button {
-                    visible: topicRow.modelData.muted && topicRow.modelData.works > 0
-                    text: topicRow.confirming ? root.tn("topicDeleteReally", topicRow.modelData.works)
-                      : root.tn("topicDeleteN", topicRow.modelData.works)
-                    iconText: "\u{F0A7A}"
-                    bordered: true
-                    radius: root.corners.control
-                    foreground: topicRow.confirming ? Commons.Color.urgent : root.fg
-                    fontFamily: root.font
-                    fontSize: Style.font.caption
-                    iconSize: Style.font.caption
-                    onClicked: root.deleteTopicTasks(topicRow.modelData)
                   }
                   Caption {
-                    visible: topicRow.confirming
-                    width: topicRow.width
-                    text: root.t("topicDeleteHint")
-                    color: Commons.Color.urgent
+                    x: root.settingsLabelWidth + Style.space(10)
+                    width: parent.width - x
+                    text: root.t("cornersHint")
+                  }
+                }
+
+                // Panel size (also set by dragging the panel's corner grip), in the
+                // widget's shell.json entry; Reset size goes back to 450 px and auto height.
+                Column {
+                  width: parent.width
+                  spacing: Style.space(4)
+                  Row {
+                    id: sizeRow
+                    width: parent.width
+                    spacing: Style.space(10)
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: root.settingsLabelWidth
+                      textFormat: Text.PlainText
+                      text: root.t("panelSize")
+                      wrapMode: Text.WordWrap
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Flow {
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: sizeRow.width - root.settingsLabelWidth - sizeRow.spacing
+                      spacing: Style.space(10)
+                      Row {
+                        spacing: Style.space(4)
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: root.t("panelWidth")
+                          color: root.dim
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        Button {
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: "\u2212"
+                          bordered: true
+                          radius: root.corners.control
+                          foreground: root.fg
+                          fontFamily: root.font
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(6)
+                          verticalPadding: Style.space(2)
+                          enabled: root.panelWidthSetting > root.panelWidthMin
+                          onClicked: if (root.hostWidget) root.hostWidget.setPanelWidth(root.panelWidthSetting - 30)
+                        }
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: root.panelWidthSetting + " px"
+                          color: root.fg
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        Button {
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: "+"
+                          bordered: true
+                          radius: root.corners.control
+                          foreground: root.fg
+                          fontFamily: root.font
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(6)
+                          verticalPadding: Style.space(2)
+                          enabled: root.panelWidthSetting < root.panelWidthMax
+                          onClicked: if (root.hostWidget) root.hostWidget.setPanelWidth(root.panelWidthSetting + 30)
+                        }
+                      }
+                      Row {
+                        spacing: Style.space(4)
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: root.t("panelHeight")
+                          color: root.dim
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        // − steps down to the minimum, then to Auto; + from Auto starts at 600 px.
+                        Button {
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: "\u2212"
+                          bordered: true
+                          radius: root.corners.control
+                          foreground: root.fg
+                          fontFamily: root.font
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(6)
+                          verticalPadding: Style.space(2)
+                          enabled: root.panelHeightSetting > 0
+                          onClicked: {
+                            if (!root.hostWidget) return
+                            var h = root.panelHeightSetting
+                            root.hostWidget.setPanelHeight(h <= root.panelHeightMin ? 0 : Math.max(root.panelHeightMin, h - 40))
+                          }
+                        }
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: root.panelHeightSetting > 0 ? root.panelHeightSetting + " px" : root.t("panelHeightAuto")
+                          color: root.fg
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        Button {
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: "+"
+                          bordered: true
+                          radius: root.corners.control
+                          foreground: root.fg
+                          fontFamily: root.font
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(6)
+                          verticalPadding: Style.space(2)
+                          enabled: root.panelHeightSetting < root.panelHeightMax
+                          onClicked: {
+                            if (!root.hostWidget) return
+                            var h = root.panelHeightSetting
+                            root.hostWidget.setPanelHeight(h === 0 ? 600 : h + 40)
+                          }
+                        }
+                      }
+                      Button {
+                        text: root.t("resetSize")
+                        iconText: "\u{F0450}"
+                        bordered: true
+                        radius: root.corners.control
+                        foreground: root.fg
+                        fontFamily: root.font
+                        fontSize: Style.font.caption
+                        iconSize: Style.font.caption
+                        enabled: root.panelWidthSetting !== root.panelWidthDefault || root.panelHeightSetting !== 0
+                        onClicked: if (root.hostWidget) root.hostWidget.resetPanelGeometry()
+                      }
+                    }
+                  }
+                  Caption {
+                    x: root.settingsLabelWidth + Style.space(10)
+                    width: parent.width - x
+                    text: root.t("panelSizeHint")
                   }
                 }
               }
-            }
+              Column {
+                width: root.wide ? Math.max(0, Math.floor((root.pageWidth - root.colGap * 2) / 2)) : root.pageWidth
+                spacing: Style.space(12)
 
-            PanelSeparator { width: parent.width; foreground: root.fg }
+                KeepHistorySection { visible: root.wide; width: parent.width }
 
-            // Clear all history: asks twice in place (the label turns red).
-            Column {
-              width: parent.width
-              spacing: Style.space(6)
-              Row {
-                spacing: Style.space(10)
-                Text {
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: root.settingsLabelWidth
-                  textFormat: Text.PlainText
-                  text: root.t("history")
-                  wrapMode: Text.WordWrap
-                  color: root.dim
-                  font.family: root.font
-                  font.pixelSize: Style.font.caption
+                // Topics: switch a topic off and AI Monitor stores nothing for it (config.json
+                // muted_topics, written by monitor.py). Rows = the topics of the works kept plus
+                // the muted ones; no free text field. A muted topic with kept tasks offers to
+                // delete them, asking twice like Clear all history.
+                Column {
+                  id: topicsSection
+                  width: parent.width
+                  spacing: Style.space(6)
+                  Row {
+                    spacing: Style.space(10)
+                    Text {
+                      width: root.settingsLabelWidth
+                      textFormat: Text.PlainText
+                      text: root.t("topicsTitle")
+                      wrapMode: Text.WordWrap
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Caption {
+                      width: topicsSection.width - root.settingsLabelWidth - Style.space(10)
+                      text: root.t("topicsHint")
+                    }
+                  }
+                  Caption {
+                    visible: root.topicsInfo.length === 0
+                    x: root.settingsLabelWidth + Style.space(10)
+                    width: topicsSection.width - x
+                    text: root.t("topicsEmpty")
+                  }
+                  Repeater {
+                    model: root.topicsInfo
+                    Column {
+                      id: topicRow
+                      required property var modelData
+                      readonly property bool confirming: root.topicConfirmKey === topicRow.modelData.key
+                      x: root.settingsLabelWidth + Style.space(10)
+                      width: topicsSection.width - root.settingsLabelWidth - Style.space(10)
+                      spacing: Style.space(4)
+                      Item {
+                        width: topicRow.width
+                        height: Math.max(topicSwitch.implicitHeight, topicName.implicitHeight)
+                        Text {
+                          id: topicName
+                          anchors.left: parent.left
+                          anchors.right: topicState.left
+                          anchors.rightMargin: Style.space(8)
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          elide: Text.ElideRight
+                          text: topicRow.modelData.works > 0
+                            ? topicRow.modelData.topic + " · " + root.tn("worksN", topicRow.modelData.works)
+                            : topicRow.modelData.topic
+                          color: topicRow.modelData.muted ? root.dim : root.fg
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        Text {
+                          id: topicState
+                          anchors.right: topicSwitch.left
+                          anchors.rightMargin: Style.space(6)
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: topicRow.modelData.muted ? root.t("topicNotRecorded") : root.t("topicRecorded")
+                          color: root.dim
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        ToggleSwitch {
+                          id: topicSwitch
+                          anchors.right: parent.right
+                          anchors.verticalCenter: parent.verticalCenter
+                          cursorRing: false
+                          rounded: root.corners.pill > 0
+                          foreground: root.fg
+                          checked: !topicRow.modelData.muted
+                          busy: root.topicBusyKey !== ""
+                          onToggled: root.setTopicRecorded(topicRow.modelData, topicRow.modelData.muted)
+                        }
+                      }
+                      Button {
+                        visible: topicRow.modelData.muted && topicRow.modelData.works > 0
+                        text: topicRow.confirming ? root.tn("topicDeleteReally", topicRow.modelData.works)
+                          : root.tn("topicDeleteN", topicRow.modelData.works)
+                        iconText: "\u{F0A7A}"
+                        bordered: true
+                        radius: root.corners.control
+                        foreground: topicRow.confirming ? Commons.Color.urgent : root.fg
+                        fontFamily: root.font
+                        fontSize: Style.font.caption
+                        iconSize: Style.font.caption
+                        onClicked: root.deleteTopicTasks(topicRow.modelData)
+                      }
+                      Caption {
+                        visible: topicRow.confirming
+                        width: topicRow.width
+                        text: root.t("topicDeleteHint")
+                        color: Commons.Color.urgent
+                      }
+                    }
+                  }
                 }
-                Button {
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: root.confirmClear ? root.t("clearReally") : root.t("clearAll")
-                  iconText: "\u{F0A7A}"
-                  bordered: true
-                  radius: root.corners.control
-                  foreground: root.confirmClear ? Commons.Color.urgent : root.fg
-                  fontFamily: root.font
-                  tooltipText: root.t("clearTip")
-                  onClicked: root.clearHistory()
+
+                PanelSeparator { width: parent.width; foreground: root.fg }
+
+                // Clear all history: asks twice in place (the label turns red).
+                Column {
+                  width: parent.width
+                  spacing: Style.space(6)
+                  Row {
+                    spacing: Style.space(10)
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: root.settingsLabelWidth
+                      textFormat: Text.PlainText
+                      text: root.t("history")
+                      wrapMode: Text.WordWrap
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Button {
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: root.confirmClear ? root.t("clearReally") : root.t("clearAll")
+                      iconText: "\u{F0A7A}"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.confirmClear ? Commons.Color.urgent : root.fg
+                      fontFamily: root.font
+                      tooltipText: root.t("clearTip")
+                      onClicked: root.clearHistory()
+                    }
+                  }
+                  Caption {
+                    x: root.settingsLabelWidth + Style.space(10)
+                    width: parent.width - x
+                    text: root.confirmClear ? root.t("clearConfirmHint") : root.t("clearHint")
+                    color: root.confirmClear ? Commons.Color.urgent : root.dim
+                  }
+                }
+                Caption {
+                  visible: root.settingsMessage !== ""
+                  width: parent.width
+                  text: root.settingsMessage
+                  color: root.settingsUrgent ? Commons.Color.urgent : root.fg
                 }
               }
-              Caption {
-                x: root.settingsLabelWidth + Style.space(10)
-                width: parent.width - x
-                text: root.confirmClear ? root.t("clearConfirmHint") : root.t("clearHint")
-                color: root.confirmClear ? Commons.Color.urgent : root.dim
-              }
-            }
-            Caption {
-              visible: root.settingsMessage !== ""
-              width: parent.width
-              text: root.settingsMessage
-              color: root.settingsUrgent ? Commons.Color.urgent : root.fg
             }
           }
 
@@ -1982,8 +2018,10 @@ Panel {
               columns: root.wide ? 2 : 1
               columnSpacing: root.colGap
               rowSpacing: Style.space(10)
-              // Room below the tabs when a height is set (only read then).
-              readonly property real freeHeight: scroller.height - mainView.y - mapPage.y - Style.space(4)
+              // Room below the tabs when a height is set; with an automatic height the
+              // page height is never read (it follows the content: no binding loop).
+              readonly property real freeHeight: root.effectivePanelHeight > 0
+                ? scroller.height - mainView.y - mapPage.y - Style.space(4) : 0
 
               Column {
                 id: mapLeft
@@ -3130,12 +3168,13 @@ Panel {
                       width: barsRow && chart ? (barsRow.width - barsRow.spacing * (chart.count - 1)) / chart.count : 0
                       spacing: Style.space(2)
                       Item {
+                        id: barBox
                         width: dayBar ? dayBar.width : 0
                         height: chart ? chart.labelRoom + chart.barArea : 0
                         Text {
                           visible: chart !== null && chart.valueLabels && dayBar.modelData.total > 0
-                          y: parent.height - dayBar.stackHeight - implicitHeight - Style.space(2)
-                          width: parent.width
+                          y: barBox ? barBox.height - dayBar.stackHeight - implicitHeight - Style.space(2) : 0
+                          width: barBox ? barBox.width : 0
                           horizontalAlignment: Text.AlignHCenter
                           textFormat: Text.PlainText
                           text: root.durationText(dayBar.modelData.total)
@@ -3161,7 +3200,7 @@ Panel {
                         }
                         Rectangle {
                           anchors.bottom: parent.bottom
-                          width: parent.width
+                          width: barBox ? barBox.width : 0
                           height: 1
                           color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
                         }
@@ -3174,7 +3213,7 @@ Panel {
                       }
                       // Weekdays for seven days; every fifth day's date (ending today) for 30.
                       Text {
-                        width: parent.width
+                        width: dayBar ? dayBar.width : 0
                         horizontalAlignment: Text.AlignHCenter
                         textFormat: Text.PlainText
                         text: chart && chart.days === 30
