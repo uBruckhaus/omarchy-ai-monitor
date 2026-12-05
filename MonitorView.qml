@@ -586,7 +586,9 @@ PanelKeyCatcher {
   // Another topic that looks the same in the panel ("Q&A" and "QA") still has tasks.
   function topicStillKept(topics, key) {
     if (!Array.isArray(topics) || key === "") return false
-    return topics.some(function(t) { return t && t.works > 0 && Model.topicKey(t.key) === Model.topicKey(key) })
+    return topics.some(function(t) {
+      return t && t.works > 0 && typeof t.key === "string" && t.key !== "" && Model.topicKey(t.key) === Model.topicKey(key)
+    })
   }
   property string topicBusyKey: ""
   property string topicConfirmKey: ""   // asked once: "Really delete N tasks?"

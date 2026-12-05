@@ -1299,12 +1299,18 @@ class MutedTopicTest(StoreTestCase):
         with self.assertRaises(store.TopicMuted):
             s.log("Header", "Done.", topic="Website")
 
-    def test_older_overlong_muted_keys_still_match(self):
+    def test_topic_keys_are_fixed_points_also_for_secret_shaped_topics(self):
+        for topic in ("SK-1234567890123456", "paßword=secret", "a" * 47 + " pwd=secret",
+                      "ß" * 60, "Tax & Finance", "<>", ""):
+            key = store.topic_key(topic)
+            self.assertEqual(store.topic_key(key), key, topic)
+            self.assertLessEqual(len(key), store.CAPS["topic"])
         s = self.open()
-        topic = "ß" * 60
-        self.mute(topic.casefold())  # 120 characters, as an older version stored it
+        topic = "a" * 47 + " pwd=secret"
+        self.mute(store.topic_key(topic))
+        self.assertEqual(store.muted_topics(), [store.topic_key(topic)])
         with self.assertRaises(store.TopicMuted):
-            s.log("Long", "Done.", topic=topic)
+            s.log("Odd", "Done.", topic=topic)
 
     def test_topic_key_is_idempotent_and_capped(self):
         long_topic = "ß" * 60

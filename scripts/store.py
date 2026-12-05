@@ -448,8 +448,16 @@ def _key_norm(text) -> str:
 def topic_key(topic) -> str:
     """The exact form topics are switched off and deleted by: cleaned like a stored
     topic, spaces collapsed, casefolded, capped.  "Q&A" and "QA" stay different
-    topics.  Idempotent on its own output.  Empty is the default topic."""
-    return _key_norm(sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC)
+    topics.  Empty is the default topic.  Repeated until it no longer changes
+    (casefold can make a secret pattern match, or redaction text grow), so every
+    key is a fixed point: topic_key(topic_key(t)) == topic_key(t)."""
+    key = _key_norm(sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC)
+    for _ in range(4):
+        again = _key_norm(sanitize_text(key, CAPS["topic"]) or DEFAULT_TOPIC)
+        if again == key:
+            break
+        key = again
+    return key
 
 
 def topic_loose(topic) -> str:
@@ -471,13 +479,10 @@ def muted_topics(config=None) -> list:
     for item in itertools.islice(raw, MAX_MUTED_TOPICS * 4):
         if not isinstance(item, str):
             continue
-        # Cleaned like any text (also hand-written entries), with room for keys an
-        # older version stored longer than 60 after casefold (at most 3x), then
-        # normalized without the 60-cap ellipsis so they still match.
-        cleaned = sanitize_text(item, CAPS["topic"] * 3)
-        if not cleaned:
+        # The same key function as every work, also for hand-written entries.
+        if not sanitize_text(item, CAPS["topic"]):
             continue
-        key = _key_norm(cleaned)
+        key = topic_key(item)
         if not key or key in seen:
             continue
         seen.add(key)
