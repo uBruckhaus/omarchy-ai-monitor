@@ -2278,7 +2278,7 @@ Panel {
                             : (dayBar.modelData.total > 0 ? [{ seconds: dayBar.modelData.total, color: root.dim }] : [])
                           Rectangle {
                             required property var modelData
-                            width: parent.width
+                            width: dayBar.width * 0.6
                             height: chart.week.max > 0 ? Math.max(1, chart.barArea * modelData.seconds / chart.week.max) : 0
                             color: modelData.color
                           }
