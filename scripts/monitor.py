@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""AI Monitor panel helper: newline-delimited JSON over stdin/stdout (milestone 4).
+
+Long-running helper started by the QML bar-widget panel.  Pushes sanitized,
+size-bounded snapshots on startup, after each recognized command, and whenever
+the SQLite database or its WAL file changes (polled every 2 s with selectors).
+
+Protocol:
+  stdout:
+    {"v":1, "type":"snapshot", "today":..., "stats7":..., "agents":[...], "error":null|str}
+    {"v":1, "type":"result", "id":..., "cmd":..., "ok":bool, "message":str, ...}
+  stdin (one JSON object per line, <= 64 KiB):
+    {"cmd":"refresh", "id":...}
+    {"cmd":"history", "id":..., "days":30, "topic":null, "agent":null}
+    {"cmd":"work", "id":..., "work_id":"w-..."}   ("id" is always the request id)
+    {"cmd":"stats", "id":..., "period":"7d"|"30d"|"all"}
+    {"cmd":"connect", "id":..., "agent":"claude"}
+    {"cmd":"disconnect", "id":..., "agent":"claude"}
+    {"cmd":"undo", "id":...}
+    {"cmd":"guide", "id":..., "agent":"codex"}
+    {"cmd":"export", "id":..., "days":30, "fmt":"markdown"|"json"}
+    {"cmd":"quit", "id":...}
+
+Every text is plain and length-capped; the guide's config_snippet and rule_text
+keep their indentation and characters such as < > & (they are copied into
+config files), so QML must show them with textFormat: Text.PlainText.
+
+Python 3 standard library only.  No network, no subprocesses.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import math
+import os
+import re
+import selectors
+import signal
+import sys
+import time
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import reports  # noqa: E402
+import store as store_module  # noqa: E402
+
+PROTOCOL_VERSION = 1
+MAX_LINE_BYTES = 64 * 1024
+MAX_SNAPSHOT_BYTES = 256 * 1024
+MAX_RESULT_BYTES = 256 * 1024
+READ_CHUNK = 8192
+DEFAULT_POLL_SECONDS = 2.0
+
+CONNECT_UNAVAILABLE_MSG = "Agent connection is not available yet."
+
+# List caps for payloads sent to QML
+MAX_TODAY_LIVE = 50
+MAX_TODAY_DONE = 50
+MAX_HISTORY_DAYS = 100
+MAX_HISTORY_WORKS_PER_DAY = 100
+MAX_STATS_GROUPS = 50
+MAX_DAILY_DAYS = 30
+MAX_DAILY_AGENTS = 20
+MAX_AGENTS = 32
+MAX_HIGHLIGHTS = 12
+MAX_TAGS = 12
+MAX_NOTES = 50
+MAX_GUIDE_STEPS = 20
+
+# String caps for payloads sent to QML
+STR_CAPS = {
+    "id": 64,
+    "title": 160,
+    "topic": 60,
+    "description": 500,
+    "summary": 2000,
+    "highlight": 200,
+    "tag": 40,
+    "note": 240,
+    "agent": 80,
+    "model": 120,
+    "client": 120,
+    "language": 35,
+    "status": 32,
+    "outcome": 32,
+    "timestamp": 40,
+    "day": 16,
+    "key": 80,
+    "label": 80,
+    "mode": 24,
+    "path": 512,
+    "message": 300,
+    "error": 300,
+    "problem": 300,
+    "step": 300,
+    "snippet": 4000,
+    "cmd": 32,
+}
+
+_CONTROL_INLINE = re.compile(
+    "[\x00-\x1f\x7f-\x9f"
+    "\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffb"
+    "\ud800-\udfff]"
+)
+_CONTROL_MULTI = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    "\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffb"
+    "\ud800-\udfff]"
+)
+_MARKUP_CHARS = str.maketrans("", "", "<>&")
+_SPACES = re.compile(r"[ \t]+")
+_MANY_NEWLINES = re.compile(r"\n{3,}")
+_MAX_LOG_TEXT = 200
+
+
+# --------------------------------------------------------------------------
+# Diagnostics and QML plain-text sanitization
+# --------------------------------------------------------------------------
+
+def log_diag(message: str, err_stream=None) -> None:
+    """Write one sanitized diagnostic line to stderr."""
+    stream = sys.stderr if err_stream is None else err_stream
+    text = _CONTROL_INLINE.sub(" ", str(message)).strip()[:_MAX_LOG_TEXT]
+    try:
+        stream.write("ai-monitor: " + text + "\n")
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def clean_text(value, cap: int = 300, *, multiline: bool = False) -> str:
+    """Return plain text for QML: strip control chars and <, >, &, cap length."""
+    if value is None:
+        return ""
+    text = str(value)
+    if len(text) > cap * 4 + 4096:
+        text = text[: cap * 4 + 4096]
+    text = text.translate(_MARKUP_CHARS)
+    if multiline:
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+        text = _CONTROL_MULTI.sub("", text)
+        lines = [_SPACES.sub(" ", line).strip() for line in text.split("\n")]
+        text = _MANY_NEWLINES.sub("\n\n", "\n".join(lines)).strip()
+    else:
+        text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        text = _CONTROL_INLINE.sub("", text)
+        text = _SPACES.sub(" ", text).strip()
+    if len(text) > cap:
+        text = text[: max(1, cap - 1)].rstrip() + "…"
+    return text
+
+
+def clean_code(value, cap: int) -> str:
+    """Plain text that is copied verbatim (config snippets, rule text).
+
+    Control characters are removed, but indentation and < > & are kept, so the
+    text still works when pasted.  QML must display it as Text.PlainText.
+    """
+    if value is None:
+        return ""
+    text = str(value)[: cap + 1024]
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    text = _CONTROL_MULTI.sub("", text)
+    if len(text) > cap:
+        text = text[: max(1, cap - 1)] + "…"
+    return text
+
+
+def _clean_opt(value, cap: int, *, multiline: bool = False) -> str | None:
+    if value is None:
+        return None
+    cleaned = clean_text(value, cap, multiline=multiline)
+    return cleaned if cleaned else None
+
+
+def _clean_req_id(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = clean_text(value, STR_CAPS["id"])
+        return cleaned if cleaned else None
+    return None
+
+
+def _clean_int(value, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_nullable_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_nullable_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return round(num, 6)
+
+
+def _clean_share(value) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num):
+        return 0.0
+    return round(max(0.0, min(1.0, num)), 4)
+
+
+def _clean_str_list(values, item_cap: int, max_items: int) -> tuple[list[str], bool]:
+    if not isinstance(values, (list, tuple)):
+        return [], False
+    truncated = len(values) > max_items
+    out = []
+    for raw in values[:max_items]:
+        item = clean_text(raw, item_cap)
+        if item:
+            out.append(item)
+    return out, truncated
+
+
+def _sanitize_work(work: dict, *, include_notes: bool = False) -> tuple[dict, bool]:
+    if not isinstance(work, dict):
+        return {}, False
+    highlights, h_trunc = _clean_str_list(
+        work.get("highlights"), STR_CAPS["highlight"], MAX_HIGHLIGHTS
+    )
+    tags, t_trunc = _clean_str_list(work.get("tags"), STR_CAPS["tag"], MAX_TAGS)
+    truncated = h_trunc or t_trunc
+    out = {
+        "id": clean_text(work.get("id"), STR_CAPS["id"]),
+        "title": clean_text(work.get("title"), STR_CAPS["title"]),
+        "topic": clean_text(work.get("topic") or "General", STR_CAPS["topic"]),
+        "description": _clean_opt(work.get("description"), STR_CAPS["description"], multiline=True),
+        "summary": _clean_opt(work.get("summary"), STR_CAPS["summary"], multiline=True),
+        "status": clean_text(work.get("status"), STR_CAPS["status"]),
+        "outcome": _clean_opt(work.get("outcome"), STR_CAPS["outcome"]),
+        "agent": _clean_opt(work.get("agent"), STR_CAPS["agent"]),
+        "model": _clean_opt(work.get("model"), STR_CAPS["model"]),
+        "client": _clean_opt(work.get("client"), STR_CAPS["client"]),
+        "language": _clean_opt(work.get("language"), STR_CAPS["language"]),
+        "started_at": _clean_opt(work.get("started_at"), STR_CAPS["timestamp"]),
+        "updated_at": _clean_opt(work.get("updated_at"), STR_CAPS["timestamp"]),
+        "ended_at": _clean_opt(work.get("ended_at"), STR_CAPS["timestamp"]),
+        "active_seconds": _clean_int(work.get("active_seconds"), 0),
+        "paused_at": _clean_opt(work.get("paused_at"), STR_CAPS["timestamp"]),
+        "input_tokens": _clean_nullable_int(work.get("input_tokens")),
+        "output_tokens": _clean_nullable_int(work.get("output_tokens")),
+        "cost_usd": _clean_nullable_float(work.get("cost_usd")),
+        "highlights": highlights,
+        "tags": tags,
+    }
+    if include_notes:
+        raw_notes = work.get("notes") if isinstance(work.get("notes"), list) else []
+        if len(raw_notes) > MAX_NOTES:
+            truncated = True
+        notes = []
+        for note in raw_notes[:MAX_NOTES]:
+            if not isinstance(note, dict):
+                continue
+            notes.append({
+                "ts": _clean_opt(note.get("ts"), STR_CAPS["timestamp"]),
+                "kind": clean_text(note.get("kind"), STR_CAPS["status"]),
+                "text": _clean_opt(note.get("text"), STR_CAPS["note"]),
+            })
+        out["notes"] = notes
+    return out, truncated
+
+
+def _sanitize_today(raw_today: dict) -> tuple[dict, bool]:
+    if not isinstance(raw_today, dict):
+        return _empty_today(), False
+    truncated = False
+    raw_live = raw_today.get("live") if isinstance(raw_today.get("live"), list) else []
+    raw_done = raw_today.get("done") if isinstance(raw_today.get("done"), list) else []
+    if len(raw_live) > MAX_TODAY_LIVE:
+        truncated = True
+    if len(raw_done) > MAX_TODAY_DONE:
+        truncated = True
+
+    live = []
+    for item in raw_live[:MAX_TODAY_LIVE]:
+        cleaned, item_trunc = _sanitize_work(item)
+        live.append(cleaned)
+        truncated = truncated or item_trunc
+
+    done = []
+    for item in raw_done[:MAX_TODAY_DONE]:
+        cleaned, item_trunc = _sanitize_work(item)
+        done.append(cleaned)
+        truncated = truncated or item_trunc
+
+    day = clean_text(raw_today.get("day") or _today_iso(), STR_CAPS["day"])
+    return {"day": day, "live": live, "done": done}, truncated
+
+
+def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
+    if not isinstance(raw_stats, dict):
+        return _empty_stats("7d"), False
+    truncated = False
+    raw_totals = raw_stats.get("totals") if isinstance(raw_stats.get("totals"), dict) else {}
+    totals = {
+        "works": _clean_int(raw_totals.get("works"), 0),
+        "active_seconds": _clean_int(raw_totals.get("active_seconds"), 0),
+        "input_tokens": _clean_nullable_int(raw_totals.get("input_tokens")),
+        "output_tokens": _clean_nullable_int(raw_totals.get("output_tokens")),
+        "cost_usd": _clean_nullable_float(raw_totals.get("cost_usd")),
+    }
+
+    def clean_groups(key_name: str) -> list[dict]:
+        nonlocal truncated
+        raw = raw_stats.get(key_name) if isinstance(raw_stats.get(key_name), list) else []
+        if len(raw) > MAX_STATS_GROUPS:
+            truncated = True
+        out = []
+        for entry in raw[:MAX_STATS_GROUPS]:
+            if not isinstance(entry, dict):
+                continue
+            out.append({
+                "key": clean_text(entry.get("key") or "unknown", STR_CAPS["key"]),
+                "works": _clean_int(entry.get("works"), 0),
+                "active_seconds": _clean_int(entry.get("active_seconds"), 0),
+                "share": _clean_share(entry.get("share")),
+            })
+        return out
+
+    by_agent = clean_groups("by_agent")
+    by_topic = clean_groups("by_topic")
+
+    raw_daily = raw_stats.get("daily") if isinstance(raw_stats.get("daily"), list) else []
+    if len(raw_daily) > MAX_DAILY_DAYS:
+        truncated = True
+        raw_daily = raw_daily[-MAX_DAILY_DAYS:]
+    daily = []
+    for entry in raw_daily:
+        if not isinstance(entry, dict):
+            continue
+        raw_map = entry.get("by_agent") if isinstance(entry.get("by_agent"), dict) else {}
+        if len(raw_map) > MAX_DAILY_AGENTS:
+            truncated = True
+        clean_map: dict[str, int] = {}
+        for agent_name, secs in list(raw_map.items())[:MAX_DAILY_AGENTS]:
+            k = clean_text(agent_name, STR_CAPS["agent"]) or "unknown"
+            clean_map[k] = clean_map.get(k, 0) + _clean_int(secs, 0)
+        daily.append({
+            "day": clean_text(entry.get("day"), STR_CAPS["day"]),
+            "active_seconds": _clean_int(entry.get("active_seconds"), 0),
+            "by_agent": clean_map,
+        })
+
+    period = clean_text(raw_stats.get("period") or "7d", 16)
+    return {
+        "period": period,
+        "totals": totals,
+        "by_agent": by_agent,
+        "by_topic": by_topic,
+        "daily": daily,
+    }, truncated
+
+
+def _sanitize_agent(entry: dict) -> dict:
+    if not isinstance(entry, dict):
+        return {}
+    return {
+        "id": clean_text(entry.get("id"), STR_CAPS["id"]),
+        "label": clean_text(entry.get("label"), STR_CAPS["label"]),
+        "mode": clean_text(entry.get("mode"), STR_CAPS["mode"]),
+        "installed": bool(entry.get("installed", False)),
+        "connected": bool(entry.get("connected", False)),
+        "rule": bool(entry.get("rule", False)),
+        "config_path": _clean_opt(entry.get("config_path"), STR_CAPS["path"]),
+        "rule_path": _clean_opt(entry.get("rule_path"), STR_CAPS["path"]),
+        "problem": _clean_opt(entry.get("problem"), STR_CAPS["problem"]),
+    }
+
+
+def _sanitize_agents(raw_agents) -> tuple[list[dict], bool]:
+    if not isinstance(raw_agents, list):
+        return [], False
+    truncated = len(raw_agents) > MAX_AGENTS
+    out = [_sanitize_agent(a) for a in raw_agents[:MAX_AGENTS] if isinstance(a, dict)]
+    return out, truncated
+
+
+def _sanitize_guide(raw_guide: dict) -> dict:
+    if not isinstance(raw_guide, dict):
+        return {"title": "", "steps": [], "config_snippet": "", "rule_text": ""}
+    steps, _ = _clean_str_list(raw_guide.get("steps"), STR_CAPS["step"], MAX_GUIDE_STEPS)
+    return {
+        "title": clean_text(raw_guide.get("title"), STR_CAPS["title"]),
+        "steps": steps,
+        "config_snippet": clean_code(raw_guide.get("config_snippet"), STR_CAPS["snippet"]),
+        "rule_text": clean_code(raw_guide.get("rule_text"), STR_CAPS["snippet"]),
+    }
+
+
+def _sanitize_history(raw_days: list[dict]) -> tuple[list[dict], bool]:
+    if not isinstance(raw_days, list):
+        return [], False
+    truncated = len(raw_days) > MAX_HISTORY_DAYS
+    days_out = []
+    for entry in raw_days[:MAX_HISTORY_DAYS]:
+        if not isinstance(entry, dict):
+            continue
+        raw_works = entry.get("works") if isinstance(entry.get("works"), list) else []
+        if len(raw_works) > MAX_HISTORY_WORKS_PER_DAY:
+            truncated = True
+        works_out = []
+        for work in raw_works[:MAX_HISTORY_WORKS_PER_DAY]:
+            cleaned, item_trunc = _sanitize_work(work)
+            works_out.append(cleaned)
+            truncated = truncated or item_trunc
+        days_out.append({
+            "day": clean_text(entry.get("day"), STR_CAPS["day"]),
+            "works": works_out,
+        })
+    return days_out, truncated
+
+
+def _today_iso() -> str:
+    return _dt.datetime.now().astimezone().date().isoformat()
+
+
+def _empty_today() -> dict:
+    return {"day": _today_iso(), "live": [], "done": []}
+
+
+def _empty_stats(period: str = "7d") -> dict:
+    return {
+        "period": period,
+        "totals": {
+            "works": 0,
+            "active_seconds": 0,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cost_usd": None,
+        },
+        "by_agent": [],
+        "by_topic": [],
+        "daily": [],
+    }
+
+
+# --------------------------------------------------------------------------
+# Size-bounded serialization (<= 256 KiB, drop oldest items first)
+# --------------------------------------------------------------------------
+
+def _encode_line(obj: dict) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def enforce_snapshot_cap(snapshot: dict, max_bytes: int = MAX_SNAPSHOT_BYTES) -> dict:
+    """Ensure snapshot encodes to <= max_bytes by dropping oldest items first."""
+    if len(_encode_line(snapshot)) <= max_bytes:
+        return snapshot
+
+    snap = dict(snapshot)
+    today_obj = dict(snap.get("today") or _empty_today())
+    today_obj["live"] = list(today_obj.get("live") or [])
+    today_obj["done"] = list(today_obj.get("done") or [])
+    snap["today"] = today_obj
+
+    stats_obj = dict(snap.get("stats7") or _empty_stats("7d"))
+    stats_obj["daily"] = list(stats_obj.get("daily") or [])
+    stats_obj["by_topic"] = list(stats_obj.get("by_topic") or [])
+    stats_obj["by_agent"] = list(stats_obj.get("by_agent") or [])
+    snap["stats7"] = stats_obj
+
+    snap["agents"] = list(snap.get("agents") or [])
+    snap["truncated"] = True
+
+    # 1. Drop oldest finished items from today.done (sorted newest-first -> end is oldest).
+    while today_obj["done"] and len(_encode_line(snap)) > max_bytes:
+        today_obj["done"].pop()
+
+    # 2. Drop oldest live items from today.live (sorted newest-first -> end is oldest).
+    while today_obj["live"] and len(_encode_line(snap)) > max_bytes:
+        today_obj["live"].pop()
+
+    # 3. Drop oldest days from stats7.daily (sorted oldest-first -> index 0 is oldest).
+    while stats_obj["daily"] and len(_encode_line(snap)) > max_bytes:
+        stats_obj["daily"].pop(0)
+
+    # 4. Drop smallest groups from stats7.by_topic / by_agent, then agents.
+    for container, key in (
+        (stats_obj, "by_topic"),
+        (stats_obj, "by_agent"),
+        (snap, "agents"),
+    ):
+        lst = container[key]
+        while lst and len(_encode_line(snap)) > max_bytes:
+            lst.pop()
+
+    if len(_encode_line(snap)) <= max_bytes:
+        return snap
+
+    return {
+        "v": PROTOCOL_VERSION,
+        "type": "snapshot",
+        "today": _empty_today(),
+        "stats7": _empty_stats("7d"),
+        "agents": [],
+        "error": clean_text(snap.get("error"), STR_CAPS["error"]) or None,
+        "truncated": True,
+    }
+
+
+def enforce_result_cap(result: dict, max_bytes: int = MAX_RESULT_BYTES) -> dict:
+    """Ensure a command result encodes to <= max_bytes, dropping oldest items first."""
+    if len(_encode_line(result)) <= max_bytes:
+        return result
+
+    res = dict(result)
+    res["truncated"] = True
+
+    # History result: days are newest-first; drop oldest works from the last day first.
+    if isinstance(res.get("days"), list):
+        days = [{"day": d.get("day"), "works": list(d.get("works") or [])}
+                for d in res["days"] if isinstance(d, dict)]
+        res["days"] = days
+        while days and len(_encode_line(res)) > max_bytes:
+            last = days[-1]
+            if last["works"]:
+                last["works"].pop()
+            if not last["works"]:
+                days.pop()
+        if len(_encode_line(res)) <= max_bytes:
+            return res
+
+    # Stats result: drop oldest daily entries, then smallest groups.
+    if isinstance(res.get("stats"), dict):
+        st = dict(res["stats"])
+        st["daily"] = list(st.get("daily") or [])
+        st["by_topic"] = list(st.get("by_topic") or [])
+        st["by_agent"] = list(st.get("by_agent") or [])
+        res["stats"] = st
+        while st["daily"] and len(_encode_line(res)) > max_bytes:
+            st["daily"].pop(0)
+        for key in ("by_topic", "by_agent"):
+            while st[key] and len(_encode_line(res)) > max_bytes:
+                st[key].pop()
+        if len(_encode_line(res)) <= max_bytes:
+            return res
+
+    # Work detail result: drop oldest notes (keep newest).
+    if isinstance(res.get("work"), dict):
+        wk = dict(res["work"])
+        if isinstance(wk.get("notes"), list):
+            wk["notes"] = list(wk["notes"])
+            res["work"] = wk
+            while wk["notes"] and len(_encode_line(res)) > max_bytes:
+                wk["notes"].pop(0)
+        if len(_encode_line(res)) <= max_bytes:
+            return res
+
+    return {
+        "v": PROTOCOL_VERSION,
+        "type": "result",
+        "id": res.get("id"),
+        "cmd": res.get("cmd"),
+        "ok": bool(res.get("ok", False)),
+        "message": clean_text(res.get("message") or "Result shortened.", STR_CAPS["message"]),
+        "truncated": True,
+    }
+
+
+# --------------------------------------------------------------------------
+# Database change detection
+# --------------------------------------------------------------------------
+
+def _file_sig(path: str):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def db_fingerprint(db_path: str | None):
+    if not db_path:
+        return None
+    return (_file_sig(db_path), _file_sig(db_path + "-wal"))
+
+
+def _ino(sig):
+    return sig[2] if sig else None
+
+
+# --------------------------------------------------------------------------
+# Monitor helper
+# --------------------------------------------------------------------------
+
+class Monitor:
+    """Long-running panel helper managing store reads, commands, and DB polling."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: str | None = None,
+        poll_interval: float = DEFAULT_POLL_SECONDS,
+        max_snapshot_bytes: int = MAX_SNAPSHOT_BYTES,
+        open_store_fn=None,
+        connect_module=None,
+        err_stream=None,
+        clock=None,
+    ):
+        self.data_dir = data_dir
+        self.poll_interval = max(0.05, float(poll_interval))
+        self.max_snapshot_bytes = max(512, int(max_snapshot_bytes))
+        self._open_store_fn = open_store_fn or store_module.open_store
+        self._connect_override = connect_module
+        self._err = err_stream
+        self._clock = clock
+        self.store = None
+        self.store_error: str | None = None
+        self._store_ino = None
+        self._last_fp = None
+
+    def close(self) -> None:
+        if self.store is not None:
+            try:
+                self.store.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.store = None
+
+    def _load_connect(self):
+        if self._connect_override is not None:
+            return self._connect_override
+        try:
+            import connect  # noqa: PLC0415
+            return connect
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _ensure_store(self):
+        if self.store is not None:
+            return self.store
+        try:
+            kwargs = {}
+            if self._clock is not None:
+                kwargs["clock"] = self._clock
+            self.store = self._open_store_fn(self.data_dir, **kwargs)
+            self.store_error = None
+            self._store_ino = _ino(_file_sig(self._db_path()))
+        except Exception as exc:  # noqa: BLE001
+            self.store = None
+            error = clean_text(exc, STR_CAPS["error"]) or "Could not open the work log."
+            if error != self.store_error:  # retried every poll: log each new reason once
+                log_diag(f"store open failed: {error}", self._err)
+            self.store_error = error
+        return self.store
+
+    def _db_path(self) -> str | None:
+        if self.store is not None and getattr(self.store, "db_path", None):
+            return self.store.db_path
+        base = self.data_dir if self.data_dir is not None else store_module.default_data_dir()
+        return os.path.join(base, store_module.DB_NAME)
+
+    def _detect_agents(self) -> tuple[list[dict], bool]:
+        conn = self._load_connect()
+        if conn is None:
+            return [], False
+        try:
+            raw = conn.detect()
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"connect.detect failed: {type(exc).__name__}: {exc}", self._err)
+            return [], False
+        return _sanitize_agents(raw)
+
+    def _fingerprint(self):
+        """Database + WAL signature and the local day (a new day changes "today")."""
+        now = self._clock() if self._clock is not None else time.time()
+        day = _dt.datetime.fromtimestamp(int(now)).date()
+        return db_fingerprint(self._db_path()), day
+
+    def build_snapshot(self) -> dict:
+        truncated = False
+        error_text = None
+        st = self._ensure_store()
+        # Taken before reading, so a write during the read is seen at the next poll.
+        self._last_fp = self._fingerprint()
+        if st is None:
+            today_data = _empty_today()
+            stats7_data = _empty_stats("7d")
+            error_text = self.store_error
+        else:
+            try:
+                raw_today = reports.today(st)
+                raw_stats7 = reports.stats(st, period="7d")
+                today_data, t_trunc = _sanitize_today(raw_today)
+                stats7_data, s_trunc = _sanitize_stats(raw_stats7)
+                truncated = t_trunc or s_trunc
+            except Exception as exc:  # noqa: BLE001
+                today_data = _empty_today()
+                stats7_data = _empty_stats("7d")
+                error_text = clean_text(exc, STR_CAPS["error"]) or "Could not read the work log."
+                log_diag(f"snapshot read failed: {error_text}", self._err)
+
+        agents_data, a_trunc = self._detect_agents()
+        truncated = truncated or a_trunc
+
+        snapshot = {
+            "v": PROTOCOL_VERSION,
+            "type": "snapshot",
+            "today": today_data,
+            "stats7": stats7_data,
+            "agents": agents_data,
+            "error": error_text,
+        }
+        if truncated:
+            snapshot["truncated"] = True
+        return enforce_snapshot_cap(snapshot, self.max_snapshot_bytes)
+
+    def _db_changed(self) -> bool:
+        if self.store is None:
+            return self._ensure_store() is not None
+        fp = self._fingerprint()
+        if fp == self._last_fp:
+            return False
+        if _ino(fp[0][0]) != self._store_ino:
+            # Database removed or replaced: the open connection still reads the
+            # old file, so drop it; build_snapshot() opens the current one.
+            self.close()
+        return True
+
+    def _result(self, req_id, cmd: str | None, ok: bool, message: str, **extra) -> dict:
+        res = {
+            "v": PROTOCOL_VERSION,
+            "type": "result",
+            "id": req_id,
+            "ok": bool(ok),
+            "message": clean_text(message, STR_CAPS["message"]),
+        }
+        if cmd is not None:
+            res["cmd"] = clean_text(cmd, STR_CAPS["cmd"])
+        res.update(extra)
+        return enforce_result_cap(res, MAX_RESULT_BYTES)
+
+    def handle_command(self, obj: dict) -> tuple[dict, bool, bool]:
+        """Execute one parsed JSON object.
+
+        Returns ``(result_dict, emit_snapshot, should_quit)``.
+        """
+        req_id = _clean_req_id(obj.get("id"))
+        raw_cmd = obj.get("cmd")
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            return (
+                self._result(req_id, None, False, 'Missing "cmd" field.'),
+                False,
+                False,
+            )
+        cmd = raw_cmd.strip().lower()
+        params = obj
+
+        if cmd == "quit":
+            return self._result(req_id, "quit", True, "Stopping."), False, True
+
+        if cmd == "refresh":
+            self._ensure_store()
+            if self.store is None:
+                return (
+                    self._result(
+                        req_id, "refresh", False,
+                        self.store_error or "Could not open the work log.",
+                    ),
+                    True,
+                    False,
+                )
+            return self._result(req_id, "refresh", True, "Refreshed."), True, False
+
+        if cmd == "history":
+            return self._cmd_history(req_id, params), True, False
+
+        if cmd == "work":
+            return self._cmd_work(req_id, params), True, False
+
+        if cmd == "stats":
+            return self._cmd_stats(req_id, params), True, False
+
+        if cmd in ("connect", "disconnect", "undo", "guide"):
+            return self._cmd_connector(req_id, cmd, params), True, False
+
+        if cmd == "export":
+            return self._cmd_export(req_id, params), True, False
+
+        return (
+            self._result(req_id, cmd, False, f"Unknown command: {clean_text(cmd, 32)}."),
+            False,
+            False,
+        )
+
+    def _cmd_history(self, req_id, params: dict) -> dict:
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "history", False, self.store_error or "Work log unavailable.")
+        days = params.get("days", reports.DEFAULT_HISTORY_DAYS)
+        topic = params.get("topic")
+        agent = params.get("agent")
+        if topic is not None and not isinstance(topic, str):
+            return self._result(req_id, "history", False, "topic must be text.")
+        if agent is not None and not isinstance(agent, str):
+            return self._result(req_id, "history", False, "agent must be text.")
+        try:
+            raw_days = reports.history(st, days=days, topic=topic, agent=agent)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"history failed: {exc}", self._err)
+            return self._result(req_id, "history", False, str(exc) or "Could not load history.")
+        clean_days, truncated = _sanitize_history(raw_days)
+        count = sum(len(d["works"]) for d in clean_days)
+        extra = {"days": clean_days}
+        if truncated:
+            extra["truncated"] = True
+        label = "1 work" if count == 1 else f"{count} works"
+        return self._result(req_id, "history", True, f"Loaded {label}.", **extra)
+
+    def _cmd_work(self, req_id, params: dict) -> dict:
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "work", False, self.store_error or "Work log unavailable.")
+        work_id = params.get("work_id")
+        if not isinstance(work_id, str) or not work_id.strip():
+            return self._result(req_id, "work", False, "A work id is required.")
+        try:
+            raw_work = st.get(work_id.strip())
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"work get failed: {exc}", self._err)
+            return self._result(req_id, "work", False, str(exc) or "Could not load work.")
+        if raw_work is None:
+            return self._result(req_id, "work", False, "Work entry not found.")
+        cleaned, truncated = _sanitize_work(raw_work, include_notes=True)
+        extra = {"work": cleaned}
+        if truncated:
+            extra["truncated"] = True
+        return self._result(req_id, "work", True, "Loaded work.", **extra)
+
+    def _cmd_stats(self, req_id, params: dict) -> dict:
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "stats", False, self.store_error or "Work log unavailable.")
+        period = params.get("period", "7d")
+        try:
+            raw_stats = reports.stats(st, period=period)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"stats failed: {exc}", self._err)
+            return self._result(req_id, "stats", False, str(exc) or "Could not load statistics.")
+        clean_st, truncated = _sanitize_stats(raw_stats)
+        extra = {"stats": clean_st}
+        if truncated:
+            extra["truncated"] = True
+        return self._result(req_id, "stats", True, "Loaded statistics.", **extra)
+
+    def _cmd_connector(self, req_id, cmd: str, params: dict) -> dict:
+        conn = self._load_connect()
+        if conn is None:
+            return self._result(req_id, cmd, False, CONNECT_UNAVAILABLE_MSG)
+
+        if cmd == "undo":
+            try:
+                entry = conn.undo()
+            except Exception as exc:  # noqa: BLE001
+                log_diag(f"undo failed: {exc}", self._err)
+                return self._result(req_id, cmd, False, str(exc) or "Undo failed.")
+            if entry is None:
+                return self._result(req_id, cmd, False, "Nothing to undo.")
+            return self._result(
+                req_id, cmd, True, "Undid last change.",
+                agent=_sanitize_agent(entry),
+            )
+
+        agent_id = params.get("agent")
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            return self._result(req_id, cmd, False, "An agent id is required.")
+        agent_id = agent_id.strip()
+
+        if cmd == "connect":
+            with_rule = params.get("with_rule", True)
+            if not isinstance(with_rule, bool):
+                return self._result(req_id, cmd, False, "with_rule must be true or false.")
+            try:
+                entry = conn.connect(agent_id, with_rule=with_rule)
+            except Exception as exc:  # noqa: BLE001
+                log_diag(f"connect failed: {exc}", self._err)
+                return self._result(req_id, cmd, False, str(exc) or "Could not connect agent.")
+            cleaned = _sanitize_agent(entry)
+            label = cleaned.get("label") or clean_text(agent_id, STR_CAPS["agent"])
+            return self._result(req_id, cmd, True, f"Connected {label}.", agent=cleaned)
+
+        if cmd == "disconnect":
+            try:
+                entry = conn.disconnect(agent_id)
+            except Exception as exc:  # noqa: BLE001
+                log_diag(f"disconnect failed: {exc}", self._err)
+                return self._result(req_id, cmd, False, str(exc) or "Could not disconnect agent.")
+            cleaned = _sanitize_agent(entry)
+            label = cleaned.get("label") or clean_text(agent_id, STR_CAPS["agent"])
+            return self._result(req_id, cmd, True, f"Disconnected {label}.", agent=cleaned)
+
+        # guide
+        try:
+            raw_guide = conn.guide(agent_id)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"guide failed: {exc}", self._err)
+            return self._result(req_id, cmd, False, str(exc) or "Could not load guide.")
+        return self._result(
+            req_id, cmd, True, "Loaded setup guide.",
+            guide=_sanitize_guide(raw_guide),
+        )
+
+    def _cmd_export(self, req_id, params: dict) -> dict:
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "export", False, self.store_error or "Work log unavailable.")
+        days = params.get("days", reports.DEFAULT_EXPORT_DAYS)
+        fmt = params.get("fmt", "markdown")
+        try:
+            path = reports.export(st, days=days, fmt=fmt)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"export failed: {exc}", self._err)
+            return self._result(req_id, "export", False, str(exc) or "Export failed.")
+        clean_path = clean_text(path, STR_CAPS["path"])
+        return self._result(
+            req_id, "export", True, f"Saved export to {clean_path}.",
+            path=clean_path, fmt=clean_text(fmt, 16),
+        )
+
+    def handle_line(self, raw_line: bytes) -> tuple[dict | None, bool, bool]:
+        """Parse and dispatch one raw line (without trailing newline)."""
+        stripped = raw_line.strip()
+        if not stripped:
+            return None, False, False
+        try:
+            text = stripped.decode("utf-8")
+        except UnicodeDecodeError:
+            log_diag("received non-UTF-8 command line", self._err)
+            return self._result(None, None, False, "Command must be valid UTF-8 JSON."), False, False
+        try:
+            obj = json.loads(text)
+        except (ValueError, RecursionError):
+            log_diag("received malformed JSON command", self._err)
+            return self._result(None, None, False, "Command must be valid JSON."), False, False
+        if not isinstance(obj, dict):
+            return self._result(None, None, False, "Command must be a JSON object."), False, False
+        try:
+            return self.handle_command(obj)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"unexpected error: {type(exc).__name__}: {exc}", self._err)
+            req_id = _clean_req_id(obj.get("id"))
+            return self._result(req_id, None, False, "Internal error handling command."), False, False
+
+    def _write(self, out_stream, obj: dict) -> bool:
+        data = _encode_line(obj)
+        try:
+            out_stream.write(data)
+            out_stream.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+    def _process_chunk(self, chunk: bytes, buf: bytearray, discarding: bool,
+                       out_stream) -> tuple[bool, bool, bool]:
+        """Consume bytes into bounded line buffer.
+
+        Returns ``(discarding, should_quit, write_ok)``.
+        """
+        idx = 0
+        length = len(chunk)
+        while idx < length:
+            nl = chunk.find(b"\n", idx)
+            if discarding:
+                if nl < 0:
+                    return True, False, True
+                err_res = self._result(
+                    None, None, False, "Command line is too long (maximum 64 KiB)."
+                )
+                log_diag("discarded oversized stdin line", self._err)
+                if not self._write(out_stream, err_res):
+                    return False, True, False
+                discarding = False
+                idx = nl + 1
+                continue
+
+            if nl >= 0:
+                seg_len = nl - idx
+                if len(buf) + seg_len > MAX_LINE_BYTES:
+                    buf.clear()
+                    err_res = self._result(
+                        None, None, False, "Command line is too long (maximum 64 KiB)."
+                    )
+                    log_diag("discarded oversized stdin line", self._err)
+                    if not self._write(out_stream, err_res):
+                        return False, True, False
+                else:
+                    buf.extend(chunk[idx:nl])
+                    line = bytes(buf)
+                    buf.clear()
+                    res, emit_snap, quit_now = self.handle_line(line)
+                    if res is not None and not self._write(out_stream, res):
+                        return False, True, False
+                    if quit_now:
+                        return False, True, True
+                    if emit_snap and not self._write(out_stream, self.build_snapshot()):
+                        return False, True, False
+                idx = nl + 1
+            else:
+                rem = length - idx
+                if len(buf) + rem > MAX_LINE_BYTES:
+                    buf.clear()
+                    discarding = True
+                else:
+                    buf.extend(chunk[idx:])
+                break
+        return discarding, False, True
+
+    def _finish_eof(self, buf: bytearray, discarding: bool, out_stream) -> None:
+        if discarding:
+            err_res = self._result(
+                None, None, False, "Command line is too long (maximum 64 KiB)."
+            )
+            log_diag("discarded oversized stdin line at EOF", self._err)
+            self._write(out_stream, err_res)
+            return
+        if buf:
+            res, emit_snap, quit_now = self.handle_line(bytes(buf))
+            buf.clear()
+            if res is not None and not self._write(out_stream, res):
+                return
+            if not quit_now and emit_snap:
+                self._write(out_stream, self.build_snapshot())
+
+    def serve(self, in_stream, out_stream) -> int:
+        """Run the JSON-lines loop until quit or stdin EOF."""
+        try:
+            if not self._write(out_stream, self.build_snapshot()):
+                return 0
+
+            fd = None
+            try:
+                fd = in_stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                fd = None
+
+            if fd is None:
+                return self._serve_stream(in_stream, out_stream)
+            return self._serve_fd(fd, out_stream)
+        finally:
+            self.close()
+
+    def _serve_stream(self, in_stream, out_stream) -> int:
+        """Fallback loop for in-memory binary streams without an OS fileno."""
+        buf = bytearray()
+        discarding = False
+        while True:
+            chunk = in_stream.read(READ_CHUNK)
+            if not chunk:
+                self._finish_eof(buf, discarding, out_stream)
+                return 0
+            discarding, should_quit, write_ok = self._process_chunk(
+                chunk, buf, discarding, out_stream
+            )
+            if should_quit or not write_ok:
+                return 0
+
+    def _serve_fd(self, fd: int, out_stream) -> int:
+        """Selector-driven loop: instant stdin reads + 2 s DB change polling."""
+        selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
+        buf = bytearray()
+        discarding = False
+        next_poll = time.monotonic() + self.poll_interval
+
+        with selector_cls() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                now = time.monotonic()
+                wait = max(0.0, next_poll - now)
+                try:
+                    events = sel.select(timeout=wait)
+                except InterruptedError:
+                    continue
+
+                if events:
+                    try:
+                        chunk = os.read(fd, READ_CHUNK)
+                    except InterruptedError:
+                        continue
+                    except OSError as exc:
+                        log_diag(f"stdin read error: {exc.strerror}", self._err)
+                        return 0
+                    if not chunk:
+                        self._finish_eof(buf, discarding, out_stream)
+                        return 0
+                    discarding, should_quit, write_ok = self._process_chunk(
+                        chunk, buf, discarding, out_stream
+                    )
+                    if should_quit or not write_ok:
+                        return 0
+
+                now = time.monotonic()
+                if now >= next_poll:
+                    next_poll = now + self.poll_interval
+                    if self._db_changed():
+                        if not self._write(out_stream, self.build_snapshot()):
+                            return 0
+
+
+def main(argv=None) -> int:
+    os.umask(0o077)
+
+    def _terminate(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _terminate)
+    helper = Monitor()
+    try:
+        return helper.serve(sys.stdin.buffer, sys.stdout.buffer)
+    except (KeyboardInterrupt, SystemExit):
+        return 0
+    finally:
+        helper.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

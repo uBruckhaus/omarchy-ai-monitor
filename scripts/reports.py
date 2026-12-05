@@ -1,0 +1,650 @@
+"""AI Monitor reporting and export helpers (milestone 4).
+
+Builds user-facing views (today, history, stats) and atomic Markdown/JSON
+exports using ONLY the public ``store.py`` API (see docs/CONTRACT.md).
+
+Python 3 standard library only.  No network, no subprocesses.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import math
+import os
+import re
+import stat
+import tempfile
+import time
+
+__all__ = [
+    "ReportError",
+    "today",
+    "history",
+    "stats",
+    "export",
+    "default_export_dir",
+]
+
+MAX_DAYS = 365
+DEFAULT_HISTORY_DAYS = 30
+DEFAULT_EXPORT_DAYS = 30
+MAX_LIST_WORKS = 100
+MAX_AGENT_QUERIES = 20
+
+VALID_PERIODS = ("7d", "30d", "all")
+VALID_FORMATS = ("markdown", "json")
+
+_CONTROL_INLINE = re.compile(
+    "[\x00-\x1f\x7f-\x9f"
+    "\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffb"
+    "\ud800-\udfff]"
+)
+_CONTROL_MULTI = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    "\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffb"
+    "\ud800-\udfff]"
+)
+_MD_ESCAPE = re.compile(r"([\\`*_\[\]|<>#&])")
+
+
+class ReportError(ValueError):
+    """A readable reporting or export problem."""
+
+
+# --------------------------------------------------------------------------
+# Time and formatting helpers
+# --------------------------------------------------------------------------
+
+def _euid() -> int:
+    return os.geteuid()
+
+
+def _parse_iso_ts(text) -> int | None:
+    if not isinstance(text, str) or not 10 <= len(text) <= 40:
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(text.strip().replace("z", "Z"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+    try:
+        return int(parsed.timestamp())
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _local_date(ts: int) -> _dt.date:
+    return _dt.datetime.fromtimestamp(int(ts), tz=_dt.timezone.utc).astimezone().date()
+
+
+def _local_day(iso_text) -> str | None:
+    ts = _parse_iso_ts(iso_text)
+    if ts is None:
+        return None
+    return _local_date(ts).isoformat()
+
+
+def _store_now_ts(store, report: dict | None = None) -> int:
+    """Obtain the store's current epoch seconds via the public report() API."""
+    if report is None:
+        report = store.report(days=1, group_by="day")
+    period = report.get("period") if isinstance(report, dict) else None
+    to_iso = period.get("to") if isinstance(period, dict) else None
+    ts = _parse_iso_ts(to_iso)
+    return ts if ts is not None else int(time.time())
+
+
+def _validate_days(days, default: int) -> int:
+    if days is None:
+        return default
+    if isinstance(days, bool) or not isinstance(days, (int, float, str)):
+        raise ReportError("days must be a whole number between 1 and 365.")
+    try:
+        num = int(days) if isinstance(days, int) else int(float(str(days).strip()))
+    except (ValueError, OverflowError):
+        raise ReportError("days must be a whole number between 1 and 365.") from None
+    return min(max(num, 1), MAX_DAYS)
+
+
+def _int_seconds(value) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, num)
+
+
+def _nullable_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _nullable_cost(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return round(num, 6)
+
+
+def _format_duration(seconds: int) -> str:
+    seconds = _int_seconds(seconds)
+    if seconds == 0:
+        return "0 min"
+    if seconds < 60:
+        return "under 1 min"
+    minutes = seconds // 60
+    hours, mins = divmod(minutes, 60)
+    if hours:
+        return f"{hours} h {mins:02d} min"
+    return f"{mins} min"
+
+
+def _md_inline(text, cap: int = 500) -> str:
+    if text is None:
+        return ""
+    cleaned = _CONTROL_INLINE.sub(" ", str(text))
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > cap:
+        cleaned = cleaned[: cap - 1].rstrip() + "…"
+    return _MD_ESCAPE.sub(r"\\\1", cleaned)
+
+
+def _md_block(text, cap: int = 2000) -> str:
+    if text is None:
+        return ""
+    cleaned = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    cleaned = _CONTROL_MULTI.sub("", cleaned)
+    lines = [" ".join(line.split()) for line in cleaned.split("\n")]
+    cleaned = "\n".join(lines).strip()
+    if len(cleaned) > cap:
+        cleaned = cleaned[: cap - 1].rstrip() + "…"
+    return _MD_ESCAPE.sub(r"\\\1", cleaned)
+
+
+def _normalize_work(work: dict) -> dict:
+    item = dict(work)
+    item["active_seconds"] = _int_seconds(item.get("active_seconds"))
+    if not isinstance(item.get("highlights"), list):
+        item["highlights"] = []
+    if not isinstance(item.get("tags"), list):
+        item["tags"] = []
+    return item
+
+
+# --------------------------------------------------------------------------
+# Public reporting API
+# --------------------------------------------------------------------------
+
+def today(store) -> dict:
+    """Return today's open works (live) and finished works (newest first)."""
+    now_ts = _store_now_ts(store)
+    today_day = _local_date(now_ts).isoformat()
+
+    live = [_normalize_work(w) for w in store.active()]
+    # Query 2 days so a 25-hour local DST day is never clipped.
+    candidates = store.list(days=2, status="done", limit=MAX_LIST_WORKS)
+    done = []
+    for raw in candidates:
+        work = _normalize_work(raw)
+        ref = work.get("ended_at") or work.get("started_at") or work.get("updated_at")
+        if _local_day(ref) == today_day:
+            done.append(work)
+
+    done.sort(
+        key=lambda w: (
+            w.get("ended_at") or w.get("started_at") or "",
+            w.get("started_at") or "",
+            w.get("id") or "",
+        ),
+        reverse=True,
+    )
+    return {
+        "day": today_day,
+        "live": live,
+        "done": done,
+    }
+
+
+def history(store, *, days=DEFAULT_HISTORY_DAYS, topic=None, agent=None) -> list[dict]:
+    """Return works grouped by local day (YYYY-MM-DD), newest day first."""
+    clean_days = _validate_days(days, DEFAULT_HISTORY_DAYS)
+    works = store.list(
+        days=clean_days,
+        topic=topic,
+        agent=agent,
+        status="all",
+        limit=MAX_LIST_WORKS,
+    )
+    buckets: dict[str, list[dict]] = {}
+    for raw in works:
+        work = _normalize_work(raw)
+        ref = work.get("started_at") or work.get("ended_at") or work.get("updated_at")
+        day = _local_day(ref) or "unknown"
+        buckets.setdefault(day, []).append(work)
+
+    ordered_days = sorted(
+        buckets.keys(),
+        key=lambda d: (d != "unknown", d),
+        reverse=True,
+    )
+    result = []
+    for day in ordered_days:
+        day_works = buckets[day]
+        day_works.sort(
+            key=lambda w: (w.get("started_at") or "", w.get("id") or ""),
+            reverse=True,
+        )
+        result.append({"day": day, "works": day_works})
+    return result
+
+
+def _build_shares(groups: list[dict], total_seconds: int, total_works: int) -> list[dict]:
+    out = []
+    for grp in groups:
+        secs = _int_seconds(grp.get("active_seconds"))
+        works = max(0, int(grp.get("works") or 0))
+        if total_seconds > 0:
+            raw_share = secs / total_seconds
+        elif total_works > 0:
+            raw_share = works / total_works
+        else:
+            raw_share = 0.0
+        share = round(max(0.0, min(1.0, raw_share)), 4)
+        out.append({
+            "key": str(grp.get("key") or "unknown"),
+            "works": works,
+            "active_seconds": secs,
+            "share": share,
+        })
+    return out
+
+
+def _build_daily(store, daily_days: int, now_ts: int,
+                 rep_day: dict, agent_groups: list[dict]) -> list[dict]:
+    today_date = _local_date(now_ts)
+    calendar_days = [
+        (today_date - _dt.timedelta(days=offset)).isoformat()
+        for offset in range(daily_days - 1, -1, -1)
+    ]
+    day_set = set(calendar_days)
+
+    day_totals: dict[str, int] = {d: 0 for d in calendar_days}
+    for grp in rep_day.get("groups") or []:
+        key = grp.get("key")
+        if key in day_set:
+            day_totals[key] = _int_seconds(grp.get("active_seconds"))
+
+    per_day_agent: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
+    if not rep_day.get("items_truncated"):
+        for item in rep_day.get("items") or []:
+            day = _local_day(item.get("started_at"))
+            if day not in day_set:
+                continue
+            secs = _int_seconds(item.get("active_seconds"))
+            agent_key = item.get("agent") or "unknown"
+            bucket = per_day_agent[day]
+            bucket[agent_key] = bucket.get(agent_key, 0) + secs
+    else:
+        # More than 100 works in the window: query per-agent daily rollups.
+        seen_fold = set()
+        queried = 0
+        for grp in agent_groups:
+            if queried >= MAX_AGENT_QUERIES:
+                break
+            agent_key = str(grp.get("key") or "")
+            if not agent_key or agent_key == "unknown":
+                continue
+            folded = agent_key.casefold()
+            if folded in seen_fold:
+                continue
+            seen_fold.add(folded)
+            queried += 1
+            sub = store.report(days=daily_days, group_by="day", agent=agent_key)
+            for day_grp in sub.get("groups") or []:
+                day = day_grp.get("key")
+                if day not in day_set:
+                    continue
+                secs = _int_seconds(day_grp.get("active_seconds"))
+                if secs > 0:
+                    per_day_agent[day][agent_key] = secs
+        # Attribute any remaining active time (e.g. unnamed or long-tail agents).
+        for day in calendar_days:
+            accounted = sum(per_day_agent[day].values())
+            remainder = day_totals[day] - accounted
+            if remainder > 0:
+                key = "unknown" if queried < MAX_AGENT_QUERIES else "other"
+                per_day_agent[day][key] = per_day_agent[day].get(key, 0) + remainder
+
+    daily = []
+    for day in calendar_days:
+        agents_map = {
+            k: int(v)
+            for k, v in sorted(per_day_agent[day].items(), key=lambda kv: (-kv[1], kv[0]))
+            if v > 0
+        }
+        daily.append({
+            "day": day,
+            "active_seconds": int(day_totals[day]),
+            "by_agent": agents_map,
+        })
+    return daily
+
+
+def stats(store, *, period: str = "7d") -> dict:
+    """Aggregate totals, agent/topic shares, and daily series for 7d, 30d, or all."""
+    if period is None:
+        period = "7d"
+    if not isinstance(period, str) or period not in VALID_PERIODS:
+        raise ReportError('period must be "7d", "30d", or "all".')
+
+    if period == "7d":
+        days, daily_days = 7, 7
+    elif period == "30d":
+        days, daily_days = 30, 30
+    else:
+        days, daily_days = MAX_DAYS, 30
+
+    rep_agent = store.report(days=days, group_by="agent")
+    rep_topic = store.report(days=days, group_by="topic")
+    rep_day = store.report(days=daily_days, group_by="day")
+    now_ts = _store_now_ts(store, rep_agent)
+
+    raw_totals = rep_agent.get("totals") or {}
+    total_works = max(0, int(raw_totals.get("works") or 0))
+    total_seconds = _int_seconds(raw_totals.get("active_seconds"))
+
+    totals = {
+        "works": total_works,
+        "active_seconds": total_seconds,
+        "input_tokens": _nullable_int(raw_totals.get("input_tokens")),
+        "output_tokens": _nullable_int(raw_totals.get("output_tokens")),
+        "cost_usd": _nullable_cost(raw_totals.get("cost_usd")),
+    }
+
+    agent_groups = rep_agent.get("groups") or []
+    topic_groups = rep_topic.get("groups") or []
+
+    by_agent = _build_shares(agent_groups, total_seconds, total_works)
+    by_topic = _build_shares(topic_groups, total_seconds, total_works)
+
+    if daily_days == days:
+        daily_agents = agent_groups
+    else:
+        daily_agents = store.report(days=daily_days, group_by="agent").get("groups") or []
+    daily = _build_daily(store, daily_days, now_ts, rep_day, daily_agents)
+
+    return {
+        "period": period,
+        "totals": totals,
+        "by_agent": by_agent,
+        "by_topic": by_topic,
+        "daily": daily,
+    }
+
+
+# --------------------------------------------------------------------------
+# Export helpers and public export()
+# --------------------------------------------------------------------------
+
+def default_export_dir() -> str:
+    """Default export directory: ~/Documents/AI Monitor."""
+    return os.path.join(os.path.expanduser("~"), "Documents", "AI Monitor")
+
+
+def _prepare_export_dir(path: str) -> str:
+    """Create (0700) and verify the export folder, refusing symlinks and foreign owners."""
+    raw = os.path.expanduser(str(path))
+    if not raw or "\x00" in raw:
+        raise ReportError("Export folder path is invalid.")
+    abs_path = os.path.abspath(raw)
+
+    # Check existing path before any mkdir so a symlink is refused immediately.
+    try:
+        lst = os.lstat(abs_path)
+    except FileNotFoundError:
+        lst = None
+    except OSError as exc:
+        raise ReportError(f"Cannot inspect export folder {abs_path}: {exc.strerror}.") from None
+
+    if lst is not None:
+        if stat.S_ISLNK(lst.st_mode):
+            raise ReportError(f"Refusing export folder {abs_path}: it is a symbolic link.")
+        if not stat.S_ISDIR(lst.st_mode):
+            raise ReportError(f"Refusing export folder {abs_path}: it is not a folder.")
+    else:
+        parent = os.path.dirname(abs_path)
+        old_umask = os.umask(0o077)
+        try:
+            try:
+                if parent and parent != abs_path:
+                    os.makedirs(parent, mode=0o700, exist_ok=True)
+                os.mkdir(abs_path, 0o700)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ReportError(
+                    f"Cannot create export folder {abs_path}: {exc.strerror}."
+                ) from None
+        finally:
+            os.umask(old_umask)
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(abs_path, flags)
+    except OSError as exc:
+        raise ReportError(f"Refusing export folder {abs_path}: {exc.strerror}.") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ReportError(f"Refusing export folder {abs_path}: it is not a folder.")
+        if st.st_uid != _euid():
+            raise ReportError(f"Refusing export folder {abs_path}: it belongs to another user.")
+        if st.st_mode & 0o022:
+            raise ReportError(
+                f"Refusing export folder {abs_path}: other users can write to it."
+            )
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return abs_path
+
+
+def _check_export_target_file(dest_path: str) -> None:
+    try:
+        st = os.lstat(dest_path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ReportError(f"Cannot inspect export file {dest_path}: {exc.strerror}.") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise ReportError(f"Refusing export file {dest_path}: it is a symbolic link.")
+    if not stat.S_ISREG(st.st_mode):
+        raise ReportError(f"Refusing export file {dest_path}: it is not a regular file.")
+    if st.st_uid != _euid():
+        raise ReportError(f"Refusing export file {dest_path}: it belongs to another user.")
+
+
+def _atomic_write_0600(directory: str, dest_path: str, content: str) -> None:
+    payload = content.encode("utf-8")
+    old_umask = os.umask(0o077)
+    fd = None
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".ai-monitor-", suffix=".tmp", dir=directory)
+    except OSError as exc:
+        raise ReportError(f"Cannot create export file in {directory}: {exc.strerror}.") from None
+    finally:
+        os.umask(old_umask)
+
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            chunk = os.write(fd, view[written:])
+            if chunk <= 0:
+                raise OSError("short write")
+            written += chunk
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_path, dest_path)
+        tmp_path = None
+    except OSError as exc:
+        raise ReportError(f"Could not write export file {dest_path}: {exc.strerror}.") from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _render_markdown(period: dict, totals: dict, days_grouped: list[dict],
+                     clean_days: int) -> str:
+    start = _md_inline(str(period.get("from", ""))[:10], 20)
+    end = _md_inline(str(period.get("to", ""))[:10], 20)
+    total_works = max(0, int(totals.get("works") or 0))
+    total_secs = _int_seconds(totals.get("active_seconds"))
+
+    lines = [
+        "# AI Monitor — Work Log",
+        "",
+        f"Period: {start} to {end} ({clean_days} days)",
+        f"Works: {total_works} · Active time: {_format_duration(total_secs)}",
+    ]
+
+    usage_bits = []
+    itok = totals.get("input_tokens")
+    otok = totals.get("output_tokens")
+    if itok is not None or otok is not None:
+        tok_parts = []
+        if itok is not None:
+            tok_parts.append(f"{int(itok):,} in")
+        if otok is not None:
+            tok_parts.append(f"{int(otok):,} out")
+        usage_bits.append("Tokens: " + ", ".join(tok_parts))
+    cost = totals.get("cost_usd")
+    if cost is not None:
+        usage_bits.append(f"Cost: ${float(cost):,.2f}")
+    if usage_bits:
+        lines.append(" · ".join(usage_bits))
+
+    if not days_grouped:
+        lines += ["", "No work entries recorded in this period."]
+        return "\n".join(lines) + "\n"
+
+    exported_count = 0
+    for day_entry in days_grouped:
+        day_label = _md_inline(day_entry.get("day") or "unknown", 32)
+        lines += ["", f"## {day_label}"]
+        for work in day_entry.get("works") or []:
+            exported_count += 1
+            title = _md_inline(work.get("title") or "Untitled work", 160)
+            agent = _md_inline(work.get("agent") or "Unknown agent", 80)
+            topic = _md_inline(work.get("topic") or "General", 60)
+            duration = _format_duration(_int_seconds(work.get("active_seconds")))
+            state = work.get("outcome") or work.get("status") or ""
+            state_label = _md_inline(str(state).replace("_", " "), 40)
+
+            meta_parts = [f"Agent: {agent}", f"Topic: {topic}", f"Time: {duration}"]
+            if state_label:
+                meta_parts.append(f"Status: {state_label}")
+
+            lines += ["", f"### {title}", f"- {' · '.join(meta_parts)}"]
+
+            summary = _md_block(work.get("summary"), 2000)
+            if summary:
+                lines += ["", summary]
+
+            highlights = work.get("highlights") or []
+            clean_highlights = [_md_inline(h, 200) for h in highlights if _md_inline(h, 200)]
+            if clean_highlights:
+                lines += ["", "Highlights:"]
+                for bullet in clean_highlights:
+                    lines.append(f"- {bullet}")
+
+    if total_works > exported_count:
+        lines += ["", f"Showing the latest {exported_count} of {total_works} works."]
+
+    return "\n".join(lines) + "\n"
+
+
+def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
+           target_dir: str | None = None) -> str:
+    """Export work history atomically as Markdown or JSON and return the file path."""
+    if not isinstance(fmt, str) or fmt not in VALID_FORMATS:
+        raise ReportError('fmt must be "markdown" or "json".')
+    clean_days = _validate_days(days, DEFAULT_EXPORT_DAYS)
+
+    directory = _prepare_export_dir(default_export_dir() if target_dir is None else target_dir)
+
+    rep = store.report(days=clean_days, group_by="day")
+    now_ts = _store_now_ts(store, rep)
+    today_day = _local_date(now_ts).isoformat()
+
+    raw_totals = rep.get("totals") or {}
+    totals = {
+        "works": max(0, int(raw_totals.get("works") or 0)),
+        "active_seconds": _int_seconds(raw_totals.get("active_seconds")),
+        "input_tokens": _nullable_int(raw_totals.get("input_tokens")),
+        "output_tokens": _nullable_int(raw_totals.get("output_tokens")),
+        "cost_usd": _nullable_cost(raw_totals.get("cost_usd")),
+    }
+    period = rep.get("period") if isinstance(rep.get("period"), dict) else {}
+    days_grouped = history(store, days=clean_days)
+
+    ext = "md" if fmt == "markdown" else "json"
+    filename = f"ai-monitor-{today_day}.{ext}"
+    dest_path = os.path.join(directory, filename)
+    _check_export_target_file(dest_path)
+
+    if fmt == "markdown":
+        content = _render_markdown(period, totals, days_grouped, clean_days)
+    else:
+        exported_count = sum(len(d["works"]) for d in days_grouped)
+        payload = {
+            "v": 1,
+            "exported_at": period.get("to") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+            "period": {
+                "from": period.get("from"),
+                "to": period.get("to"),
+                "days": clean_days,
+            },
+            "totals": totals,
+            "days": days_grouped,
+        }
+        if totals["works"] > exported_count:
+            payload["truncated"] = True
+        content = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+
+    _atomic_write_0600(directory, dest_path, content)
+    return dest_path
