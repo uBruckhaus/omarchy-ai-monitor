@@ -1280,7 +1280,7 @@ class MutedTopicTest(StoreTestCase):
         s.log("More quiz", "Done.", topic="QA")  # a different topic: still recorded
         self.assertEqual(s.delete_topic("Q&A", confirm=True), 0)
         self.assertEqual(s.delete_topic("tax & finance", confirm=True), 1)
-        self.assertEqual([w["title"] for w in s.list(topic="QA", days=7)], ["More quiz", "Quiz"])
+        self.assertEqual(sorted(w["title"] for w in s.list(topic="QA", days=7)), ["More quiz", "Quiz"])
         # Markup-only topics are their own topic, not the default one.
         self.assertNotEqual(store.topic_key("<>"), store.topic_key(""))
         self.mute("&")
@@ -1291,6 +1291,13 @@ class MutedTopicTest(StoreTestCase):
         s.log("A", "Done.", topic="R&D")
         self.assertEqual([w["title"] for w in s.list(topic="RD", days=7)], ["A"])
         self.assertEqual(s.report(days=7, topic="R&D")["filters"]["topic"], "R&D")
+
+    def test_hand_written_muted_entries_are_cleaned(self):
+        s = self.open()
+        self.mute("\ufeffWebsite\u200b", "tax\ud800", "\x01" * 5)
+        self.assertNotIn("\ud800", "".join(store.muted_topics()))
+        with self.assertRaises(store.TopicMuted):
+            s.log("Header", "Done.", topic="Website")
 
     def test_older_overlong_muted_keys_still_match(self):
         s = self.open()

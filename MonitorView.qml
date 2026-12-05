@@ -296,9 +296,9 @@ PanelKeyCatcher {
         // The other view deleted tasks: numbers shown here are out of date.
         if (cmd === "topic_delete" && res.ok) {
           var other = typeof res.key === "string" ? res.key : ""
-          if (other !== "") {
-            root.knownTopics = root.knownTopics.filter(function(t) { return Model.topicKey(t) !== other })
-            if (Model.topicKey(root.historyTopic) === other) root.historyTopic = ""
+          if (other !== "" && !root.topicStillKept(res.topics, other)) {
+            root.knownTopics = root.knownTopics.filter(function(t) { return Model.topicKey(t) !== Model.topicKey(other) })
+            if (Model.topicKey(root.historyTopic) === Model.topicKey(other)) root.historyTopic = ""
           }
           root.statsData = null
           if (root.active) root.refreshPageData()
@@ -313,8 +313,11 @@ PanelKeyCatcher {
         root.settingsMessage = root.tn("clearedN", res.deleted || 0)
         // Forget the deleted topic in the History filter and reload what shows it.
         var gone = typeof res.key === "string" && res.key !== "" ? res.key : (meta ? meta.key : "")
-        root.knownTopics = root.knownTopics.filter(function(t) { return Model.topicKey(t) !== gone })
-        if (Model.topicKey(root.historyTopic) === gone) root.historyTopic = ""
+        // e.g. "QA" stays in the filter when "Q&A" went.
+        if (gone !== "" && !root.topicStillKept(res.topics, gone)) {
+          root.knownTopics = root.knownTopics.filter(function(t) { return Model.topicKey(t) !== Model.topicKey(gone) })
+          if (Model.topicKey(root.historyTopic) === Model.topicKey(gone)) root.historyTopic = ""
+        }
         root.statsData = null
         root.refreshPageData()
       }
@@ -580,6 +583,11 @@ PanelKeyCatcher {
   // Settings → Topics: [{topic, key, works, muted}] from monitor.py (works = finished
   // works kept). A topic switched off is stored in config.json muted_topics.
   property var topicsInfo: []
+  // Another topic that looks the same in the panel ("Q&A" and "QA") still has tasks.
+  function topicStillKept(topics, key) {
+    if (!Array.isArray(topics) || key === "") return false
+    return topics.some(function(t) { return t && t.works > 0 && Model.topicKey(t.key) === Model.topicKey(key) })
+  }
   property string topicBusyKey: ""
   property string topicConfirmKey: ""   // asked once: "Really delete N tasks?"
   onSettingsOpenChanged: {

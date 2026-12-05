@@ -469,11 +469,15 @@ def muted_topics(config=None) -> list:
         return []
     out, seen = [], set()
     for item in itertools.islice(raw, MAX_MUTED_TOPICS * 4):
-        if not isinstance(item, str) or not sanitize_text(item, CAPS["topic"]):
+        if not isinstance(item, str):
             continue
-        # A stored entry is already a key: normalize it without cleaning it again
-        # (older versions could store keys longer than 60 after casefold).
-        key = _key_norm(item)
+        # Cleaned like any text (also hand-written entries), with room for keys an
+        # older version stored longer than 60 after casefold (at most 3x), then
+        # normalized without the 60-cap ellipsis so they still match.
+        cleaned = sanitize_text(item, CAPS["topic"] * 3)
+        if not cleaned:
+            continue
+        key = _key_norm(cleaned)
         if not key or key in seen:
             continue
         seen.add(key)
