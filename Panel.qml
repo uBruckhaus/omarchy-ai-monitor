@@ -51,6 +51,19 @@ Panel {
   readonly property int effectivePanelWidth: root.resizing ? root.dragWidth : root.panelWidthSetting
   readonly property int effectivePanelHeight: root.resizing ? root.dragHeight : root.panelHeightSetting
 
+  // ------------------------------------------------------------------ wide layout
+  // From 680 px on, pages use two columns (at most two: at 900 px each column is
+  // about as wide as the default 450 px panel). Everything derives from the
+  // page width (scroller.width); the height only counts when one is set, so an
+  // automatic height never feeds back into the layout.
+  readonly property real pageWidth: scroller ? scroller.width : 0
+  readonly property bool wide: root.pageWidth >= Style.space(680)
+  readonly property bool tall: root.effectivePanelHeight > 0 && scroller !== null && scroller.height >= Style.space(700)
+  readonly property real colGap: Style.space(12)
+  readonly property real halfWidth: Math.max(0, Math.floor((root.pageWidth - root.colGap) / 2))
+  readonly property real mapLeftW: Math.max(0, Math.floor((root.pageWidth - root.colGap) * 0.56))
+  readonly property real mapRightW: Math.max(0, root.pageWidth - root.colGap - root.mapLeftW)
+
   readonly property string lang: hostWidget ? hostWidget.lang : "en"
   readonly property string languageSetting: hostWidget ? hostWidget.languageSetting : "auto"
   readonly property string systemLang: hostWidget ? hostWidget.systemLang : "en"
@@ -67,6 +80,11 @@ Panel {
   readonly property int connectedCount: root.agents.filter(function(a) { return a.connected }).length
   readonly property int foundCount: root.agents.filter(function(a) { return a.installed }).length
   property real nowMs: Date.now()
+  // The time on minute steps: timelines follow it, so the 1 s clock tick does not
+  // rebuild their blocks every second.
+  readonly property real minuteMs: Math.floor(root.nowMs / 60000) * 60000
+  readonly property int todaySeconds: root.doneToday.reduce(function(sum, w) { return sum + (Number(w.active_seconds) || 0) }, 0)
+  readonly property string todayDay: (root.snapshot.today && root.snapshot.today.day) || Model.localDay(new Date(root.minuteMs))
 
   // ------------------------------------------------------------------ pages
   property string page: "map"
@@ -91,6 +109,20 @@ Panel {
     root.confirmClear = false
     root.refreshPageData()
   }
+  // Help and Settings never show at the same time.
+  function openHelp() {
+    root.settingsOpen = false
+    root.confirmClear = false
+    root.helpOpen = true
+  }
+  function openSettings() {
+    root.helpOpen = false
+    root.settingsOpen = true
+  }
+  // A new page or sub-page starts at its top.
+  function scrollToTop() { if (scroller) scroller.contentY = 0 }
+  onPageChanged: root.scrollToTop()
+  onHelpOpenChanged: root.scrollToTop()
   // Esc and Backspace step back one level: help / settings, an open agent card,
   // then (Esc only) the panel itself.
   function goBack(closeAtEnd) {
@@ -496,6 +528,7 @@ Panel {
   property string topicBusyKey: ""
   property string topicConfirmKey: ""   // asked once: "Really delete N tasks?"
   onSettingsOpenChanged: {
+    root.scrollToTop()
     root.topicConfirmKey = ""
     if (root.settingsOpen) root.requestTopics()
   }
@@ -617,6 +650,47 @@ Panel {
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: tab.activated()
+    }
+  }
+
+  // A quiet chip right of the page tabs on a wide panel (live, today, connected).
+  component SummaryChip: Rectangle {
+    id: chip
+    property string label: ""
+    property color dotColor: "transparent"
+    signal activated()
+    implicitWidth: chipText.implicitWidth + Style.space(14)
+    implicitHeight: chipText.implicitHeight + Style.space(6)
+    width: implicitWidth
+    height: implicitHeight
+    radius: Math.min(root.corners.control, height / 2)
+    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, chipMouse.containsMouse ? 0.08 : 0.035)
+    border.width: 1
+    border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16)
+    Text {
+      id: chipText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: (chip.dotColor.a > 0 ? "● " : "") + chip.label
+      color: chipMouse.containsMouse ? root.fg : root.dim
+      font.family: root.font
+      font.pixelSize: Style.font.caption
+      // The dot in its own colour, over the first character.
+      Text {
+        visible: chip.dotColor.a > 0
+        textFormat: Text.PlainText
+        text: "●"
+        color: chip.dotColor
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+      }
+    }
+    MouseArea {
+      id: chipMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: chip.activated()
     }
   }
 
@@ -978,7 +1052,7 @@ Panel {
         // 1-4 switch pages, ? opens the help (when no settings or help page covers them).
         var pages = ({ "1": "map", "2": "today", "3": "history", "4": "stats" })
         if (pages[text] !== undefined && !root.settingsOpen && !root.helpOpen) { root.setPage(pages[text]); return }
-        if (text === "?") root.helpOpen = !root.helpOpen
+        if (text === "?") { if (root.helpOpen) root.helpOpen = false; else root.openHelp() }
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -1030,7 +1104,7 @@ Panel {
                   foreground: root.fg
                   fontFamily: root.font
                   tooltipText: root.t("help")
-                  onClicked: root.helpOpen = true
+                  onClicked: root.openHelp()
                 }
                 Button {
                   id: gearButton
@@ -1047,7 +1121,7 @@ Panel {
                   foreground: root.fg
                   fontFamily: root.font
                   tooltipText: root.t("settings")
-                  onClicked: root.settingsOpen = true
+                  onClicked: root.openSettings()
                 }
               }
             }
@@ -1558,12 +1632,46 @@ Panel {
             spacing: Style.space(10)
 
             PanelSeparator { width: parent.width; foreground: root.fg }
-            Row {
-              spacing: Style.space(6)
-              PageTab { label: root.t("tabMap"); icon: 0xF1049; active: root.page === "map"; onActivated: root.setPage("map") }
-              PageTab { label: root.t("tabToday"); icon: 0xF00ED; active: root.page === "today"; onActivated: root.setPage("today") }
-              PageTab { label: root.t("tabHistory"); icon: 0xF02DA; active: root.page === "history"; onActivated: root.setPage("history") }
-              PageTab { label: root.t("tabStats"); icon: 0xF0128; active: root.page === "stats"; onActivated: root.setPage("stats") }
+            Item {
+              id: tabsBar
+              width: parent.width
+              height: tabsRow.implicitHeight
+              Row {
+                id: tabsRow
+                spacing: Style.space(6)
+                PageTab { label: root.t("tabMap"); icon: 0xF1049; active: root.page === "map"; onActivated: root.setPage("map") }
+                PageTab { label: root.t("tabToday"); icon: 0xF00ED; active: root.page === "today"; onActivated: root.setPage("today") }
+                PageTab { label: root.t("tabHistory"); icon: 0xF02DA; active: root.page === "history"; onActivated: root.setPage("history") }
+                PageTab { label: root.t("tabStats"); icon: 0xF0128; active: root.page === "stats"; onActivated: root.setPage("stats") }
+              }
+              // Wide panel: a short summary right of the tabs. Hidden through opacity
+              // (not visible), so its width can be measured to see whether it fits next
+              // to long tab names (German, Polish).
+              Row {
+                id: summaryChips
+                readonly property bool fits: root.wide
+                  && tabsBar.width - tabsRow.implicitWidth - Style.space(16) >= summaryChips.implicitWidth
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+                opacity: summaryChips.fits ? 1 : 0
+                enabled: summaryChips.fits
+                SummaryChip {
+                  visible: root.activeWorks.length > 0
+                  dotColor: root.green
+                  label: root.tn("heroActiveN", root.activeWorks.length)
+                  onActivated: root.setPage("today")
+                }
+                SummaryChip {
+                  label: root.tn("heroToday", root.doneToday.length)
+                    + (root.todaySeconds > 0 ? " · " + root.durationText(root.todaySeconds) : "")
+                  onActivated: root.setPage("today")
+                }
+                SummaryChip {
+                  label: root.connectedCount > 0 ? root.tn("heroConnectedN", root.connectedCount) : root.t("heroNoneConnected")
+                  onActivated: root.setPage("map")
+                }
+              }
             }
 
             Caption {
