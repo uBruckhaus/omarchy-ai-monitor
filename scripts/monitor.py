@@ -14,7 +14,8 @@ are closed at start and, while works are open, at most every 60 s
 
 Protocol:
   stdout:
-    {"v":1, "type":"snapshot", "today":..., "stats7":..., "agents":[...], "error":null|str}
+    {"v":1, "type":"snapshot", "today":..., "stats7":..., "agents":[...], "error":null|str,
+     "agents_read_history":bool}
     {"v":1, "type":"result", "id":..., "cmd":..., "ok":bool, "message":str, ...}
     (connect/disconnect/undo results may carry "warning": a step that was skipped)
   stdin (one JSON object per line, <= 64 KiB):
@@ -29,6 +30,8 @@ Protocol:
     {"cmd":"export", "id":..., "days":30}             (Markdown into ~/Documents/AI Monitor)
     {"cmd":"settings", "id":...}                       (read the settings)
     {"cmd":"settings", "id":..., "retention_days":30|90|365|null}   (write + prune)
+    {"cmd":"settings", "id":..., "agents_read_history":true|false}
+                                                       (connected agents may read the history)
     {"cmd":"clear_all", "id":..., "confirm":true}      (delete all finished works)
     {"cmd":"billing", "id":..., "agent":"claude", "type":"subscription"|"per_use"|"local"|"free"|null,
      "plan":"Claude Max"|null}                         (how the user pays for an agent)
@@ -642,19 +645,23 @@ def _check_own_dir(path: str) -> None:
 
 
 def read_settings() -> dict:
-    """{"retention_days": int|None, "problem": str|None} as the store reads them."""
+    """{"retention_days": int|None, "agents_read_history": bool, "problem": str|None}
+    as the store and the MCP server read them (an unusable file: read history off)."""
     config = store_module._read_config()
+    read_history = store_module.agents_read_history(config) if config is not None else False
     if config is None:
         return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
+                "agents_read_history": False,
                 "problem": "The settings file " + store_module.config_path() + " cannot be used "
                            "(damaged, or other accounts can change it or its folder), so old "
                            "works are not deleted and nothing is saved. Fix or delete it."}
     value = config.get("retention_days", store_module.DEFAULT_RETENTION_DAYS)
     if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
         return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
+                "agents_read_history": read_history,
                 "problem": "The settings file holds an unknown history length, so old works "
                            "are not deleted. Saving a choice here fixes it."}
-    return {"retention_days": value, "problem": None}
+    return {"retention_days": value, "agents_read_history": read_history, "problem": None}
 
 
 def write_settings(retention_days) -> str:
@@ -988,6 +995,7 @@ class Monitor:
             "stats7": stats7_data,
             "agents": agents_data,
             "error": error_text,
+            "agents_read_history": store_module.agents_read_history(),
         }
         if truncated:
             snapshot["truncated"] = True
@@ -1215,7 +1223,8 @@ class Monitor:
     def _settings_payload(self) -> dict:
         info = read_settings()
         return {
-            "settings": {"retention_days": info["retention_days"]},
+            "settings": {"retention_days": info["retention_days"],
+                         "agents_read_history": info["agents_read_history"]},
             **self._topics_payload(),
             **({"problem": clean_text(info["problem"], STR_CAPS["problem"])} if info["problem"] else {}),
         }
@@ -1309,22 +1318,37 @@ class Monitor:
                             **self._settings_payload())
 
     def _cmd_settings(self, req_id, params: dict) -> tuple[dict, bool]:
-        """Read the settings, or write retention_days and prune right away."""
-        if "retention_days" not in params:
+        """Read the settings, or write retention_days (and prune right away) and/or
+        agents_read_history.  Both values are checked before anything is written."""
+        has_days = "retention_days" in params
+        has_read = "agents_read_history" in params
+        if not has_days and not has_read:
             return self._result(req_id, "settings", True, "Loaded settings.",
                                 **self._settings_payload()), False
-        ok, days = _clean_retention(params.get("retention_days"))
-        if not ok:
+        days = None
+        if has_days:
+            ok, days = _clean_retention(params.get("retention_days"))
+            if not ok:
+                return self._result(req_id, "settings", False,
+                                    "Keep history must be 30, 90 or 365 days, or forever."), False
+        read_history = params.get("agents_read_history")
+        if has_read and not isinstance(read_history, bool):
             return self._result(req_id, "settings", False,
-                                "Keep history must be 30, 90 or 365 days, or forever."), False
+                                "Assistants may read the history must be on or off."), False
+
+        def change(data):
+            if has_days:
+                data["retention_days"] = days
+            if has_read:
+                data["agents_read_history"] = read_history
         try:
-            write_settings(days)
+            write_config(change)
         except SettingsError as exc:
             log_diag(f"settings write failed: {exc}", self._err)
             return self._result(req_id, "settings", False, str(exc),
                                 **self._settings_payload()), False
         pruned = 0
-        st = self._ensure_store()
+        st = self._ensure_store() if has_days else None
         if st is not None:
             try:
                 pruned = st.prune()

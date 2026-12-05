@@ -19,7 +19,7 @@ import sys
 
 SERVER_NAME = "ai-monitor"
 SERVER_TITLE = "AI Monitor"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.1.1"
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_PROTOCOL = PROTOCOL_VERSIONS[0]
@@ -51,6 +51,14 @@ INSTRUCTIONS = (
     "secrets, no copies of the user's prompts or private details. "
     "For a small task that is already done, call work_log once instead."
 )
+
+# Settings → Assistants may read the history (config.json agents_read_history, off by
+# default). Without it a connection is write-only: the read tools, resources and the
+# digest prompt are not listed, and calling them anyway gets this refusal (no data).
+READ_REFUSAL = ("Reading the history is switched off in AI Monitor "
+                "(Settings → Assistants may read the history).")
+READ_TOOLS = ("work_list", "work_report")
+READ_PROMPTS = ("work_digest",)
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 _DIGITS_1_3 = re.compile(r"[0-9]{1,3}")
@@ -294,9 +302,12 @@ def _field_schema(spec):
     return out
 
 
-def tool_definitions():
+def tool_definitions(read_history=False):
+    """The tools to list; the read tools only with the user's opt-in."""
     defs = []
     for tool in TOOLS:
+        if tool["name"] in READ_TOOLS and not read_history:
+            continue
         schema = {
             "type": "object",
             "properties": {name: _field_schema(spec) for name, spec in tool["fields"].items()},
@@ -450,9 +461,12 @@ class MCPServer:
     """One MCP connection. `open_store` is the store.py factory (or a fake in tests)."""
 
     def __init__(self, open_store, store_error=Exception, owner_pid=None, owner_starttime=None,
-                 data_dir=None):
+                 data_dir=None, history_allowed=None):
         self._open_store = open_store
         self._store_error = store_error
+        # Callable -> bool: the user's opt-in (store.agents_read_history), asked on
+        # every request so a change in Settings counts at once. None means off.
+        self._history_allowed = history_allowed
         self._data_dir = data_dir
         self.owner_pid = os.getpid() if owner_pid is None else owner_pid
         self.owner_starttime = own_starttime() if owner_starttime is None else owner_starttime
@@ -461,6 +475,16 @@ class MCPServer:
         self.client_name = None
         self.client_version = None
         self.protocol_version = None
+
+    def read_history_allowed(self):
+        """True only when the opt-in reader says exactly True; any failure means off."""
+        if self._history_allowed is None:
+            return False
+        try:
+            return self._history_allowed() is True
+        except Exception as exc:  # noqa: BLE001 - unreadable settings: stay write-only
+            log_error("reading the history setting failed: %s" % type(exc).__name__)
+            return False
 
     # ---- lifecycle
 
@@ -637,15 +661,20 @@ class MCPServer:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": tool_definitions()}
+            return {"tools": tool_definitions(self.read_history_allowed())}
         if method == "tools/call":
             return self._tools_call(params)
         if method == "resources/list":
+            # Both resources show works of every agent: only with the opt-in.
+            if not self.read_history_allowed():
+                return {"resources": []}
             return {"resources": [dict(r) for r in RESOURCES]}
         if method == "resources/read":
             return self._resources_read(params)
         if method == "prompts/list":
-            return {"prompts": [dict(p) for p in PROMPTS]}
+            allowed = self.read_history_allowed()
+            return {"prompts": [dict(p) for p in PROMPTS
+                                if allowed or p["name"] not in READ_PROMPTS]}
         if method == "prompts/get":
             return self._prompts_get(params)
         raise _ProtocolError(METHOD_NOT_FOUND, "Method not found: %s" % _clean(method, 64))
@@ -688,6 +717,10 @@ class MCPServer:
         tool = TOOLS_BY_NAME.get(name)
         if tool is None:
             raise _ProtocolError(INVALID_PARAMS, "Unknown tool: %s" % _clean(name, 64))
+        if name in READ_TOOLS and not self.read_history_allowed():
+            # Before the arguments and the store are looked at: the refusal is the
+            # same fixed text whatever was asked.
+            return {"content": [{"type": "text", "text": READ_REFUSAL}], "isError": True}
         args = params.get("arguments")
         if args is None:
             args = {}
@@ -723,6 +756,8 @@ class MCPServer:
             raise _ProtocolError(INVALID_PARAMS, "Invalid params: missing uri")
         if uri not in ("aimonitor://active", "aimonitor://recent"):
             raise _ProtocolError(RESOURCE_NOT_FOUND, "Resource not found: %s" % _clean(uri, 100))
+        if not self.read_history_allowed():
+            raise _ProtocolError(RESOURCE_NOT_FOUND, READ_REFUSAL)
         if self.store is None:
             raise _ProtocolError(INTERNAL_ERROR, "AI Monitor storage is unavailable")
         try:
@@ -748,7 +783,7 @@ class MCPServer:
         if name == "finish_and_summarize":
             work_id = args.get("work_id")
             if work_id in (None, ""):
-                target = "the work you started (call work_list with status 'active' if unsure)"
+                target = "the work you started in this conversation"
                 call = "work_finish"
             elif isinstance(work_id, str) and _SAFE_ID_RE.match(work_id):
                 target = "work %s" % work_id
@@ -765,6 +800,8 @@ class MCPServer:
             return {"description": "Finish the current work with a plain-language summary.",
                     "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
         if name == "work_digest":
+            if not self.read_history_allowed():
+                raise _ProtocolError(INVALID_PARAMS, READ_REFUSAL)
             days = args.get("days", "7")
             if isinstance(days, int) and not isinstance(days, bool):
                 days = str(days)
@@ -793,7 +830,7 @@ class MCPServer:
             owner_pid=self.owner_pid, owner_starttime=self.owner_starttime)
         text = ("Started work %s: %s\nCall work_finish with work_id \"%s\" and a plain-language "
                 "summary when the task is done." % (work.get("id"), work.get("title"), work.get("id")))
-        return _tool_ok(text, work)
+        return _tool_ok(text, _own_work(work))
 
     def _tool_work_update(self, a):
         work = self.store.update(
@@ -801,20 +838,22 @@ class MCPServer:
             status=a.get("status"), note=a.get("note"),
             add_highlights=a.get("add_highlights"), add_tags=a.get("add_tags"),
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
-            cost_usd=a.get("cost_usd"), owner_pid=self.owner_pid)
+            cost_usd=a.get("cost_usd"), owner_pid=self.owner_pid,
+            owner_starttime=self.owner_starttime)
         text = "Updated work %s: %s (%s)." % (work.get("id"), work.get("title"), work.get("status"))
-        return _tool_ok(text, work)
+        return _tool_ok(text, _own_work(work))
 
     def _tool_work_finish(self, a):
         work = self.store.finish(
             a.get("work_id"), summary=a["summary"], highlights=a.get("highlights"),
             outcome=a.get("outcome", "done"), duration_minutes=a.get("duration_minutes"),
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
-            cost_usd=a.get("cost_usd"), owner_pid=self.owner_pid)
+            cost_usd=a.get("cost_usd"), owner_pid=self.owner_pid,
+            owner_starttime=self.owner_starttime)
         text = "Finished work %s: %s (%s, %s)." % (
             work.get("id"), work.get("title"), work.get("outcome"),
             _format_duration(work.get("active_seconds")))
-        return _tool_ok(text, work)
+        return _tool_ok(text, _own_work(work))
 
     def _tool_work_log(self, a):
         started_at = a.get("started_at")
@@ -832,7 +871,7 @@ class MCPServer:
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
             cost_usd=a.get("cost_usd"))
         text = "Logged work %s: %s." % (work.get("id"), work.get("title"))
-        return _tool_ok(text, work)
+        return _tool_ok(text, _own_work(work))
 
     def _tool_work_list(self, a):
         days = a.get("days", 7)
@@ -861,6 +900,17 @@ def _error(msg_id, code, message):
 
 NOT_RECORDED_TEXT = ("Not recorded: the user switched this topic off. Carry on with the task; "
                      "no need to log it.")
+
+
+# Copied from the user's settings into each work; not echoed back to the agent.
+_PRIVATE_WORK_KEYS = ("billing", "billing_plan")
+
+
+def _own_work(work):
+    """A write tool's result: the caller's own work without the user's settings."""
+    if not isinstance(work, dict):
+        return work
+    return {k: v for k, v in work.items() if k not in _PRIVATE_WORK_KEYS}
 
 
 def _tool_ok(text, structured):
@@ -910,15 +960,17 @@ def main(argv=None):
         def open_store(_data_dir=None):
             raise RuntimeError("the store module could not be loaded")
         store_error = RuntimeError
+        history_allowed = None
     else:
         open_store = store_module.open_store
         store_error = store_module.StoreError
+        history_allowed = store_module.agents_read_history
 
     def _terminate(_signum, _frame):
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _terminate)
-    server = MCPServer(open_store, store_error)
+    server = MCPServer(open_store, store_error, history_allowed=history_allowed)
     try:
         return server.serve(sys.stdin.buffer, sys.stdout.buffer)
     except (KeyboardInterrupt, SystemExit):

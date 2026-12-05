@@ -91,7 +91,7 @@ Item {
         v.snapshotAt = Qt.binding(function() { return root.hostWidget ? root.hostWidget.snapshotAt : Date.now() })
         v.snapshot = Qt.binding(function() { return root.hostWidget ? root.hostWidget.snapshot : ({}) })
         v.settingsInfo = Qt.binding(function() {
-          return root.hostWidget ? root.hostWidget.settingsInfo : ({ retention_days: 365, problem: "" })
+          return root.hostWidget ? root.hostWidget.settingsInfo : ({ retention_days: 365, agents_read_history: false, problem: "" })
         })
         v.active = Qt.binding(function() { return window.visible })
         v.fixedHeight = true

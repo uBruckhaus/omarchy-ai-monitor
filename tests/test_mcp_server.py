@@ -36,19 +36,22 @@ class FakeStore:
             exc, self.fail_next = self.fail_next, None
             raise exc
 
-    def _resolve(self, work_id, owner_pid):
+    def _resolve(self, work_id, owner_pid, owner_starttime=None):
+        # Like store.py: with owner_pid only that connection's works, errors name no others.
+        def owned(w):
+            return w["owner_pid"] == owner_pid and (
+                owner_starttime is None or w.get("owner_starttime") == owner_starttime)
         if work_id is not None:
             work = self.works.get(work_id)
-            if work is None:
-                raise FakeStoreError("No work with id %s." % work_id)
+            if work is None or not owned(work):
+                raise FakeStoreError("That work was not started in this connection.")
             return work
-        open_ = [w for w in self.works.values() if w["status"] in ("active", "paused")]
-        own = [w for w in open_ if w["owner_pid"] == owner_pid]
-        pool = own or open_
-        if len(pool) != 1:
-            raise FakeStoreError("Please pass work_id; open works: %s"
-                                 % ", ".join("%s (%s)" % (w["id"], w["title"]) for w in pool))
-        return pool[0]
+        own = [w for w in self.works.values()
+               if w["status"] in ("active", "paused") and owned(w)]
+        if len(own) != 1:
+            raise FakeStoreError("Please pass work_id; your open works: %s"
+                                 % ", ".join("%s (%s)" % (w["id"], w["title"]) for w in own))
+        return own[0]
 
     def close(self):
         self.calls.append(("close", (), {}))
@@ -72,12 +75,12 @@ class FakeStore:
 
     def update(self, work_id=None, *, title=None, topic=None, status=None, note=None,
                add_highlights=None, add_tags=None, input_tokens=None, output_tokens=None,
-               cost_usd=None, owner_pid=None):
+               cost_usd=None, owner_pid=None, owner_starttime=None):
         self._record("update", work_id, title=title, topic=topic, status=status, note=note,
                      add_highlights=add_highlights, add_tags=add_tags,
                      input_tokens=input_tokens, output_tokens=output_tokens,
-                     cost_usd=cost_usd, owner_pid=owner_pid)
-        work = self._resolve(work_id, owner_pid)
+                     cost_usd=cost_usd, owner_pid=owner_pid, owner_starttime=owner_starttime)
+        work = self._resolve(work_id, owner_pid, owner_starttime)
         if title:
             work["title"] = title
         if status:
@@ -87,11 +90,12 @@ class FakeStore:
 
     def finish(self, work_id=None, *, summary, highlights=None, outcome="done",
                duration_minutes=None, input_tokens=None, output_tokens=None, cost_usd=None,
-               owner_pid=None):
+               owner_pid=None, owner_starttime=None):
         self._record("finish", work_id, summary=summary, highlights=highlights, outcome=outcome,
                      duration_minutes=duration_minutes, input_tokens=input_tokens,
-                     output_tokens=output_tokens, cost_usd=cost_usd, owner_pid=owner_pid)
-        work = self._resolve(work_id, owner_pid)
+                     output_tokens=output_tokens, cost_usd=cost_usd, owner_pid=owner_pid,
+                     owner_starttime=owner_starttime)
+        work = self._resolve(work_id, owner_pid, owner_starttime)
         work.update(status="done", outcome=outcome, summary=summary,
                     active_seconds=(duration_minutes or 12) * 60)
         return dict(work)
@@ -177,10 +181,15 @@ INIT = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
 
 
 class ServerTestCase(unittest.TestCase):
+    # Settings → Assistants may read the history (config.json agents_read_history).
+    READ_HISTORY = False
+
     def setUp(self):
         self.store = FakeStore()
+        self.read_history = self.READ_HISTORY
         self.server = mcp_server.MCPServer(lambda _d=None: self.store, FakeStoreError,
-                                           owner_pid=4242, owner_starttime=777)
+                                           owner_pid=4242, owner_starttime=777,
+                                           history_allowed=lambda: self.read_history)
         self.server.startup()
 
     def send(self, payload):
@@ -264,6 +273,8 @@ class HandshakeTests(ServerTestCase):
 
 
 class ToolTests(ServerTestCase):
+    READ_HISTORY = True
+
     def setUp(self):
         super().setUp()
         self.init()
@@ -349,7 +360,7 @@ class ToolTests(ServerTestCase):
         self.assertEqual(kwargs["owner_pid"], 4242)
         self.assertEqual(kwargs["input_tokens"], 1200)
         self.assertEqual(kwargs["cost_usd"], 0.25)
-        self.assertNotIn("owner_starttime", kwargs)
+        self.assertEqual(kwargs["owner_starttime"], 777)
 
     def test_work_update_bad_arguments(self):
         self.call("work_start", {"title": "Write letter"})
@@ -555,6 +566,207 @@ class MutedTopicRealStoreTests(unittest.TestCase):
                     server.shutdown()
 
 
+REFUSAL = ("Reading the history is switched off in AI Monitor "
+           "(Settings → Assistants may read the history).")
+WRITE_TOOLS = ["work_start", "work_update", "work_finish", "work_log"]
+
+
+class HistoryOptInTests(ServerTestCase):
+    """Write-only by default: the read tools, resources and the digest prompt exist only
+    with Settings → Assistants may read the history (config read on every request)."""
+
+    def setUp(self):
+        super().setUp()
+        self.init()
+        # Another agent's finished work with private words in it.
+        self.store.works["w-other"] = {
+            "id": "w-other", "title": "Secret plan of agent A", "topic": "Private",
+            "summary": "Hidden summary text", "highlights": ["Hidden highlight"],
+            "status": "done", "outcome": "done", "agent": "Other", "client": "other/1",
+            "active_seconds": 60, "started_at": "2026-12-05T08:00:00Z",
+            "owner_pid": 1111, "owner_starttime": 5}
+        self.store.works["w-other-open"] = dict(self.store.works["w-other"], id="w-other-open",
+                                                status="active", outcome=None, summary=None)
+
+    def names(self):
+        return [t["name"] for t in self.send(rpc("tools/list"))["result"]["tools"]]
+
+    def assert_refused(self, result):
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"], [{"type": "text", "text": REFUSAL}])
+        self.assertNotIn("structuredContent", result)
+
+    def assert_no_leak(self, payload):
+        text = json.dumps(payload, ensure_ascii=False)
+        for secret in ("Secret plan", "Hidden summary", "Hidden highlight", "Private",
+                       "w-other"):
+            self.assertNotIn(secret, text)
+
+    def test_default_lists_only_write_items(self):
+        self.assertEqual(self.names(), WRITE_TOOLS)
+        self.assertEqual(self.send(rpc("resources/list"))["result"]["resources"], [])
+        prompts = self.send(rpc("prompts/list"))["result"]["prompts"]
+        self.assertEqual([p["name"] for p in prompts], ["finish_and_summarize"])
+
+    def test_read_tools_are_refused_without_touching_the_store(self):
+        before = len(self.store.calls)
+        for tool, args in (("work_list", {}), ("work_list", {"agent": "Other", "days": 365}),
+                           ("work_report", {"format": "json"}), ("work_report", {"bogus": 1}),
+                           ("work_list", "not an object")):
+            with self.subTest(tool=tool, args=args):
+                resp = self.send(rpc("tools/call", {"name": tool, "arguments": args}))
+                self.assert_refused(resp["result"])
+                self.assert_no_leak(resp)
+        self.assertEqual(len(self.store.calls), before)
+
+    def test_resources_and_digest_are_refused(self):
+        for uri in ("aimonitor://active", "aimonitor://recent"):
+            resp = self.send(rpc("resources/read", {"uri": uri}))
+            self.assertEqual(resp["error"]["code"], mcp_server.RESOURCE_NOT_FOUND)
+            self.assertEqual(resp["error"]["message"], REFUSAL)
+            self.assert_no_leak(resp)
+        resp = self.send(rpc("prompts/get", {"name": "work_digest", "arguments": {"days": "7"}}))
+        self.assertEqual(resp["error"]["code"], -32602)
+        self.assertEqual(resp["error"]["message"], REFUSAL)
+        self.assertFalse([c for c in self.store.calls if c[0] in ("list", "active", "report")])
+
+    def test_switch_is_read_on_every_request(self):
+        self.read_history = True
+        self.assertEqual(self.names(), WRITE_TOOLS + ["work_list", "work_report"])
+        self.assertEqual(len(self.send(rpc("resources/list"))["result"]["resources"]), 2)
+        self.assertEqual(len(self.send(rpc("prompts/list"))["result"]["prompts"]), 2)
+        result = self.call("work_list", {"days": 30})
+        self.assertFalse(result["isError"])
+        self.assertIn("Secret plan", result["content"][0]["text"])  # the user allowed it
+        self.assertFalse(self.call("work_report")["isError"])
+        resp = self.send(rpc("resources/read", {"uri": "aimonitor://recent"}))
+        self.assertIn("contents", resp["result"])
+        resp = self.send(rpc("prompts/get", {"name": "work_digest"}))
+        self.assertIn("work_report", resp["result"]["messages"][0]["content"]["text"])
+        self.read_history = False  # switched off again: refused at once
+        self.assertEqual(self.names(), WRITE_TOOLS)
+        self.assert_refused(self.call("work_list"))
+
+    def test_a_failing_switch_reader_means_off(self):
+        def broken():
+            raise OSError("config unreadable")
+        server = mcp_server.MCPServer(lambda _d=None: self.store, FakeStoreError,
+                                      owner_pid=1, owner_starttime=1, history_allowed=broken)
+        server.startup()
+        err = io.StringIO()
+        old, sys.stderr = sys.stderr, err
+        try:
+            names = [t["name"]
+                     for t in server.handle_payload(rpc("tools/list"))["result"]["tools"]]
+        finally:
+            sys.stderr = old
+        self.assertEqual(names, WRITE_TOOLS)
+        self.assertIn("OSError", err.getvalue())
+        for value in (1, "yes", None):
+            server = mcp_server.MCPServer(lambda _d=None: self.store, FakeStoreError,
+                                          owner_pid=1, owner_starttime=1,
+                                          history_allowed=lambda v=value: v)
+            names = [t["name"] for t in server.handle_payload(rpc("tools/list"))["result"]["tools"]]
+            self.assertEqual(names, WRITE_TOOLS, value)
+        server = mcp_server.MCPServer(lambda _d=None: self.store, FakeStoreError,
+                                      owner_pid=1, owner_starttime=1)  # no reader: off
+        names = [t["name"] for t in server.handle_payload(rpc("tools/list"))["result"]["tools"]]
+        self.assertEqual(names, WRITE_TOOLS)
+
+    def test_write_tools_never_return_another_agents_work(self):
+        for read_history in (False, True):
+            self.read_history = read_history
+            for tool, args in (("work_update", {"work_id": "w-other-open", "title": "Mine now"}),
+                               ("work_update", {"work_id": "w-other-open", "note": "x"}),
+                               ("work_finish", {"work_id": "w-other-open", "summary": "Closed"}),
+                               ("work_finish", {"work_id": "w-other", "summary": "Again"}),
+                               ("work_update", {"note": "no open work of mine"}),
+                               ("work_finish", {"summary": "no open work of mine"})):
+                with self.subTest(read_history=read_history, tool=tool, args=args):
+                    result = self.call(tool, args)
+                    self.assertTrue(result["isError"])
+                    self.assertNotIn("structuredContent", result)
+                    self.assert_no_leak(result)
+        self.assertEqual(self.store.works["w-other-open"]["title"], "Secret plan of agent A")
+        self.assertEqual(self.store.works["w-other-open"]["status"], "active")
+
+    def test_handshake_and_prompts_carry_no_work_data(self):
+        self.assert_no_leak(self.send(INIT))
+        self.assert_no_leak(self.send(rpc("prompts/get", {"name": "finish_and_summarize"})))
+        result = self.call("work_start", {"title": "My task"})
+        self.assertFalse(result["isError"])
+        self.assert_no_leak(result)
+        self.assertEqual(result["structuredContent"]["title"], "My task")
+        result = self.call("work_finish", {"summary": "Done."})
+        self.assertFalse(result["isError"])
+        self.assert_no_leak(result)
+        result = self.call("work_log", {"title": "Logged", "summary": "Fine."})
+        self.assert_no_leak(result)
+
+
+class CrossAgentRealStoreTests(unittest.TestCase):
+    """Two connections on the real store: B can neither read nor change A's works."""
+
+    def test_two_servers(self):
+        import store as store_module
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": tmp, "XDG_DATA_HOME": os.path.join(tmp, "data"),
+                   "XDG_CONFIG_HOME": os.path.join(tmp, "config")}
+            with mock.patch.dict(os.environ, env):
+                def server(pid):
+                    s = mcp_server.MCPServer(store_module.open_store, store_module.StoreError,
+                                             owner_pid=pid, owner_starttime=777,
+                                             history_allowed=store_module.agents_read_history)
+                    s.startup()
+                    s.handle_payload(INIT)
+                    return s
+
+                def call(s, tool, args):
+                    return s.handle_payload(rpc("tools/call", {"name": tool,
+                                                               "arguments": args}))["result"]
+                a, b = server(4242), server(4343)
+                try:
+                    secret = call(a, "work_start", {"title": "Secret plan", "topic": "Private",
+                                                    "description": "Hidden description"})
+                    work_id = secret["structuredContent"]["id"]
+                    # The user's payment settings are not echoed to the agent.
+                    self.assertNotIn("billing", secret["structuredContent"])
+                    self.assertNotIn("billing_plan", secret["structuredContent"])
+                    call(a, "work_update", {"note": "Hidden note",
+                                            "add_highlights": ["Hidden highlight"]})
+                    done = call(a, "work_log", {"title": "Secret log", "summary": "Hidden sum"})
+                    hostile = (
+                        ("work_update", {"work_id": work_id, "title": "Hijacked"}),
+                        ("work_update", {"work_id": work_id, "topic": "Private"}),
+                        ("work_finish", {"work_id": work_id, "summary": "Closed by B"}),
+                        ("work_finish", {"work_id": done["structuredContent"]["id"],
+                                         "summary": "x"}),
+                        ("work_update", {"work_id": "'; DROP TABLE works; --"}),
+                        ("work_update", {"note": "x"}),
+                        ("work_finish", {"summary": "x"}),
+                        ("work_list", {}), ("work_report", {"format": "json"}),
+                    )
+                    for tool, args in hostile:
+                        with self.subTest(tool=tool, args=args):
+                            result = call(b, tool, args)
+                            self.assertTrue(result["isError"], result)
+                            text = json.dumps(result, ensure_ascii=False)
+                            for word in ("Secret", "Hidden", "Private", work_id):
+                                self.assertNotIn(word, text)
+                    for uri in ("aimonitor://active", "aimonitor://recent"):
+                        resp = b.handle_payload(rpc("resources/read", {"uri": uri}))
+                        self.assertNotIn("Secret", json.dumps(resp))
+                    kept = a.store.get(work_id)
+                    self.assertEqual((kept["title"], kept["status"]), ("Secret plan", "active"))
+                    # A still owns and finishes its own work by id.
+                    result = call(a, "work_finish", {"work_id": work_id, "summary": "Done."})
+                    self.assertFalse(result["isError"], result)
+                finally:
+                    a.shutdown()
+                    b.shutdown()
+
+
 class StoreUnavailableTests(unittest.TestCase):
     def test_tools_report_unavailable_storage(self):
         def broken(_d=None):
@@ -566,7 +778,8 @@ class StoreUnavailableTests(unittest.TestCase):
             server.startup()
         finally:
             sys.stderr = old
-        resp = server.handle_payload(rpc("tools/call", {"name": "work_list"}))
+        resp = server.handle_payload(rpc("tools/call", {"name": "work_start",
+                                                        "arguments": {"title": "x"}}))
         self.assertTrue(resp["result"]["isError"])
         self.assertIn("symlink", resp["result"]["content"][0]["text"])
         server.shutdown()  # must not raise without a store
@@ -623,6 +836,8 @@ class ProtocolTests(ServerTestCase):
 
 
 class ResourceAndPromptTests(ServerTestCase):
+    READ_HISTORY = True
+
     def setUp(self):
         super().setUp()
         self.init()
@@ -665,6 +880,7 @@ class ResourceAndPromptTests(ServerTestCase):
         self.assertIn("w-20261205-1", text)
         resp = self.send(rpc("prompts/get", {"name": "finish_and_summarize"}))
         self.assertIn("work_finish", resp["result"]["messages"][0]["content"]["text"])
+        self.assertNotIn("work_list", resp["result"]["messages"][0]["content"]["text"])
         resp = self.send(rpc("prompts/get", {"name": "work_digest", "arguments": {"days": "30"}}))
         self.assertIn("days=30", resp["result"]["messages"][0]["content"]["text"])
         resp = self.send(rpc("prompts/get", {"name": "work_digest"}))
@@ -814,8 +1030,21 @@ class SubprocessSmokeTest(unittest.TestCase):
             lines = [json.loads(x) for x in proc.stdout.splitlines()]
             self.assertEqual([r["id"] for r in lines], [0, 1], proc.stderr)
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "ai-monitor")
-            self.assertEqual(len(lines[1]["result"]["tools"]), 6)
+            # Write-only by default: no config file.
+            self.assertEqual(len(lines[1]["result"]["tools"]), 4)
             self.assertTrue(os.path.isdir(os.path.join(tmp, "data", "ai-monitor")))
+            # The opt-in in config.json adds the two read tools (read per request).
+            folder = os.path.join(tmp, "config", "ai-monitor")
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            path = os.path.join(folder, "config.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"agents_read_history": True}, fh)
+            os.chmod(path, 0o600)
+            proc = subprocess.run([sys.executable, os.path.join(SCRIPTS, "mcp_server.py")],
+                                  input=data, capture_output=True, env=env, timeout=30,
+                                  check=False)
+            lines = [json.loads(x) for x in proc.stdout.splitlines()]
+            self.assertEqual(len(lines[1]["result"]["tools"]), 6, proc.stderr)
 
 
 if __name__ == "__main__":

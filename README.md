@@ -88,6 +88,13 @@ buttons and where to paste them.
 off. AI Monitor then stores nothing for it; the agent is told the topic is not
 recorded. Tasks already kept stay until you delete them.
 
+**Who can read it back**: a connected assistant can only write its own notes;
+it cannot read the tasks back. Only if you switch on **Settings → Assistants
+may read the history** can every connected assistant read the titles and
+summaries of all tasks, also those of other assistants. An assistant may send
+what it reads to its provider (for example an online AI service), so it is off
+unless you switch it on.
+
 ### Time, tokens and costs: what the numbers mean
 
 - **Time** is measured by AI Monitor itself: from the start of a task to its
@@ -153,6 +160,11 @@ Settings:
   Switched off, a topic gets no new entries (also not a task that started
   before you switched it off). A topic that is off and still has kept tasks
   offers **Also delete its N tasks…**, which asks twice.
+- **Assistants may read the history**: off by default. Switched on (it asks
+  once more), every connected assistant gets two more tools to list and sum up
+  all tasks, also those of other assistants, and may send them to its provider.
+  An assistant notices it switched on the next time it starts; switched off,
+  reading is refused at once.
 - **Clear all history…**: asks twice, then deletes every finished task.
   Tasks still running stay until they finish.
 
@@ -194,7 +206,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | File | When | Why |
 | --- | --- | --- |
 | `~/.local/share/ai-monitor/ai-monitor.sqlite3` (+ `-wal`, `-shm`) | while the bar runs (checked every 2 s) | the work log for the bar, its tooltip and the panel |
-| `~/.config/ai-monitor/config.json` | whenever the work log changes or a setting is saved, and when an agent starts, updates, finishes or logs a task | Keep history, the payment type per agent and the topics switched off (`muted_topics`) |
+| `~/.config/ai-monitor/config.json` | whenever the work log changes or a setting is saved, when an agent starts, updates, finishes or logs a task, and on every request of a connected agent (tool, resource or prompt list or call) | Keep history, the payment type per agent, the topics switched off (`muted_topics`) and whether agents may read the history (`agents_read_history`) |
 | `~/.local/state/omarchy/current/theme/colors.toml` | while the bar runs | the theme's green |
 | `/proc/<pid>/stat` of the process that opened a task | when the bar starts, then every 60 s while a task is open; also when an agent's AI Monitor server starts | is that agent still running? (only processes of your own account; it never sends them signals) |
 | `/proc/self/stat` | when an agent starts its AI Monitor server | the server's own start time, to tell its tasks apart |
@@ -208,7 +220,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | File | When | What |
 | --- | --- | --- |
 | the work log (above) | when a connected agent starts, updates or finishes a task (a task whose topic is switched off is deleted instead); on Settings → Keep history (deletes older finished tasks), Clear all history and a topic's Also delete its tasks… | folder 0700, files 0600 |
-| `~/.config/ai-monitor/config.json` | only when you change Keep history or an agent's payment type, or switch a topic on or off | written atomically, 0600; a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
+| `~/.config/ai-monitor/config.json` | only when you change Keep history or an agent's payment type, switch a topic on or off, or switch Assistants may read the history | written atomically, 0600; a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | only on Connect, Disconnect and Undo | the last 20 changes, and what Connect created (0600) |
 | `~/Documents/AI Monitor/ai-monitor-<date>.md` | only when you press Save | the folder is created (or set to) 0700, the file 0600 |
 | the agent settings and rule files below, and `<file>.ai-monitor.bak` next to each | **only on Connect, Disconnect and Undo**, for that one agent | see below |
@@ -225,6 +237,21 @@ window too); the only thing it adds is its size, saved as `windowWidth` and
 `windowHeight` in the widget's entry in the shell settings. To bring an open
 window to the front, it looks for its own title in the shell's list of open
 windows.
+
+**What a connected agent can do** (the `ai-monitor` MCP server):
+
+| | Always | Only with Settings → Assistants may read the history |
+| --- | --- | --- |
+| Tools | `work_start`, `work_update`, `work_finish`, `work_log`: write its own tasks. `work_update` and `work_finish` change only tasks that this connection started; their answers and error messages carry only that task (what the agent sent plus ids, times and its own totals), never another agent's titles or summaries | `work_list`, `work_report`: the titles, summaries, topics, times and token counts of **all** tasks, of every agent |
+| Resources | none | `aimonitor://active`, `aimonitor://recent` (the same data) |
+| Prompts | `finish_and_summarize` (no data) | `work_digest` |
+
+The switch is read from `config.json` on every request, so turning it off
+refuses reading at once (the reply is a fixed text, "Reading the history is
+switched off in AI Monitor (Settings → Assistants may read the history).", with
+no data). A missing, damaged or unsafe `config.json` counts as off. What an
+agent reads enters its context, and a hosted agent may send it to its
+provider.
 
 **Agent settings that Connect, Disconnect and Undo change** (only for the
 agent you act on; read while the panel is open, see above):
@@ -257,8 +284,10 @@ agent you act on; read while the panel is open, see above):
 
 - **MCP server** (`scripts/ai-monitor-mcp` → `scripts/mcp_server.py`, stdio,
   Python stdlib only). Tools: `work_start`, `work_update`, `work_finish`,
-  `work_log`, `work_list`, `work_report`. Resources `aimonitor://active`,
-  `aimonitor://recent`; prompts `finish_and_summarize`, `work_digest`.
+  `work_log`; prompt `finish_and_summarize`. Only with `agents_read_history`
+  (Settings → Assistants may read the history): tools `work_list`,
+  `work_report`, resources `aimonitor://active`, `aimonitor://recent`, prompt
+  `work_digest`.
 - **Files**:
   - `scripts/store.py`: SQLite store (schema v3, additive migrations).
   - `scripts/connect.py`: Connect, Disconnect, Undo and the copy guides.

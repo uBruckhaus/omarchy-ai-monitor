@@ -444,7 +444,9 @@ class ResolutionTest(StoreTestCase):
         with self.assertRaises(StoreError) as ctx:
             s.update(note="x", owner_pid=200)
         self.assertIn("This connection has no open work", str(ctx.exception))
-        self.assertIn(a["id"], str(ctx.exception))
+        # ... and never names another connection's works (id or title).
+        self.assertNotIn(a["id"], str(ctx.exception))
+        self.assertNotIn("Agent A", str(ctx.exception))
         s.start("Agent A second", owner_pid=100)
         with self.assertRaisesRegex(StoreError, "more than one open work"):
             s.finish(summary="?", owner_pid=100)
@@ -453,7 +455,9 @@ class ResolutionTest(StoreTestCase):
         s = self.open()
         a = s.start("A", owner_pid=100)
         s.start("B", owner_pid=200)
-        self.assertEqual(s.update(a["id"], note="by id", owner_pid=200)["id"], a["id"])
+        self.assertEqual(s.update(a["id"], note="by id", owner_pid=100)["id"], a["id"])
+        # Without owner_pid (not the MCP server) an explicit id may be any work.
+        self.assertEqual(s.update(a["id"], note="by id")["id"], a["id"])
         with self.assertRaisesRegex(StoreError, "No work with id w-nope"):
             s.update("w-nope")
         with self.assertRaisesRegex(StoreError, "Unknown work id"):
@@ -1408,6 +1412,109 @@ class AgentLabelTest(unittest.TestCase):
                 self.assertEqual(s.log("B", "done", agent="codex-mcp-client")["agent"], "Codex")
             finally:
                 s.close()
+
+
+class OwnerOnlyWritesTest(StoreTestCase):
+    """With owner_pid (the MCP server), update/finish touch only that connection's works,
+    and their errors never name another connection's works."""
+
+    def setUp(self):
+        super().setUp()
+        self.s = self.open()
+        self.other = self.s.start("Secret plan of agent A", topic="Private", owner_pid=100,
+                                  owner_starttime=11)
+        self.s.update(self.other["id"], note="x", add_highlights=["Hidden highlight"])
+
+    def assert_no_leak(self, ctx):
+        text = str(ctx.exception)
+        self.assertNotIn("Secret plan", text)
+        self.assertNotIn("Hidden highlight", text)
+        self.assertNotIn("Private", text)
+
+    def test_explicit_id_of_another_connection_is_refused(self):
+        for kwargs in ({"owner_pid": 200}, {"owner_pid": 100, "owner_starttime": 12}):
+            with self.subTest(**kwargs):
+                with self.assertRaises(StoreError) as ctx:
+                    self.s.update(self.other["id"], title="Hijacked", **kwargs)
+                self.assert_no_leak(ctx)
+                self.assertIn("was not started in this connection", str(ctx.exception))
+                with self.assertRaises(StoreError) as ctx:
+                    self.s.finish(self.other["id"], summary="Closed by B", **kwargs)
+                self.assert_no_leak(ctx)
+        work = self.s.get(self.other["id"])
+        self.assertEqual((work["title"], work["status"]), ("Secret plan of agent A", "active"))
+
+    def test_unknown_and_foreign_ids_read_the_same(self):
+        with self.assertRaises(StoreError) as unknown:
+            self.s.update("w-20261205-000000-abcdef", note="x", owner_pid=200)
+        with self.assertRaises(StoreError) as foreign:
+            self.s.update(self.other["id"], note="x", owner_pid=200)
+        self.assertEqual(str(unknown.exception).replace("w-20261205-000000-abcdef", "ID"),
+                         str(foreign.exception).replace(self.other["id"], "ID"))
+        with self.assertRaises(StoreError) as bad:
+            self.s.update("'; DROP TABLE works; --", note="x", owner_pid=200)
+        self.assertNotIn("work_list", str(bad.exception))
+
+    def test_finished_foreign_work_is_not_named(self):
+        self.s.finish(self.other["id"], summary="Done by A", owner_pid=100, owner_starttime=11)
+        with self.assertRaises(StoreError) as ctx:
+            self.s.finish(self.other["id"], summary="again", owner_pid=200)
+        self.assert_no_leak(ctx)
+        self.assertNotIn("already finished", str(ctx.exception))
+
+    def test_no_open_work_lists_nothing_of_others(self):
+        for call in (lambda: self.s.update(note="x", owner_pid=200),
+                     lambda: self.s.finish(summary="x", owner_pid=200),
+                     lambda: self.s.update(note="x", owner_pid=100, owner_starttime=99)):
+            with self.assertRaises(StoreError) as ctx:
+                call()
+            self.assert_no_leak(ctx)
+            self.assertNotIn(self.other["id"], str(ctx.exception))
+
+    def test_own_work_by_id_and_by_default(self):
+        mine = self.s.start("Mine", owner_pid=200, owner_starttime=5)
+        self.assertEqual(self.s.update(mine["id"], note="n", owner_pid=200,
+                                       owner_starttime=5)["id"], mine["id"])
+        self.assertEqual(self.s.update(note="n", owner_pid=200, owner_starttime=5)["id"],
+                         mine["id"])
+        done = self.s.finish(summary="ok", owner_pid=200, owner_starttime=5)
+        self.assertEqual(done["id"], mine["id"])
+        with self.assertRaisesRegex(StoreError, "already finished"):
+            self.s.finish(mine["id"], summary="again", owner_pid=200, owner_starttime=5)
+
+    def test_muted_topic_cannot_delete_another_connections_work(self):
+        self.write_config({"muted_topics": ["private"]})
+        with self.assertRaises(StoreError) as ctx:
+            self.s.update(self.other["id"], note="x", owner_pid=200)
+        self.assertFalse(getattr(ctx.exception, "topic_muted", False))
+        self.assertIsNotNone(self.s.get(self.other["id"]))
+
+
+class AgentsReadHistoryTest(StoreTestCase):
+    """config.json "agents_read_history": only a real true switches it on."""
+
+    def test_default_and_values(self):
+        self.assertFalse(store.agents_read_history())
+        cases = (({}, False), ({"agents_read_history": True}, True),
+                 ({"agents_read_history": False}, False), ({"agents_read_history": 1}, False),
+                 ({"agents_read_history": "true"}, False), ({"agents_read_history": None}, False),
+                 ({"agents_read_history": [True]}, False), ("{broken", False), ("[true]", False))
+        for config, expected in cases:
+            with self.subTest(config=config):
+                self.write_config(config)
+                self.assertIs(store.agents_read_history(), expected)
+        self.assertIs(store.agents_read_history({"agents_read_history": True}), True)
+
+    def test_unsafe_file_means_off(self):
+        path = self.write_config({"agents_read_history": True})
+        os.chmod(path, 0o622)
+        self.assertFalse(store.agents_read_history())
+        os.chmod(path, 0o600)
+        self.assertTrue(store.agents_read_history())
+        target = path + ".real"
+        os.rename(path, target)
+        os.symlink(target, path)
+        self.assertFalse(store.agents_read_history())
 
 
 if __name__ == "__main__":

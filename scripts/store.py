@@ -492,6 +492,17 @@ def muted_topics(config=None) -> list:
     return out
 
 
+def agents_read_history(config=None) -> bool:
+    """config.json "agents_read_history" (Settings → Assistants may read the history).
+
+    True only for a real JSON true; missing, any other value or a config that is
+    missing, unsafe or unusable (see _read_config) means False: connected agents
+    may then only write their own works (the MCP server offers no read tools)."""
+    if config is None:
+        config = _read_config()
+    return isinstance(config, dict) and config.get("agents_read_history") is True
+
+
 def billing_for(agent) -> tuple:
     """(type, plan) set for this agent in config.json "billing", or (None, None).
 
@@ -961,30 +972,45 @@ class Store:
         more = f" and {len(rows) - 10} more" if len(rows) > 10 else ""
         return "; ".join(parts) + more
 
-    def _resolve(self, conn, work_id, owner_pid):
-        """Row of the work to change; raises StoreError naming the choices."""
+    def _resolve(self, conn, work_id, owner_pid, owner_starttime=None):
+        """Row of the work to change; raises StoreError naming the choices.
+
+        With owner_pid (the MCP server: one connection = one server process) only
+        that process's works count, also for an explicit work_id, and the errors
+        name only its own works: an agent can neither change nor learn about the
+        works of another connection.  owner_starttime, when given, must match too
+        (a reused pid is another process).  Without owner_pid any work may be
+        changed by id."""
+        owner_pid = _owner_pid(owner_pid)
+        owner_starttime = _owner_starttime(owner_starttime) if owner_pid is not None else None
+
+        def owned(row):
+            return row["owner_pid"] == owner_pid and (
+                owner_starttime is None or row["owner_starttime"] == owner_starttime)
+
         if work_id is not None:
             if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
-                raise StoreError("Unknown work id. Use work_list to see the ids.")
+                raise StoreError("Unknown work id.")
             row = self._row(conn, work_id)
+            if owner_pid is not None:
+                if row is None or not owned(row):
+                    # The same words for unknown and foreign ids: nothing to learn.
+                    raise StoreError("That work was not started in this connection.")
+                return row
             if row is None:
-                raise StoreError(f"No work with id {work_id}. Use work_list to see the ids.")
+                raise StoreError(f"No work with id {work_id}.")
             return row
-        owner_pid = _owner_pid(owner_pid)
         open_rows = conn.execute(
             "SELECT * FROM works WHERE status IN ('active','paused') "
             "ORDER BY started_at DESC LIMIT 200").fetchall()
         if owner_pid is not None:
-            mine = [r for r in open_rows if r["owner_pid"] == owner_pid]
+            mine = [r for r in open_rows if owned(r)]
             if len(mine) == 1:
                 return mine[0]
             if len(mine) > 1:
                 raise StoreError("This connection has more than one open work; pass work_id, "
                                  "one of: " + self._choices(mine) + ".")
-            if open_rows:
-                raise StoreError("This connection has no open work. Pass work_id to change "
-                                 "another one: " + self._choices(open_rows) + ".")
-            raise StoreError("There is no open work. Start one with work_start first.")
+            raise StoreError("This connection has no open work. Start one with work_start first.")
         if len(open_rows) == 1:
             return open_rows[0]
         if not open_rows:
@@ -1040,7 +1066,7 @@ class Store:
     @_guard
     def update(self, work_id=None, *, title=None, topic=None, status=None, note=None,
                add_highlights=None, add_tags=None, input_tokens=None, output_tokens=None,
-               cost_usd=None, owner_pid=None) -> dict:
+               cost_usd=None, owner_pid=None, owner_starttime=None) -> dict:
         if status is not None and status not in ("active", "paused"):
             raise StoreError('status must be "active" or "paused"; use work_finish to end a work.')
         in_tok = _tokens("input_tokens", input_tokens)
@@ -1055,7 +1081,7 @@ class Store:
         with self._tx() as conn:
             now = self._now()
             ts = _iso(now)
-            row = self._resolve(conn, work_id, owner_pid)
+            row = self._resolve(conn, work_id, owner_pid, owner_starttime)
             self._require_open(row)
             # Switched off (also after the work started): the work and its notes go.
             if topic_key(row["topic"]) in muted or (clean_topic and topic_key(clean_topic) in muted):
@@ -1101,7 +1127,7 @@ class Store:
     @_guard
     def finish(self, work_id=None, *, summary, highlights=None, outcome="done",
                duration_minutes=None, input_tokens=None, output_tokens=None, cost_usd=None,
-               owner_pid=None) -> dict:
+               owner_pid=None, owner_starttime=None) -> dict:
         clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
         if not clean_summary:
             raise StoreError("A summary is required: one to three plain sentences about "
@@ -1119,7 +1145,7 @@ class Store:
         with self._tx() as conn:
             now = self._now()
             ts = _iso(now)
-            row = self._resolve(conn, work_id, owner_pid)
+            row = self._resolve(conn, work_id, owner_pid, owner_starttime)
             self._require_open(row)
             if topic_key(row["topic"]) in muted:  # switched off after the work started
                 self._delete_works(conn, [row["id"]])

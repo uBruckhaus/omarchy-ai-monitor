@@ -27,7 +27,7 @@ Ui.BarWidget {
   // Date.now() when the snapshot arrived: running clocks count on from here.
   property real snapshotAt: Date.now()
   // The settings as monitor.py read them ({retention_days, problem}).
-  property var settingsInfo: ({ retention_days: 365, problem: "" })
+  property var settingsInfo: ({ retention_days: 365, agents_read_history: false, problem: "" })
   onSnapshotChanged: if (panelLoader.item && "snapshot" in panelLoader.item) {
     panelLoader.item.snapshotAt = root.snapshotAt
     panelLoader.item.snapshot = root.snapshot
@@ -242,7 +242,9 @@ Ui.BarWidget {
     }
     if (data.type !== "result") return
     if (data.cmd === "settings" && data.settings)
-      root.settingsInfo = { retention_days: data.settings.retention_days, problem: data.problem || "" }
+      root.settingsInfo = { retention_days: data.settings.retention_days,
+                            agents_read_history: data.settings.agents_read_history === true,
+                            problem: data.problem || "" }
     // To both views: each shows the messages of its own requests (MonitorView).
     if (panelLoader.item && typeof panelLoader.item.handleResult === "function") panelLoader.item.handleResult(data)
     if (windowLoader.item && typeof windowLoader.item.handleResult === "function") windowLoader.item.handleResult(data)

@@ -25,7 +25,7 @@ PanelKeyCatcher {
   property QtObject bar: null
   property var snapshot: ({})          // pushed by the host
   property real snapshotAt: Date.now() // when it arrived
-  property var settingsInfo: ({ retention_days: 365, problem: "" })
+  property var settingsInfo: ({ retention_days: 365, agents_read_history: false, problem: "" })
 
   // Set by the host. active: the panel is open or the window shows (clocks,
   // pulses and page data run only then). fixedHeight: the view has a set height
@@ -112,6 +112,7 @@ PanelKeyCatcher {
   property bool settingsOpen: false
   property bool helpOpen: false
   property bool confirmClear: false
+  property bool confirmReadHistory: false   // asked once: "Really allow?"
   property string selectedAgent: ""
   property bool guideOpen: false
 
@@ -120,6 +121,7 @@ PanelKeyCatcher {
     root.settingsOpen = false
     root.helpOpen = false
     root.confirmClear = false
+    root.confirmReadHistory = false
     root.selectedAgent = ""
     root.guideOpen = false
   }
@@ -146,7 +148,7 @@ PanelKeyCatcher {
   // then (Esc only) dismissRequested: the panel closes, the window stays.
   function goBack(closeAtEnd) {
     if (root.helpOpen) { root.helpOpen = false; return }
-    if (root.settingsOpen) { root.settingsOpen = false; root.confirmClear = false; return }
+    if (root.settingsOpen) { root.settingsOpen = false; root.confirmClear = false; root.confirmReadHistory = false; return }
     if (root.page === "map" && root.selectedAgent !== "") { root.selectedAgent = ""; root.guideOpen = false; return }
     if (closeAtEnd) root.dismissRequested()
   }
@@ -595,6 +597,7 @@ PanelKeyCatcher {
   onSettingsOpenChanged: {
     root.scrollToTop()
     root.topicConfirmKey = ""
+    root.confirmReadHistory = false
     if (root.settingsOpen) root.requestTopics()
   }
   function requestTopics() { root.send({ cmd: "settings" }, { cmd: "settings", read: true }) }
@@ -609,6 +612,15 @@ PanelKeyCatcher {
     if (root.topicConfirmKey !== row.id) { root.topicConfirmKey = row.id; root.settingsMessage = ""; return }
     root.topicConfirmKey = ""
     root.send({ cmd: "topic_delete", topic_id: row.id, confirm: true }, { cmd: "topic_delete", key: row.key })
+  }
+  // Settings → Assistants may read the history (config.json agents_read_history, off by
+  // default). Without it the MCP server offers agents only the write tools. Switching it
+  // on asks once more in place; switching it off saves at once.
+  function setReadHistory(on) {
+    root.settingsMessage = ""
+    if (on && !root.confirmReadHistory) { root.confirmReadHistory = true; return }
+    root.confirmReadHistory = false
+    root.send({ cmd: "settings", agents_read_history: on }, { cmd: "settings" })
   }
   function clearHistory() {
     if (!root.confirmClear) { root.confirmClear = true; root.settingsMessage = ""; return }
@@ -1613,7 +1625,7 @@ PanelKeyCatcher {
               title: root.t("helpRecordTitle")
               lines: [root.t("helpRecordYes"), root.t("helpRecordNo"), root.t("helpRecordSecrets"),
                       root.t("helpRecordWhere", [root.dataFolder]), root.t("helpRecordKeep"),
-                      root.t("helpTopics")]
+                      root.t("helpTopics"), root.t("helpReadBack")]
             }
             HelpSection {
               title: root.t("helpNumbersTitle")
@@ -1664,10 +1676,10 @@ PanelKeyCatcher {
         width: parent.width
         spacing: Style.space(12)
 
-        SubHeader { title: root.t("settings"); onBack: { root.settingsOpen = false; root.confirmClear = false } }
+        SubHeader { title: root.t("settings"); onBack: { root.settingsOpen = false; root.confirmClear = false; root.confirmReadHistory = false } }
 
         // Wide: appearance left (language, corners, size), history and data right
-        // (keep history, topics, clear all). Narrow keeps the old order, so Keep
+        // (keep history, topics, assistants may read, clear all). Narrow keeps the old order, so Keep
         // history shows in the left column there.
         Grid {
           columns: root.wide ? 2 : 1
@@ -2018,6 +2030,70 @@ PanelKeyCatcher {
                     color: Commons.Color.urgent
                   }
                 }
+              }
+            }
+
+            PanelSeparator { width: parent.width; foreground: root.fg }
+
+            // Assistants may read the history: off = connected agents can only write
+            // their own notes (the MCP server lists no read tools). On asks once more.
+            Column {
+              id: readHistorySection
+              width: parent.width
+              spacing: Style.space(6)
+              Row {
+                spacing: Style.space(10)
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.t("readHistoryTitle")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: root.settingsInfo.agents_read_history === true ? root.t("readHistoryOn") : root.t("readHistoryOff")
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                ToggleSwitch {
+                  anchors.verticalCenter: parent.verticalCenter
+                  cursorRing: false
+                  rounded: root.corners.pill > 0
+                  foreground: root.fg
+                  checked: root.settingsInfo.agents_read_history === true
+                  onToggled: root.setReadHistory(root.settingsInfo.agents_read_history !== true)
+                }
+              }
+              Caption {
+                x: root.settingsLabelWidth + Style.space(10)
+                width: readHistorySection.width - x
+                text: root.t("readHistoryHint")
+              }
+              Button {
+                visible: root.confirmReadHistory
+                x: root.settingsLabelWidth + Style.space(10)
+                text: root.t("readHistoryReally")
+                iconText: "\u{F0208}"
+                bordered: true
+                radius: root.corners.control
+                foreground: Commons.Color.urgent
+                fontFamily: root.font
+                fontSize: Style.font.caption
+                iconSize: Style.font.caption
+                onClicked: root.setReadHistory(true)
+              }
+              Caption {
+                visible: root.confirmReadHistory
+                x: root.settingsLabelWidth + Style.space(10)
+                width: readHistorySection.width - x
+                text: root.t("readHistoryConfirmHint")
+                color: Commons.Color.urgent
               }
             }
 

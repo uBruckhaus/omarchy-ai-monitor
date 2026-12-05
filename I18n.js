@@ -352,7 +352,14 @@ var STRINGS = {
       "topicDeleteHint": "Click again to delete the finished tasks of this topic. This cannot be undone.",
       "topicOffMsg": "“{0}” is no longer recorded.",
       "topicOnMsg": "“{0}” is recorded again.",
-      "helpTopics": "Choose what is recorded: in Settings → Topics you can switch a topic off. AI Monitor then stores nothing for it; the agent is told the topic is not recorded. Tasks already kept stay until you delete them."
+      "helpTopics": "Choose what is recorded: in Settings → Topics you can switch a topic off. AI Monitor then stores nothing for it; the agent is told the topic is not recorded. Tasks already kept stay until you delete them.",
+      "readHistoryTitle": "Assistants may read the history",
+      "readHistoryOn": "Allowed",
+      "readHistoryOff": "Not allowed",
+      "readHistoryHint": "When on, every connected assistant can read the titles and summaries of all tasks, also those of other assistants, and may send them to its provider (for example an online AI service). Off: assistants can only write their own notes. Switched on, it counts the next time an assistant starts.",
+      "readHistoryReally": "Really allow reading?",
+      "readHistoryConfirmHint": "Click again to allow it. Every connected assistant can then read the titles and summaries of all tasks and may send them to its provider.",
+      "helpReadBack": "Reading back: connected assistants can only write their own notes. In Settings → Assistants may read the history you can let them read all tasks; they may then send them to their provider (for example an online AI service)."
   },
   de: {
       "settings": "Einstellungen",
@@ -629,7 +636,14 @@ var STRINGS = {
       "topicDeleteHint": "Klick noch einmal, um die erledigten Aufgaben dieses Themas zu löschen. Das lässt sich nicht rückgängig machen.",
       "topicOffMsg": "„{0}“ wird nicht mehr aufgezeichnet.",
       "topicOnMsg": "„{0}“ wird wieder aufgezeichnet.",
-      "helpTopics": "Wähle, was aufgezeichnet wird: Unter Einstellungen → Themen kannst du ein Thema ausschalten. AI Monitor speichert dann nichts dazu; der Agent erfährt, dass das Thema nicht aufgezeichnet wird. Bereits gespeicherte Aufgaben bleiben, bis du sie löschst."
+      "helpTopics": "Wähle, was aufgezeichnet wird: Unter Einstellungen → Themen kannst du ein Thema ausschalten. AI Monitor speichert dann nichts dazu; der Agent erfährt, dass das Thema nicht aufgezeichnet wird. Bereits gespeicherte Aufgaben bleiben, bis du sie löschst.",
+      "readHistoryTitle": "Assistenten dürfen den Verlauf lesen",
+      "readHistoryOn": "Erlaubt",
+      "readHistoryOff": "Nicht erlaubt",
+      "readHistoryHint": "Ist es an, kann jeder verbundene Assistent die Titel und Zusammenfassungen aller Aufgaben lesen, auch die anderer Assistenten, und sie an seinen Anbieter senden (zum Beispiel einen Online-KI-Dienst). Aus: Assistenten können nur ihre eigenen Notizen schreiben. Eingeschaltet gilt es ab dem nächsten Start eines Assistenten.",
+      "readHistoryReally": "Lesen wirklich erlauben?",
+      "readHistoryConfirmHint": "Klick noch einmal, um es zu erlauben. Jeder verbundene Assistent kann dann die Titel und Zusammenfassungen aller Aufgaben lesen und an seinen Anbieter senden.",
+      "helpReadBack": "Zurücklesen: Verbundene Assistenten können nur ihre eigenen Notizen schreiben. Unter Einstellungen → Assistenten dürfen den Verlauf lesen kannst du ihnen erlauben, alle Aufgaben zu lesen; sie können sie dann an ihren Anbieter senden (zum Beispiel einen Online-KI-Dienst)."
   },
   fr: {
       "settings": "Réglages",
@@ -906,7 +920,14 @@ var STRINGS = {
       "topicDeleteHint": "Cliquez encore pour supprimer les tâches terminées de ce sujet. C'est irréversible.",
       "topicOffMsg": "« {0} » n'est plus enregistré.",
       "topicOnMsg": "« {0} » est de nouveau enregistré.",
-      "helpTopics": "Choisir ce qui est enregistré : dans Réglages → Sujets, vous pouvez désactiver un sujet. AI Monitor n'enregistre alors rien pour lui ; l'agent est informé que ce sujet n'est pas enregistré. Les tâches déjà gardées restent jusqu'à ce que vous les supprimiez."
+      "helpTopics": "Choisir ce qui est enregistré : dans Réglages → Sujets, vous pouvez désactiver un sujet. AI Monitor n'enregistre alors rien pour lui ; l'agent est informé que ce sujet n'est pas enregistré. Les tâches déjà gardées restent jusqu'à ce que vous les supprimiez.",
+      "readHistoryTitle": "Les assistants peuvent lire l'historique",
+      "readHistoryOn": "Autorisé",
+      "readHistoryOff": "Non autorisé",
+      "readHistoryHint": "Activé, chaque assistant connecté peut lire les titres et résumés de toutes les tâches, aussi celles des autres assistants, et peut les envoyer à son fournisseur (par exemple un service d'IA en ligne). Désactivé : les assistants peuvent seulement écrire leurs propres notes. Une fois activé, cela compte au prochain démarrage d'un assistant.",
+      "readHistoryReally": "Vraiment autoriser la lecture ?",
+      "readHistoryConfirmHint": "Cliquez encore pour l'autoriser. Chaque assistant connecté pourra alors lire les titres et résumés de toutes les tâches et les envoyer à son fournisseur.",
+      "helpReadBack": "Relire : les assistants connectés peuvent seulement écrire leurs propres notes. Dans Réglages → Les assistants peuvent lire l'historique, vous pouvez leur permettre de lire toutes les tâches ; ils peuvent alors les envoyer à leur fournisseur (par exemple un service d'IA en ligne)."
   },
   es: {
       "settings": "Ajustes",
@@ -1183,7 +1204,14 @@ var STRINGS = {
       "topicDeleteHint": "Haz clic otra vez para borrar las tareas terminadas de este tema. No se puede deshacer.",
       "topicOffMsg": "«{0}» ya no se registra.",
       "topicOnMsg": "«{0}» se vuelve a registrar.",
-      "helpTopics": "Elige qué se registra: en Ajustes → Temas puedes desactivar un tema. AI Monitor no guarda entonces nada de él; al agente se le dice que ese tema no se registra. Las tareas ya guardadas se quedan hasta que las borres."
+      "helpTopics": "Elige qué se registra: en Ajustes → Temas puedes desactivar un tema. AI Monitor no guarda entonces nada de él; al agente se le dice que ese tema no se registra. Las tareas ya guardadas se quedan hasta que las borres.",
+      "readHistoryTitle": "Los asistentes pueden leer el historial",
+      "readHistoryOn": "Permitido",
+      "readHistoryOff": "No permitido",
+      "readHistoryHint": "Activado, cada asistente conectado puede leer los títulos y resúmenes de todas las tareas, también los de otros asistentes, y puede enviarlos a su proveedor (por ejemplo, un servicio de IA en línea). Desactivado: los asistentes solo pueden escribir sus propias notas. Al activarlo, cuenta desde el próximo inicio de un asistente.",
+      "readHistoryReally": "¿De verdad permitir la lectura?",
+      "readHistoryConfirmHint": "Haz clic otra vez para permitirlo. Cada asistente conectado podrá leer los títulos y resúmenes de todas las tareas y enviarlos a su proveedor.",
+      "helpReadBack": "Leer de vuelta: los asistentes conectados solo pueden escribir sus propias notas. En Ajustes → Los asistentes pueden leer el historial puedes dejar que lean todas las tareas; entonces pueden enviarlas a su proveedor (por ejemplo, un servicio de IA en línea)."
   },
   it: {
       "settings": "Impostazioni",
@@ -1460,7 +1488,14 @@ var STRINGS = {
       "topicDeleteHint": "Fai clic di nuovo per eliminare le attività finite di questo argomento. Non si può annullare.",
       "topicOffMsg": "«{0}» non viene più registrato.",
       "topicOnMsg": "«{0}» viene di nuovo registrato.",
-      "helpTopics": "Scegli cosa viene registrato: in Impostazioni → Argomenti puoi disattivare un argomento. AI Monitor allora non salva nulla per esso; all'agente viene detto che l'argomento non è registrato. Le attività già conservate restano finché non le elimini."
+      "helpTopics": "Scegli cosa viene registrato: in Impostazioni → Argomenti puoi disattivare un argomento. AI Monitor allora non salva nulla per esso; all'agente viene detto che l'argomento non è registrato. Le attività già conservate restano finché non le elimini.",
+      "readHistoryTitle": "Gli assistenti possono leggere la cronologia",
+      "readHistoryOn": "Consentito",
+      "readHistoryOff": "Non consentito",
+      "readHistoryHint": "Se attivo, ogni assistente collegato può leggere i titoli e i riassunti di tutte le attività, anche quelle di altri assistenti, e può inviarli al suo fornitore (per esempio un servizio di IA online). Disattivo: gli assistenti possono solo scrivere le proprie note. Una volta attivato, vale dal prossimo avvio di un assistente.",
+      "readHistoryReally": "Consentire davvero la lettura?",
+      "readHistoryConfirmHint": "Fai clic di nuovo per consentirlo. Ogni assistente collegato potrà allora leggere i titoli e i riassunti di tutte le attività e inviarli al suo fornitore.",
+      "helpReadBack": "Rilettura: gli assistenti collegati possono solo scrivere le proprie note. In Impostazioni → Gli assistenti possono leggere la cronologia puoi permettere loro di leggere tutte le attività; potranno allora inviarle al loro fornitore (per esempio un servizio di IA online)."
   },
   pt: {
       "settings": "Configurações",
@@ -1737,7 +1772,14 @@ var STRINGS = {
       "topicDeleteHint": "Clica outra vez para apagar as tarefas concluídas deste tema. Não pode ser anulado.",
       "topicOffMsg": "«{0}» já não é registado.",
       "topicOnMsg": "«{0}» volta a ser registado.",
-      "helpTopics": "Escolhe o que é registado: em Configurações → Temas podes desligar um tema. O AI Monitor não guarda então nada dele; o agente fica a saber que esse tema não é registado. As tarefas já guardadas ficam até as apagares."
+      "helpTopics": "Escolhe o que é registado: em Configurações → Temas podes desligar um tema. O AI Monitor não guarda então nada dele; o agente fica a saber que esse tema não é registado. As tarefas já guardadas ficam até as apagares.",
+      "readHistoryTitle": "Os assistentes podem ler o histórico",
+      "readHistoryOn": "Permitido",
+      "readHistoryOff": "Não permitido",
+      "readHistoryHint": "Com esta opção ativa, cada assistente ligado pode ler os títulos e resumos de todas as tarefas, também os de outros assistentes, e pode enviá-los ao seu fornecedor (por exemplo, um serviço de IA online). Desativada: os assistentes só podem escrever as suas próprias notas. Depois de ativada, conta a partir do próximo arranque de um assistente.",
+      "readHistoryReally": "Permitir mesmo a leitura?",
+      "readHistoryConfirmHint": "Clica outra vez para o permitir. Cada assistente ligado poderá então ler os títulos e resumos de todas as tarefas e enviá-los ao seu fornecedor.",
+      "helpReadBack": "Ler de volta: os assistentes ligados só podem escrever as suas próprias notas. Em Configurações → Os assistentes podem ler o histórico podes deixá-los ler todas as tarefas; podem então enviá-las ao seu fornecedor (por exemplo, um serviço de IA online)."
   },
   nl: {
       "settings": "Instellingen",
@@ -2014,7 +2056,14 @@ var STRINGS = {
       "topicDeleteHint": "Klik nog eens om de afgeronde taken van dit onderwerp te verwijderen. Dit kan niet ongedaan worden gemaakt.",
       "topicOffMsg": "‘{0}’ wordt niet meer vastgelegd.",
       "topicOnMsg": "‘{0}’ wordt weer vastgelegd.",
-      "helpTopics": "Kies wat er wordt vastgelegd: bij Instellingen → Onderwerpen kun je een onderwerp uitzetten. AI Monitor slaat er dan niets van op; de agent hoort dat dit onderwerp niet wordt vastgelegd. Taken die al bewaard zijn blijven tot je ze verwijdert."
+      "helpTopics": "Kies wat er wordt vastgelegd: bij Instellingen → Onderwerpen kun je een onderwerp uitzetten. AI Monitor slaat er dan niets van op; de agent hoort dat dit onderwerp niet wordt vastgelegd. Taken die al bewaard zijn blijven tot je ze verwijdert.",
+      "readHistoryTitle": "Assistenten mogen de geschiedenis lezen",
+      "readHistoryOn": "Toegestaan",
+      "readHistoryOff": "Niet toegestaan",
+      "readHistoryHint": "Staat het aan, dan kan elke verbonden assistent de titels en samenvattingen van alle taken lezen, ook die van andere assistenten, en ze naar zijn aanbieder sturen (bijvoorbeeld een online AI-dienst). Uit: assistenten kunnen alleen hun eigen notities schrijven. Aangezet geldt het vanaf de volgende start van een assistent.",
+      "readHistoryReally": "Lezen echt toestaan?",
+      "readHistoryConfirmHint": "Klik nog eens om het toe te staan. Elke verbonden assistent kan dan de titels en samenvattingen van alle taken lezen en naar zijn aanbieder sturen.",
+      "helpReadBack": "Teruglezen: verbonden assistenten kunnen alleen hun eigen notities schrijven. Bij Instellingen → Assistenten mogen de geschiedenis lezen kun je ze alle taken laten lezen; ze kunnen die dan naar hun aanbieder sturen (bijvoorbeeld een online AI-dienst)."
   },
   pl: {
       "settings": "Ustawienia",
@@ -2304,7 +2353,14 @@ var STRINGS = {
       "topicDeleteHint": "Kliknij jeszcze raz, aby usunąć ukończone zadania z tego tematu. Tego nie da się cofnąć.",
       "topicOffMsg": "„{0}” nie jest już zapisywany.",
       "topicOnMsg": "„{0}” znów jest zapisywany.",
-      "helpTopics": "Wybierz, co jest zapisywane: w Ustawienia → Tematy możesz wyłączyć temat. AI Monitor nic wtedy dla niego nie zapisuje; agent dowiaduje się, że ten temat nie jest zapisywany. Zadania już zachowane zostają, dopóki ich nie usuniesz."
+      "helpTopics": "Wybierz, co jest zapisywane: w Ustawienia → Tematy możesz wyłączyć temat. AI Monitor nic wtedy dla niego nie zapisuje; agent dowiaduje się, że ten temat nie jest zapisywany. Zadania już zachowane zostają, dopóki ich nie usuniesz.",
+      "readHistoryTitle": "Asystenci mogą czytać historię",
+      "readHistoryOn": "Dozwolone",
+      "readHistoryOff": "Niedozwolone",
+      "readHistoryHint": "Gdy włączone, każdy połączony asystent może czytać tytuły i podsumowania wszystkich zadań, także innych asystentów, i może wysyłać je do swojego dostawcy (na przykład internetowej usługi AI). Wyłączone: asystenci mogą tylko zapisywać własne notatki. Po włączeniu działa od następnego uruchomienia asystenta.",
+      "readHistoryReally": "Naprawdę pozwolić na czytanie?",
+      "readHistoryConfirmHint": "Kliknij jeszcze raz, aby na to pozwolić. Każdy połączony asystent będzie wtedy mógł czytać tytuły i podsumowania wszystkich zadań i wysyłać je do swojego dostawcy.",
+      "helpReadBack": "Odczyt: połączeni asystenci mogą tylko zapisywać własne notatki. W Ustawienia → Asystenci mogą czytać historię możesz pozwolić im czytać wszystkie zadania; mogą je wtedy wysyłać do swojego dostawcy (na przykład internetowej usługi AI)."
   }
 }
 

@@ -785,7 +785,7 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
             mon.close()
         self.assertTrue(res["ok"])
         self.assertFalse(emit)
-        self.assertEqual(res["settings"], {"retention_days": 365})
+        self.assertEqual(res["settings"], {"retention_days": 365, "agents_read_history": False})
         self.assertNotIn("problem", res)
         self.assertFalse(os.path.exists(self._config()))  # reading never writes
 
@@ -807,7 +807,7 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
             res, emit, _q = mon.handle_command({"cmd": "settings", "id": "s2", "retention_days": 30})
             self.assertTrue(res["ok"], res)
             self.assertTrue(emit)
-            self.assertEqual(res["settings"], {"retention_days": 30})
+            self.assertEqual(res["settings"], {"retention_days": 30, "agents_read_history": False})
             self.assertEqual(res["pruned"], 1)
             with open(self._config(), encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh), {"retention_days": 30, "future_key": "kept"})
@@ -888,6 +888,81 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
             self.assertIn("cannot be used", res["problem"])
             with open(self._config(), encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "{broken")
+        finally:
+            mon.close()
+
+    def test_agents_read_history_is_off_by_default_and_saved(self):
+        folder = os.path.dirname(self._config())
+        os.makedirs(folder, mode=0o700)
+        with open(self._config(), "w", encoding="utf-8") as fh:
+            json.dump({"retention_days": 90, "future_key": "kept"}, fh)
+        os.chmod(self._config(), 0o600)
+        mon = self._mon()
+        try:
+            self.assertIs(mon.build_snapshot()["agents_read_history"], False)
+            res, emit, _q = mon.handle_command(
+                {"cmd": "settings", "id": "r1", "agents_read_history": True})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            self.assertEqual(res["settings"], {"retention_days": 90, "agents_read_history": True})
+            self.assertEqual(res["pruned"], 0)
+            with open(self._config(), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {"retention_days": 90, "future_key": "kept",
+                                                 "agents_read_history": True})
+            self.assertEqual(stat.S_IMODE(os.stat(self._config()).st_mode), 0o600)
+            self.assertIs(store_module.agents_read_history(), True)
+            self.assertIs(mon.build_snapshot()["agents_read_history"], True)
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "r2"})
+            self.assertIs(res["settings"]["agents_read_history"], True)
+            res, _e, _q = mon.handle_command(
+                {"cmd": "settings", "id": "r3", "agents_read_history": False})
+            self.assertTrue(res["ok"], res)
+            self.assertIs(res["settings"]["agents_read_history"], False)
+            self.assertIs(store_module.agents_read_history(), False)
+        finally:
+            mon.close()
+
+    def test_agents_read_history_bad_values_write_nothing(self):
+        mon = self._mon()
+        try:
+            for value in (1, 0, "true", None, [True], {"on": True}):
+                with self.subTest(value=value):
+                    res, emit, _q = mon.handle_command(
+                        {"cmd": "settings", "id": "b", "agents_read_history": value})
+                    self.assertFalse(res["ok"])
+                    self.assertFalse(emit)
+            # A bad retention_days next to it: nothing is written either.
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "b2", "retention_days": 7,
+                                              "agents_read_history": True})
+            self.assertFalse(res["ok"])
+        finally:
+            mon.close()
+        self.assertFalse(os.path.exists(self._config()))
+
+    def test_agents_read_history_unusable_file_reads_off_and_is_not_replaced(self):
+        folder = os.path.dirname(self._config())
+        os.makedirs(folder, mode=0o700)
+        with open(self._config(), "w", encoding="utf-8") as fh:
+            fh.write('{"agents_read_history": true,')
+        mon = self._mon()
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "u"})
+            self.assertIs(res["settings"]["agents_read_history"], False)
+            self.assertIs(mon.build_snapshot()["agents_read_history"], False)
+            res, _e, _q = mon.handle_command(
+                {"cmd": "settings", "id": "u2", "agents_read_history": True})
+            self.assertFalse(res["ok"])
+            with open(self._config(), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), '{"agents_read_history": true,')
+            # Group-writable: off, and never overwritten.
+            with open(self._config(), "w", encoding="utf-8") as fh:
+                json.dump({"agents_read_history": True}, fh)
+            os.chmod(self._config(), 0o620)
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "u3"})
+            self.assertIs(res["settings"]["agents_read_history"], False)
+            res, _e, _q = mon.handle_command(
+                {"cmd": "settings", "id": "u4", "agents_read_history": False})
+            self.assertFalse(res["ok"])
         finally:
             mon.close()
 

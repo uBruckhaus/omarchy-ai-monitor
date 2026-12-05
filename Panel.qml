@@ -20,7 +20,7 @@ Panel {
   readonly property var barIdentity: hostWidget || root
   property var snapshot: ({})          // pushed by BarWidget
   property real snapshotAt: Date.now() // when it arrived
-  property var settingsInfo: ({ retention_days: 365, problem: "" })
+  property var settingsInfo: ({ retention_days: 365, agents_read_history: false, problem: "" })
 
   readonly property color fg: Commons.Color.popups.text
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
