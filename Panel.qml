@@ -932,6 +932,114 @@ Panel {
     }
   }
 
+  // Finished works in one column, or in two on a wide panel: even entries left,
+  // odd ones right, each column stacked on its own, so an opened card only pushes
+  // down the cards below it in its own column.
+  component WorkGrid: Item {
+    id: grid
+    property var works: []
+    property bool twoColumns: false
+    property bool compact: false
+    property real rowGap: Style.space(8)
+    readonly property real colWidth: grid.twoColumns ? Math.max(0, Math.floor((grid.width - root.colGap) / 2)) : grid.width
+    readonly property var leftItems: grid.twoColumns ? (grid.works || []).filter(function(w, i) { return i % 2 === 0 }) : (grid.works || [])
+    readonly property var rightItems: grid.twoColumns ? (grid.works || []).filter(function(w, i) { return i % 2 === 1 }) : []
+    implicitHeight: grid.twoColumns ? Math.max(leftCol.implicitHeight, rightCol.implicitHeight) : leftCol.implicitHeight
+    height: implicitHeight
+    Column {
+      id: leftCol
+      width: grid.colWidth
+      spacing: grid.rowGap
+      Repeater {
+        model: grid.leftItems
+        WorkCard {
+          required property var modelData
+          width: leftCol ? leftCol.width : 0
+          compact: grid.compact
+          work: modelData
+        }
+      }
+    }
+    Column {
+      id: rightCol
+      visible: grid.twoColumns
+      x: grid.colWidth + root.colGap
+      width: grid.colWidth
+      spacing: grid.rowGap
+      Repeater {
+        model: grid.rightItems
+        WorkCard {
+          required property var modelData
+          width: rightCol ? rightCol.width : 0
+          compact: grid.compact
+          work: modelData
+        }
+      }
+    }
+  }
+
+  // A running or paused work with its live clock (Today, and the Map overview).
+  component LiveCard: Rectangle {
+    id: liveCard
+    property var work: ({})
+    readonly property bool active: liveCard.work.status === "active"
+    height: liveColumn.implicitHeight + Style.space(12)
+    radius: root.corners.radius
+    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+    border.width: 1
+    border.color: liveCard.active ? root.green : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+    Column {
+      id: liveColumn
+      x: Style.space(10)
+      y: Style.space(6)
+      width: parent.width - Style.space(20)
+      spacing: Style.space(2)
+      Item {
+        width: parent.width
+        height: liveTitle.implicitHeight
+        Text {
+          id: liveTitle
+          width: parent.width - liveClock.implicitWidth - Style.space(8)
+          textFormat: Text.PlainText
+          text: (liveCard.active ? "● " : "\u{F03E4} ") + (liveCard.work.title || root.t("untitled"))
+          elide: Text.ElideRight
+          color: root.fg
+          font.family: root.font
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+        }
+        Text {
+          id: liveClock
+          anchors.right: parent.right
+          anchors.baseline: liveTitle.baseline
+          textFormat: Text.PlainText
+          text: Model.clock(Model.liveSeconds(liveCard.work, root.snapshotAt, root.nowMs))
+          color: liveCard.active ? root.green : root.dim
+          font.family: "monospace"
+          font.pixelSize: Style.font.bodySmall
+        }
+      }
+      Caption {
+        width: parent.width
+        elide: Text.ElideRight
+        wrapMode: Text.NoWrap
+        text: [liveCard.work.agent || root.t("unknownAgent"), liveCard.work.topic || "",
+               root.t("startedAt", [root.timeText(liveCard.work.started_at)]),
+               liveCard.active ? "" : root.t("paused")]
+          .filter(function(x) { return x !== "" }).join(" · ")
+      }
+      BillingBadge {
+        kind: liveCard.work.billing || ""
+        plan: liveCard.work.billing_plan || ""
+      }
+      Caption {
+        visible: (liveCard.work.highlights || []).length > 0
+        width: parent.width
+        text: (liveCard.work.highlights || []).map(function(h) { return "• " + h }).join("\n")
+      }
+    }
+  }
+
   // A box with copyable text (guide snippets), shown exactly as it will be pasted.
   component CodeBox: Column {
     id: box
@@ -2281,67 +2389,19 @@ Panel {
                 width: parent.width
                 text: root.connectedCount > 0 ? root.t("nothingRunning") : root.t("nothingConnected")
               }
-              Repeater {
-                model: root.liveWorks
-                Rectangle {
-                  id: liveCard
-                  required property var modelData
-                  readonly property bool active: modelData.status === "active"
-                  width: todayPage.width
-                  height: liveColumn.implicitHeight + Style.space(12)
-                  radius: root.corners.radius
-                  color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
-                  border.width: 1
-                  border.color: liveCard.active ? root.green : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
-                  Column {
-                    id: liveColumn
-                    x: Style.space(10)
-                    y: Style.space(6)
-                    width: parent.width - Style.space(20)
-                    spacing: Style.space(2)
-                    Item {
-                      width: parent.width
-                      height: liveTitle.implicitHeight
-                      Text {
-                        id: liveTitle
-                        width: parent.width - liveClock.implicitWidth - Style.space(8)
-                        textFormat: Text.PlainText
-                        text: (liveCard.active ? "● " : "\u{F03E4} ") + (liveCard.modelData.title || root.t("untitled"))
-                        elide: Text.ElideRight
-                        color: root.fg
-                        font.family: root.font
-                        font.pixelSize: Style.font.bodySmall
-                        font.bold: true
-                      }
-                      Text {
-                        id: liveClock
-                        anchors.right: parent.right
-                        anchors.baseline: liveTitle.baseline
-                        textFormat: Text.PlainText
-                        text: Model.clock(Model.liveSeconds(liveCard.modelData, root.snapshotAt, root.nowMs))
-                        color: liveCard.active ? root.green : root.dim
-                        font.family: "monospace"
-                        font.pixelSize: Style.font.bodySmall
-                      }
-                    }
-                    Caption {
-                      width: parent.width
-                      elide: Text.ElideRight
-                      wrapMode: Text.NoWrap
-                      text: [liveCard.modelData.agent || root.t("unknownAgent"), liveCard.modelData.topic || "",
-                             root.t("startedAt", [root.timeText(liveCard.modelData.started_at)]),
-                             liveCard.active ? "" : root.t("paused")]
-                        .filter(function(x) { return x !== "" }).join(" · ")
-                    }
-                    BillingBadge {
-                      kind: liveCard.modelData.billing || ""
-                      plan: liveCard.modelData.billing_plan || ""
-                    }
-                    Caption {
-                      visible: (liveCard.modelData.highlights || []).length > 0
-                      width: parent.width
-                      text: (liveCard.modelData.highlights || []).map(function(h) { return "• " + h }).join("\n")
-                    }
+              // One running work spans the page; two or more sit side by side when wide.
+              Grid {
+                id: liveGrid
+                visible: root.liveWorks.length > 0
+                columns: root.wide && root.liveWorks.length >= 2 ? 2 : 1
+                columnSpacing: root.colGap
+                rowSpacing: Style.space(8)
+                Repeater {
+                  model: root.liveWorks
+                  LiveCard {
+                    required property var modelData
+                    width: liveGrid && liveGrid.columns === 2 ? root.halfWidth : (todayPage ? todayPage.width : 0)
+                    work: modelData
                   }
                 }
               }
@@ -2352,13 +2412,11 @@ Panel {
                 width: parent.width
                 text: root.t("nothingFinished")
               }
-              Repeater {
-                model: root.doneToday
-                WorkCard {
-                  required property var modelData
-                  width: todayPage.width
-                  work: modelData
-                }
+              WorkGrid {
+                visible: root.doneToday.length > 0
+                width: todayPage.width
+                twoColumns: root.wide
+                works: root.doneToday
               }
             }
 
