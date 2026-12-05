@@ -66,3 +66,32 @@ stdout carries only protocol; diagnostics to stderr.
 - `report`: day keys are local dates of `started_at`; topic/agent groups are ordered by active time. Extra keys: `group_by`, `filters`, `items_truncated`; items (≤100) carry `summary` and `highlights`.
 - Auto-close: owned (EOF) counts active time up to now; orphans count it only up to their last activity (`updated_at`), because the time of death is unknown. A process is alive only if `/proc/<pid>/stat` exists, belongs to our uid, is not a zombie and (when stored) its starttime matches. Works without `owner_pid` (e.g. from `log`) are never auto-closed.
 - `prune`: a config that is missing, unreadable, a symlink, foreign-owned, > 64 KiB, invalid JSON, or has a non-int / < 1 / bool `retention_days` means the default 365 days; `null` keeps forever; values cap at 36500. Only finished works are pruned, at most 10 batches of 500 per call; `meta.last_prune` is recorded.
+
+## Milestone 3 — `scripts/connect.py` (agent connector; the panel map uses it)
+Agents (ids): `claude` (Claude Code), `agy` (Antigravity), `gemini` (Gemini CLI), `opencode`, `copilot` (Copilot CLI), `lmstudio` (LM Studio) = auto connect; `codex`, `goose` = manual (copy guide) in v1. Config paths/keys: docs/plan-agy.md §2 (verify each against what the tool really reads; prefer the documented user-scope file).
+```
+detect(*, home=None) -> list[dict]   # one per known agent, fixed order:
+   {id, label, mode: "auto"|"manual", installed: bool, connected: bool, rule: bool,
+    config_path, rule_path, problem: str|None}   # problem = readable reason Connect is not possible (file too big, symlink, foreign owner, parse error …)
+connect(agent_id, *, with_rule=True, home=None) -> dict   # the agent's detect() entry after the change; raises ConnectError(readable)
+disconnect(agent_id, *, home=None) -> dict                # removes our MCP entry + our marked rule block only
+undo(*, home=None) -> dict | None                         # reverses the LAST connect/disconnect (inverse operation, not a byte restore); None when nothing to undo
+guide(agent_id, *, home=None) -> dict                     # {title, steps:[plain sentences], config_snippet, rule_text} for manual agents (and as "what Connect changes" for auto ones)
+server_command() -> list[str]                             # absolute argv of the MCP server launcher (scripts/ai-monitor-mcp)
+class ConnectError(Exception)
+```
+- MCP server entry name: `ai-monitor`. Rule block between `<!-- ai-monitor:start -->` and `<!-- ai-monitor:end -->`, plain short text telling the agent to use work_start / work_finish (no code, no secrets, no prompts in summaries).
+- Undo journal: `<data dir>/connect-undo.json` (0600, last 20 actions).
+
+## Milestone 4 — `scripts/reports.py` + `scripts/monitor.py` (panel helper)
+`reports.py` (uses store API only):
+```
+today(store) -> dict            # {"live":[open works], "done":[today's finished works, newest first]}
+history(store, *, days=30, topic=None, agent=None) -> list[{"day":"YYYY-MM-DD", "works":[...]}]
+stats(store, *, period="7d"|"30d"|"all") -> dict  # totals, by_agent[{key, works, active_seconds, share}], by_topic[...], daily[{day, active_seconds, by_agent:{agent: seconds}}] (last 7/30 days), tokens/cost only when reported (else null)
+export(store, *, days=30, fmt="markdown"|"json", target_dir=None) -> str   # path written (atomic, 0600); default dir ~/Documents/AI Monitor (created 0700)
+```
+`monitor.py`: long-running helper started by the QML panel. Protocol = JSON lines.
+- stdout: a snapshot `{"v":1, "type":"snapshot", "today":…, "stats7":…, "agents": connect.detect(), "error":null|"text"}` at start, after every command and whenever the database changes (poll the db + wal mtime/size every 2 s; no busy loop); also `{"type":"result","id":…, "ok":bool, "message":"readable", ...}` per command.
+- stdin commands (one JSON object per line, ≤ 64 KiB, unknown → error result): `refresh`, `history{days,topic,agent}`, `work{id}`, `stats{period}`, `connect{agent}`, `disconnect{agent}`, `undo`, `guide{agent}`, `export{days,fmt}`, `quit`.
+- Exits on stdin EOF. Every text going to QML is plain (no markup), length-capped; snapshot ≤ 256 KiB.
