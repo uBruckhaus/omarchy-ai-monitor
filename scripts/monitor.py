@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """AI Monitor panel helper: newline-delimited JSON over stdin/stdout (milestone 4).
 
-Long-running helper started by the QML bar-widget panel.  Pushes sanitized,
-size-bounded snapshots on startup, after each recognized command, and whenever
-the SQLite database or its WAL file changes (polled every 2 s with selectors).
+Long-running helper started by the QML bar widget.  Pushes sanitized,
+size-bounded snapshots on startup, after each command that changes something,
+and whenever the SQLite database or its WAL file changes (polled every 2 s with
+selectors).  Read-only commands (history, stats, guide) only answer.
+
+The agents' settings and rule files (connect.detect()) are read only while the
+panel is open ("panel" open), and after refresh / connect / disconnect / undo;
+the bar alone needs only the work log.  Works left open by an agent that died
+are closed at start and, while works are open, at most every 60 s
+(store.auto_close_orphans(): reads /proc/<pid>/stat, never signals).
 
 Protocol:
   stdout:
@@ -11,15 +18,15 @@ Protocol:
     {"v":1, "type":"result", "id":..., "cmd":..., "ok":bool, "message":str, ...}
     (connect/disconnect/undo results may carry "warning": a step that was skipped)
   stdin (one JSON object per line, <= 64 KiB):
+    {"cmd":"panel", "id":..., "open":true|false}       (the panel opened / closed)
     {"cmd":"refresh", "id":...}
-    {"cmd":"history", "id":..., "days":30, "topic":null, "agent":null}
-    {"cmd":"work", "id":..., "work_id":"w-..."}   ("id" is always the request id)
+    {"cmd":"history", "id":..., "days":30, "topic":null, "agent":null}   ("id" is always the request id)
     {"cmd":"stats", "id":..., "period":"7d"|"30d"|"all"}
     {"cmd":"connect", "id":..., "agent":"claude"}
     {"cmd":"disconnect", "id":..., "agent":"claude"}
     {"cmd":"undo", "id":...}
     {"cmd":"guide", "id":..., "agent":"codex"}
-    {"cmd":"export", "id":..., "days":30, "fmt":"markdown"|"json"}
+    {"cmd":"export", "id":..., "days":30}             (Markdown into ~/Documents/AI Monitor)
     {"cmd":"settings", "id":...}                       (read the settings)
     {"cmd":"settings", "id":..., "retention_days":30|90|365|null}   (write + prune)
     {"cmd":"clear_all", "id":..., "confirm":true}      (delete all finished works)
@@ -63,11 +70,15 @@ MAX_SNAPSHOT_BYTES = 256 * 1024
 MAX_RESULT_BYTES = 256 * 1024
 READ_CHUNK = 8192
 DEFAULT_POLL_SECONDS = 2.0
-# connect.detect() reads the agents' files (~/.claude.json can be large): its
-# result is reused for snapshots and refreshed at start, after connect /
-# disconnect / undo / refresh, and otherwise at most once per this interval.
+# connect.detect() reads the agents' files (~/.claude.json can be large): only
+# while the panel is open (then at most once per this interval) and after
+# refresh / connect / disconnect / undo; otherwise the last result is reused.
 AGENTS_REFRESH_SECONDS = 60.0
 AGENT_COMMANDS = ("refresh", "connect", "disconnect", "undo")
+# Works whose agent died: checked at start, then at most this often while works are open.
+ORPHAN_CHECK_SECONDS = 60.0
+# Commands that only answer: no snapshot follows their result.
+READ_ONLY_COMMANDS = ("history", "stats", "guide")
 # "Keep history" choices of the panel; None keeps everything.
 RETENTION_CHOICES = (30, 90, 365, None)
 # Agents a payment type can be set for (connect.py ids = store.AGENT_ALIASES keys).
@@ -86,7 +97,6 @@ MAX_DAILY_AGENTS = 20
 MAX_AGENTS = 32
 MAX_HIGHLIGHTS = 12
 MAX_TAGS = 12
-MAX_NOTES = 50
 MAX_GUIDE_STEPS = 20
 
 # String caps for payloads sent to QML
@@ -98,7 +108,6 @@ STR_CAPS = {
     "summary": 2000,
     "highlight": 200,
     "tag": 40,
-    "note": 240,
     "agent": 80,
     "model": 120,
     "client": 120,
@@ -263,7 +272,7 @@ def _clean_str_list(values, item_cap: int, max_items: int) -> tuple[list[str], b
     return out, truncated
 
 
-def _sanitize_work(work: dict, *, include_notes: bool = False) -> tuple[dict, bool]:
+def _sanitize_work(work: dict) -> tuple[dict, bool]:
     if not isinstance(work, dict):
         return {}, False
     highlights, h_trunc = _clean_str_list(
@@ -296,20 +305,6 @@ def _sanitize_work(work: dict, *, include_notes: bool = False) -> tuple[dict, bo
         "highlights": highlights,
         "tags": tags,
     }
-    if include_notes:
-        raw_notes = work.get("notes") if isinstance(work.get("notes"), list) else []
-        if len(raw_notes) > MAX_NOTES:
-            truncated = True
-        notes = []
-        for note in raw_notes[:MAX_NOTES]:
-            if not isinstance(note, dict):
-                continue
-            notes.append({
-                "ts": _clean_opt(note.get("ts"), STR_CAPS["timestamp"]),
-                "kind": clean_text(note.get("kind"), STR_CAPS["status"]),
-                "text": _clean_opt(note.get("text"), STR_CAPS["note"]),
-            })
-        out["notes"] = notes
     return out, truncated
 
 
@@ -374,12 +369,14 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
     by_topic = clean_groups("by_topic")
     by_billing = []
     raw_billing = raw_stats.get("by_billing") if isinstance(raw_stats.get("by_billing"), list) else []
-    for entry in raw_billing[:10]:
+    for entry in raw_billing[:20]:
         if not isinstance(entry, dict):
             continue
-        key = entry.get("key")
+        key = entry.get("key") if entry.get("key") in store_module.BILLING_TYPES else "unset"
+        plan = entry.get("plan") if key == "subscription" else None
         by_billing.append({
-            "key": key if key in store_module.BILLING_TYPES else "unset",
+            "key": key,
+            "plan": _clean_opt(plan, store_module.BILLING_PLAN_CAP),
             "works": _clean_int(entry.get("works"), 0),
             "active_seconds": _clean_int(entry.get("active_seconds"), 0),
             "cost_usd": _clean_nullable_float(entry.get("cost_usd")),
@@ -610,17 +607,6 @@ def enforce_result_cap(result: dict, max_bytes: int = MAX_RESULT_BYTES) -> dict:
         if len(_encode_line(res)) <= max_bytes:
             return res
 
-    # Work detail result: drop oldest notes (keep newest).
-    if isinstance(res.get("work"), dict):
-        wk = dict(res["work"])
-        if isinstance(wk.get("notes"), list):
-            wk["notes"] = list(wk["notes"])
-            res["work"] = wk
-            while wk["notes"] and len(_encode_line(res)) > max_bytes:
-                wk["notes"].pop(0)
-        if len(_encode_line(res)) <= max_bytes:
-            return res
-
     return {
         "v": PROTOCOL_VERSION,
         "type": "result",
@@ -656,8 +642,9 @@ def read_settings() -> dict:
     config = store_module._read_config()
     if config is None:
         return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
-                "problem": "The settings file cannot be used, so old works are not deleted. "
-                           "Saving a choice here writes a new one."}
+                "problem": "The settings file " + store_module.config_path() + " cannot be used "
+                           "(damaged, or other accounts can change it or its folder), so old "
+                           "works are not deleted and nothing is saved. Fix or delete it."}
     value = config.get("retention_days", store_module.DEFAULT_RETENTION_DAYS)
     if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
         return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
@@ -706,11 +693,13 @@ def read_billing() -> dict:
 
 def write_config(change) -> str:
     """Apply change(data) to config.json and write it atomically (mkstemp, 0600,
-    fsync, replace).
+    fsync, replace).  Returns the file's path.
 
-    Other keys of a usable existing file are kept.  The folder is created 0700; a
-    symlinked, foreign or group/other-writable folder or file is refused.  Returns
-    the file's path."""
+    The folder is created 0700.  Other keys of the existing file are kept.  An
+    existing file is never replaced unless it is usable: a symlinked, foreign or
+    group/other-writable folder or file, or a file that cannot be read or holds
+    damaged JSON (or no JSON object) is refused with a readable SettingsError,
+    so a damaged file (perhaps "keep forever") is not silently reset."""
     path = store_module.config_path()
     folder = os.path.dirname(path)
     old = os.umask(0o077)
@@ -731,8 +720,14 @@ def write_config(change) -> str:
                 raise SettingsError("The settings file is not a plain file.")
             if st.st_uid != os.geteuid():
                 raise SettingsError("The settings file belongs to another account.")
+            if st.st_mode & 0o022:
+                raise SettingsError("Other accounts can change the settings file " + path
+                                    + ", so it was not changed. Fix its permissions or delete it.")
         current = store_module._read_config() if st is not None else {}
-        data = dict(current) if isinstance(current, dict) else {}
+        if not isinstance(current, dict):
+            raise SettingsError("The settings file " + path + " cannot be read or is damaged, "
+                                "so it was not replaced. Fix or delete it, then try again.")
+        data = dict(current)
         change(data)
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         fd, tmp = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=folder)
@@ -828,8 +823,12 @@ class Monitor:
         self.store_error: str | None = None
         self._store_ino = None
         self._last_fp = None
-        self._agents_cache = None  # (agents, truncated)
+        self._agents_cache = None  # (agents, truncated) of the last detect()
         self._agents_at = None
+        self._agents_due = False  # an explicit action asked for a fresh detect()
+        self.panel_open = False
+        self._has_live = False  # the last snapshot had open works
+        self._orphans_at = None
 
     def close(self) -> None:
         if self.store is not None:
@@ -876,10 +875,14 @@ class Monitor:
         return self._clock() if self._clock is not None else time.time()
 
     def _detect_agents(self) -> tuple[list[dict], bool]:
+        """connect.detect() only when asked (refresh, connect, disconnect, undo,
+        panel opened) or every 60 s while the panel is open; else the last list."""
         now = self._now()
-        if (self._agents_cache is not None and self._agents_at is not None
-                and 0 <= now - self._agents_at < AGENTS_REFRESH_SECONDS):
-            return self._agents_cache
+        fresh = (self._agents_at is not None
+                 and 0 <= now - self._agents_at < AGENTS_REFRESH_SECONDS)
+        if not self._agents_due and (not self.panel_open or fresh):
+            return self._agents_cache if self._agents_cache is not None else ([], False)
+        self._agents_due = False
         result = [], False
         conn = self._load_connect()
         if conn is not None:
@@ -889,6 +892,33 @@ class Monitor:
                 log_diag(f"connect.detect failed: {type(exc).__name__}: {exc}", self._err)
         self._agents_cache, self._agents_at = result, now
         return result
+
+    def check_orphans(self, *, force: bool = False) -> int:
+        """Close works whose agent process is gone (store.auto_close_orphans).
+
+        At start (force) and then at most every ORPHAN_CHECK_SECONDS while the
+        last snapshot had open works.  Returns how many were closed."""
+        now = self._now()
+        if not force:
+            if not self._has_live:
+                return 0
+            if (self._orphans_at is not None
+                    and 0 <= now - self._orphans_at < ORPHAN_CHECK_SECONDS):
+                return 0
+        st = self._ensure_store()
+        if st is None:
+            return 0
+        self._orphans_at = now
+        try:
+            return int(st.auto_close_orphans() or 0)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"closing orphaned works failed: {exc}", self._err)
+            return 0
+
+    def poll(self) -> bool:
+        """One poll tick: the orphan check, then True when a snapshot is due."""
+        self.check_orphans()
+        return self._db_changed()
 
     def _fingerprint(self):
         """Database + WAL signature and the local day (a new day changes "today")."""
@@ -913,6 +943,7 @@ class Monitor:
                 today_data, t_trunc = _sanitize_today(raw_today)
                 stats7_data, s_trunc = _sanitize_stats(raw_stats7)
                 truncated = t_trunc or s_trunc
+                self._has_live = bool(today_data["live"])
             except Exception as exc:  # noqa: BLE001
                 today_data = _empty_today()
                 stats7_data = _empty_stats("7d")
@@ -977,10 +1008,20 @@ class Monitor:
         cmd = raw_cmd.strip().lower()
         params = obj
         if cmd in AGENT_COMMANDS:
-            self._agents_cache = None  # the next snapshot reads the agents' files again
+            self._agents_due = True  # the next snapshot reads the agents' files again
 
         if cmd == "quit":
             return self._result(req_id, "quit", True, "Stopping."), False, True
+
+        if cmd == "panel":
+            is_open = params.get("open")
+            if not isinstance(is_open, bool):
+                return self._result(req_id, "panel", False, "open must be true or false."), False, False
+            self.panel_open = is_open
+            if is_open:
+                self._agents_due = True  # the panel shows the agents: read them now
+                return self._result(req_id, "panel", True, "Panel open."), True, False
+            return self._result(req_id, "panel", True, "Panel closed."), False, False
 
         if cmd == "refresh":
             self._ensure_store()
@@ -996,16 +1037,13 @@ class Monitor:
             return self._result(req_id, "refresh", True, "Refreshed."), True, False
 
         if cmd == "history":
-            return self._cmd_history(req_id, params), True, False
-
-        if cmd == "work":
-            return self._cmd_work(req_id, params), True, False
+            return self._cmd_history(req_id, params), False, False
 
         if cmd == "stats":
-            return self._cmd_stats(req_id, params), True, False
+            return self._cmd_stats(req_id, params), False, False
 
         if cmd in ("connect", "disconnect", "undo", "guide"):
-            return self._cmd_connector(req_id, cmd, params), True, False
+            return self._cmd_connector(req_id, cmd, params), cmd not in READ_ONLY_COMMANDS, False
 
         if cmd == "export":
             return self._cmd_export(req_id, params), True, False
@@ -1050,26 +1088,6 @@ class Monitor:
             extra["truncated"] = True
         label = "1 work" if count == 1 else f"{count} works"
         return self._result(req_id, "history", True, f"Loaded {label}.", **extra)
-
-    def _cmd_work(self, req_id, params: dict) -> dict:
-        st = self._ensure_store()
-        if st is None:
-            return self._result(req_id, "work", False, self.store_error or "Work log unavailable.")
-        work_id = params.get("work_id")
-        if not isinstance(work_id, str) or not work_id.strip():
-            return self._result(req_id, "work", False, "A work id is required.")
-        try:
-            raw_work = st.get(work_id.strip())
-        except Exception as exc:  # noqa: BLE001
-            log_diag(f"work get failed: {exc}", self._err)
-            return self._result(req_id, "work", False, str(exc) or "Could not load work.")
-        if raw_work is None:
-            return self._result(req_id, "work", False, "Work entry not found.")
-        cleaned, truncated = _sanitize_work(raw_work, include_notes=True)
-        extra = {"work": cleaned}
-        if truncated:
-            extra["truncated"] = True
-        return self._result(req_id, "work", True, "Loaded work.", **extra)
 
     def _cmd_stats(self, req_id, params: dict) -> dict:
         st = self._ensure_store()
@@ -1153,14 +1171,14 @@ class Monitor:
         days = params.get("days", reports.DEFAULT_EXPORT_DAYS)
         fmt = params.get("fmt", "markdown")
         try:
-            path = reports.export(st, days=days, fmt=fmt)
+            path = reports.export(st, days=days, fmt=fmt)  # Markdown only
         except Exception as exc:  # noqa: BLE001
             log_diag(f"export failed: {exc}", self._err)
             return self._result(req_id, "export", False, str(exc) or "Export failed.")
         clean_path = clean_text(path, STR_CAPS["path"])
         return self._result(
             req_id, "export", True, f"Saved export to {clean_path}.",
-            path=clean_path, fmt=clean_text(fmt, 16),
+            path=clean_path,
         )
 
     def _settings_payload(self) -> dict:
@@ -1337,6 +1355,7 @@ class Monitor:
     def serve(self, in_stream, out_stream) -> int:
         """Run the JSON-lines loop until quit or stdin EOF."""
         try:
+            self.check_orphans(force=True)
             if not self._write(out_stream, self.build_snapshot()):
                 return 0
 
@@ -1404,7 +1423,7 @@ class Monitor:
                 now = time.monotonic()
                 if now >= next_poll:
                     next_poll = now + self.poll_interval
-                    if self._db_changed():
+                    if self.poll():
                         if not self._write(out_stream, self.build_snapshot()):
                             return 0
 

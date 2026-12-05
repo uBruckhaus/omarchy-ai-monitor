@@ -203,7 +203,17 @@ Panel {
     if (cmd === "clear_all") {
       root.settingsUrgent = !res.ok
       root.settingsMessage = res.ok ? root.tn("clearedN", res.deleted || 0) : (res.message || "")
-      if (res.ok) { root.historyData = []; root.statsData = null; root.refreshPageData() }
+      if (res.ok) {
+        // Forget what was deleted: names in the filters, open cards, the filters.
+        root.historyData = []
+        root.statsData = null
+        root.knownTopics = []
+        root.knownAgents = []
+        root.historyTopic = ""
+        root.historyAgent = ""
+        root.expanded = ({})
+        root.refreshPageData()
+      }
       return
     }
   }
@@ -345,7 +355,8 @@ Panel {
   }
   function billingLine(entry) {
     var time = root.durationText(entry.active_seconds)
-    if (entry.key === "subscription") return root.t("billLineSub", [time])
+    if (entry.key === "subscription")
+      return entry.plan ? root.t("billLineSubPlan", [time, root.planName(entry.plan)]) : root.t("billLineSub", [time])
     if (entry.key === "per_use") return entry.cost_usd !== null && entry.cost_usd !== undefined
       ? root.t("billLinePerUseCost", [time, Number(entry.cost_usd).toFixed(2)]) : root.t("billLinePerUse", [time])
     if (entry.key === "local") return root.t("billLineLocal", [time])

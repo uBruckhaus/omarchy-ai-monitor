@@ -95,6 +95,8 @@ Ui.BarWidget {
   // One monitor.py per widget: list argv, commands on stdin, one JSON line per
   // snapshot or result on stdout. Restarted 5 s after it ends.
   property int nextId: 1
+  // Set while the widget is torn down, so the helper is not started again.
+  property bool destroying: false
   signal helperReset()
   Process {
     id: helper
@@ -105,14 +107,20 @@ Ui.BarWidget {
     onStarted: {
       ready = true
       root.send({ cmd: "settings" })
+      if (root.opened) root.send({ cmd: "panel", open: true })
     }
     stdout: SplitParser {
       splitMarker: "\n"
       onRead: function(line) { root.readLine(line) }
     }
-    onExited: { ready = false; root.helperReset(); restart.start() }
+    onExited: { ready = false; root.helperReset(); if (!root.destroying) restart.start() }
   }
   Timer { id: restart; interval: 5000; onTriggered: helper.running = true }
+  Component.onDestruction: {
+    root.destroying = true
+    restart.stop()
+    helper.running = false
+  }
 
   function readLine(line) {
     var data
@@ -157,8 +165,10 @@ Ui.BarWidget {
   function toggle() { if (panelLoader.item) panelLoader.item.toggle() }
   function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
 
-  // Opening the panel looks for agents again (one may have been installed meanwhile).
-  onOpenedChanged: if (root.opened) root.send({ cmd: "refresh" })
+  // The helper reads the agents' settings files only while the panel is open
+  // (opening looks for agents again; one may have been installed meanwhile).
+  // The bar itself needs only the work log.
+  onOpenedChanged: root.send({ cmd: "panel", open: root.opened })
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight

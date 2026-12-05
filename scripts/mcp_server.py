@@ -53,6 +53,7 @@ INSTRUCTIONS = (
 )
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
+_DIGITS_1_3 = re.compile(r"[0-9]{1,3}")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -762,7 +763,10 @@ class MCPServer:
             days = args.get("days", "7")
             if isinstance(days, int) and not isinstance(days, bool):
                 days = str(days)
-            if not isinstance(days, str) or not days.isdigit() or not 1 <= int(days) <= 365:
+            # At most 3 ASCII digits before int(): a long digit string would hit
+            # Python's int() limit and end as an internal error.
+            if (not isinstance(days, str) or not _DIGITS_1_3.fullmatch(days)
+                    or not 1 <= int(days) <= 365):
                 raise _ProtocolError(INVALID_PARAMS, "Invalid params: days must be 1-365")
             days = int(days)
             text = (

@@ -107,20 +107,16 @@ class TestEmptyDatabase(ReportsTestBase):
                 self.assertEqual(entry["active_seconds"], 0)
                 self.assertEqual(entry["by_agent"], {})
 
-    def test_export_empty_markdown_and_json(self):
+    def test_export_empty_markdown(self):
         md_path = reports.export(self.st, fmt="markdown")
         with open(md_path, "r", encoding="utf-8") as fh:
             md_text = fh.read()
         self.assertIn("No work entries recorded", md_text)
 
-        js_path = reports.export(self.st, fmt="json")
-        with open(js_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        self.assertEqual(data["totals"]["works"], 0)
-        self.assertIsNone(data["totals"]["input_tokens"])
-        self.assertIsNone(data["totals"]["output_tokens"])
-        self.assertIsNone(data["totals"]["cost_usd"])
-        self.assertEqual(data["days"], [])
+    def test_json_export_is_gone(self):
+        with self.assertRaises(reports.ReportError):
+            reports.export(self.st, fmt="json")
+        self.assertEqual(reports.VALID_FORMATS, ("markdown",))
 
 
 class TestTodayAndLive(ReportsTestBase):
@@ -401,32 +397,16 @@ class TestExport(ReportsTestBase):
         self.assertNotIn("Tokens:", text)
         self.assertNotIn("Cost:", text)
 
-    def test_json_export_and_custom_target_dir(self):
-        self.st.log(
-            "Budget review",
-            "Checked monthly totals.",
-            topic="Finance",
-            agent="Antigravity",
-            started_at=_iso(T0 - 600),
-            duration_minutes=10,
-            input_tokens=500,
-            output_tokens=200,
-            cost_usd=0.01,
-        )
+    def test_custom_target_dir(self):
+        self.st.log("Budget review", "Checked monthly totals.", topic="Finance",
+                    agent="Antigravity", started_at=_iso(T0 - 600), duration_minutes=10)
         custom_dir = os.path.join(self.root, "exports")
-        out_path = reports.export(self.st, days=7, fmt="json", target_dir=custom_dir)
-        self.assertTrue(out_path.endswith(f"ai-monitor-{_local_day(T0)}.json"))
+        out_path = reports.export(self.st, days=7, target_dir=custom_dir)
+        self.assertTrue(out_path.endswith(f"ai-monitor-{_local_day(T0)}.md"))
         self.assertEqual(stat.S_IMODE(os.lstat(custom_dir).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.lstat(out_path).st_mode), 0o600)
-
         with open(out_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        self.assertEqual(data["v"], 1)
-        self.assertEqual(data["totals"]["works"], 1)
-        self.assertEqual(data["totals"]["input_tokens"], 500)
-        self.assertAlmostEqual(data["totals"]["cost_usd"], 0.01, places=6)
-        self.assertEqual(len(data["days"]), 1)
-        self.assertEqual(data["days"][0]["works"][0]["title"], "Budget review")
+            self.assertIn("Budget review", fh.read())
 
     def test_refuses_symlinked_folder(self):
         real_dir = os.path.join(self.root, "real")
@@ -492,6 +472,34 @@ class ExportDirChmodFailureTest(unittest.TestCase):
             with mock.patch.object(reports.os, "fchmod", side_effect=PermissionError(1, "Operation not permitted")):
                 with self.assertRaises(reports.ReportError):
                     reports._prepare_export_dir(target)
+
+
+class TestM6ReviewFixes(ReportsTestBase):
+    """Milestone 6 review fixes (each test failed before its fix)."""
+
+    def test_stats_all_has_no_cutoff(self):
+        self.st.log("Two years ago", "x", started_at=_iso(T0 - 730 * DAY), duration_minutes=60)
+        self.st.log("Last week", "x", started_at=_iso(T0 - 3 * DAY), duration_minutes=30)
+        self.assertEqual(reports.stats(self.st, period="30d")["totals"]["works"], 1)
+        res = reports.stats(self.st, period="all")
+        self.assertEqual(res["totals"]["works"], 2)
+        self.assertEqual(res["totals"]["active_seconds"], 5400)
+        self.assertEqual(len(res["daily"]), 30)  # the chart stays at 30 days
+
+    def test_stats_by_billing_carries_the_plan(self):
+        folder = os.path.join(self.config_home, "ai-monitor")
+        os.makedirs(folder, mode=0o700)
+        with open(os.path.join(folder, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"billing": {"claude": {"type": "subscription", "plan": "Claude Max"}}}, fh)
+        os.chmod(os.path.join(folder, "config.json"), 0o600)
+        self.st.log("A", "x", agent="claude-code", started_at=_iso(T0 - 600), duration_minutes=5)
+        res = reports.stats(self.st, period="7d")
+        self.assertEqual([(b["key"], b["plan"]) for b in res["by_billing"]],
+                         [("subscription", "Claude Max")])
+
+    def test_markdown_uses_the_store_escaper(self):
+        self.assertIs(reports.md_escape, store_module.md_escape)
+        self.assertEqual(reports._md_inline("Tom & *Jerry*"), "Tom \\& \\*Jerry\\*")
 
 
 if __name__ == "__main__":

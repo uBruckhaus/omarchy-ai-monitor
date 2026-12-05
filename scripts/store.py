@@ -502,11 +502,14 @@ def _check_db_file(path: str, label: str) -> bool:
     if st.st_uid != _euid():
         raise StoreError(f"Refusing the {label} {path}: it belongs to another user.")
     if stat.S_IMODE(st.st_mode) != 0o600:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise StoreError(f"Cannot use the {label} {path}: {exc.strerror}.") from None
     return True
 
 
@@ -675,10 +678,17 @@ def _guard(method):
     return wrapper
 
 
+_MD_ESCAPE = re.compile(r"([\\`*_\[\]|<>#&])")
+
+
+def md_escape(text: str) -> str:
+    """Backslash-escape Markdown punctuation (also used by reports.py)."""
+    return _MD_ESCAPE.sub(r"\\\1", text)
+
+
 def _md(text) -> str:
     """Inline Markdown-safe text (one line, punctuation escaped)."""
-    text = sanitize_text(text, 2000)
-    return re.sub(r"([\\`*_\[\]|<>#])", r"\\\1", text)
+    return md_escape(sanitize_text(text, 2000))
 
 
 def _fmt_seconds(seconds) -> str:
@@ -1049,11 +1059,18 @@ class Store:
         work["notes"] = [{"ts": n["ts"], "kind": n["kind"], "text": n["text"]} for n in notes]
         return work
 
-    def _window(self, days, topic, agent, now: int):
-        days = _clamp_int(days, 1, MAX_DAYS, 7)
-        cutoff = now - days * 86400
-        where = ["(status IN ('active','paused') OR COALESCE(ended_at, updated_at) >= :cutoff)"]
-        params = {"cutoff": _iso(cutoff), "now": now}
+    def _window(self, days, topic, agent, now: int, *, allow_all: bool = False):
+        """WHERE parts for list()/report().  allow_all and days None: no cutoff
+        (everything kept; the item and group caps still apply)."""
+        params = {"now": now}
+        if allow_all and days is None:
+            cutoff = None
+            where = ["1"]
+        else:
+            days = _clamp_int(days, 1, MAX_DAYS, 7)
+            cutoff = now - days * 86400
+            where = ["(status IN ('active','paused') OR COALESCE(ended_at, updated_at) >= :cutoff)"]
+            params["cutoff"] = _iso(cutoff)
         clean_topic = sanitize_text(topic, CAPS["topic"]) if topic is not None else ""
         if clean_topic:
             where.append("COALESCE(NULLIF(topic,''), :default_topic) = :topic COLLATE NOCASE")
@@ -1102,11 +1119,12 @@ class Store:
 
     @_guard
     def report(self, *, days=7, group_by="day", topic=None, agent=None) -> dict:
+        """days None = no cutoff (everything kept); otherwise 1..365."""
         group_by = "day" if group_by is None else group_by
         if group_by not in GROUP_BY:
             raise StoreError('group_by must be "day", "topic" or "agent".')
         now = self._now()
-        days, cutoff, where, params = self._window(days, topic, agent, now)
+        days, cutoff, where, params = self._window(days, topic, agent, now, allow_all=True)
         params["default_topic"] = DEFAULT_TOPIC
         live = ("(CASE WHEN status = 'active' THEN active_seconds + MAX(0, :now - "
                 "COALESCE(CAST(strftime('%s', updated_at) AS INTEGER), :now)) "
@@ -1125,8 +1143,10 @@ class Store:
             f"SELECT {key_expr} AS k, {aggregates} FROM works WHERE {cond} "
             f"GROUP BY k ORDER BY {order} LIMIT {REPORT_GROUPS}", params)
         billing_rows = self._read(
-            f"SELECT COALESCE(billing, 'unset') AS k, COUNT(*) AS n, SUM({live}) AS secs, "
-            f"SUM(cost_usd) AS cost FROM works WHERE {cond} GROUP BY k ORDER BY secs DESC, k",
+            f"SELECT COALESCE(billing, 'unset') AS k, "
+            f"CASE WHEN billing = 'subscription' THEN NULLIF(billing_plan, '') END AS p, "
+            f"COUNT(*) AS n, SUM({live}) AS secs, SUM(cost_usd) AS cost FROM works "
+            f"WHERE {cond} GROUP BY k, p ORDER BY secs DESC, k, p LIMIT {REPORT_GROUPS}",
             params)
         items = self._read(
             f"SELECT *, {live} AS live_secs FROM works WHERE {cond} "
@@ -1141,13 +1161,15 @@ class Store:
                     "cost_usd": money(r["cost"])}
 
         return {
-            "period": {"from": _iso(cutoff), "to": _iso(now), "days": days},
+            "period": {"from": _iso(cutoff) if cutoff is not None else None, "to": _iso(now),
+                       "days": days},
             "group_by": group_by,
             "filters": {"topic": params.get("topic"), "agent": params.get("agent")},
             "totals": numbers(total),
             "groups": [{"key": g["k"], **numbers(g)} for g in groups],
-            # Per payment type ("unset" = no type was set for the agent at the time).
-            "by_billing": [{"key": b["k"], "works": int(b["n"] or 0),
+            # Per payment type ("unset" = no type was set for the agent at the time)
+            # and, for subscriptions, per plan (None = no plan named).
+            "by_billing": [{"key": b["k"], "plan": b["p"], "works": int(b["n"] or 0),
                             "active_seconds": int(b["secs"] or 0), "cost_usd": money(b["cost"])}
                            for b in billing_rows],
             "items": [{
@@ -1167,9 +1189,13 @@ class Store:
         totals = report.get("totals") if isinstance(report.get("totals"), dict) else {}
         group_by = report.get("group_by") if report.get("group_by") in GROUP_BY else "day"
         lines = ["# AI work report", ""]
-        start = _md(str(period.get("from", ""))[:10])
         end = _md(str(period.get("to", ""))[:10])
-        lines.append(f"Period: {start} to {end} ({_clamp_int(period.get('days'), 0, 36500, 0)} days)")
+        if period.get("days") is None and "days" in period:
+            lines.append(f"Period: everything kept, up to {end}")
+        else:
+            start = _md(str(period.get("from", ""))[:10])
+            lines.append(f"Period: {start} to {end} "
+                         f"({_clamp_int(period.get('days'), 0, 36500, 0)} days)")
         lines.append("")
         lines.append(f"- Works: {_clamp_int(totals.get('works'), 0, 10**9, 0)}")
         lines.append(f"- Active time: {_fmt_seconds(_clamp_int(totals.get('active_seconds'), 0, 10**12, 0))}")
@@ -1359,8 +1385,18 @@ def _read_config() -> dict | None:
 
     {} when it does not exist; None when it exists but cannot be trusted or used
     (symlink, foreign owner, group/other-writable, not a regular file, unreadable,
-    too big, broken JSON, not an object)."""
+    too big, broken JSON, not an object) or its folder is not a plain folder of
+    ours that only we can change."""
     path = config_path()
+    try:  # the folder too: one that others can change could swap the file
+        folder = os.lstat(os.path.dirname(path))
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != _euid()
+            or folder.st_mode & 0o022):
+        return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:

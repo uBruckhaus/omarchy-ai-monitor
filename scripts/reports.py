@@ -1,7 +1,7 @@
 """AI Monitor reporting and export helpers (milestone 4).
 
-Builds user-facing views (today, history, stats) and atomic Markdown/JSON
-exports using ONLY the public ``store.py`` API (see docs/CONTRACT.md).
+Builds user-facing views (today, history, stats) and atomic Markdown exports
+using ONLY the public ``store.py`` API (see docs/CONTRACT.md).
 
 Python 3 standard library only.  No network, no subprocesses.
 """
@@ -9,13 +9,19 @@ Python 3 standard library only.  No network, no subprocesses.
 from __future__ import annotations
 
 import datetime as _dt
-import json
 import math
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from store import md_escape  # noqa: E402  (the one Markdown escaper)
 
 __all__ = [
     "ReportError",
@@ -33,7 +39,7 @@ MAX_LIST_WORKS = 100
 MAX_AGENT_QUERIES = 20
 
 VALID_PERIODS = ("7d", "30d", "all")
-VALID_FORMATS = ("markdown", "json")
+VALID_FORMATS = ("markdown",)
 
 _CONTROL_INLINE = re.compile(
     "[\x00-\x1f\x7f-\x9f"
@@ -45,7 +51,6 @@ _CONTROL_MULTI = re.compile(
     "\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffb"
     "\ud800-\udfff]"
 )
-_MD_ESCAPE = re.compile(r"([\\`*_\[\]|<>#&])")
 
 
 class ReportError(ValueError):
@@ -159,7 +164,7 @@ def _md_inline(text, cap: int = 500) -> str:
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > cap:
         cleaned = cleaned[: cap - 1].rstrip() + "…"
-    return _MD_ESCAPE.sub(r"\\\1", cleaned)
+    return md_escape(cleaned)
 
 
 def _md_block(text, cap: int = 2000) -> str:
@@ -171,7 +176,7 @@ def _md_block(text, cap: int = 2000) -> str:
     cleaned = "\n".join(lines).strip()
     if len(cleaned) > cap:
         cleaned = cleaned[: cap - 1].rstrip() + "…"
-    return _MD_ESCAPE.sub(r"\\\1", cleaned)
+    return md_escape(cleaned)
 
 
 def _normalize_work(work: dict) -> dict:
@@ -344,7 +349,10 @@ def _build_daily(store, daily_days: int, now_ts: int,
 
 
 def stats(store, *, period: str = "7d") -> dict:
-    """Aggregate totals, agent/topic shares, and daily series for 7d, 30d, or all."""
+    """Aggregate totals, agent/topic shares, and daily series for 7d, 30d, or all.
+
+    "all" has no cutoff (everything kept); the store's group and item caps
+    still bound it.  The daily series covers the last 30 days then."""
     if period is None:
         period = "7d"
     if not isinstance(period, str) or period not in VALID_PERIODS:
@@ -355,7 +363,7 @@ def stats(store, *, period: str = "7d") -> dict:
     elif period == "30d":
         days, daily_days = 30, 30
     else:
-        days, daily_days = MAX_DAYS, 30
+        days, daily_days = None, 30
 
     rep_agent = store.report(days=days, group_by="agent")
     rep_topic = store.report(days=days, group_by="topic")
@@ -387,13 +395,17 @@ def stats(store, *, period: str = "7d") -> dict:
     daily = _build_daily(store, daily_days, now_ts, rep_day, daily_agents)
 
     # Per payment type (store schema v2): "subscription", "per_use", "local",
-    # "free" or "unset" (no type set for the agent when the work started).
+    # "free" or "unset" (no type set for the agent when the work started);
+    # subscriptions per plan ("plan" None = no plan named).
     by_billing = []
-    for entry in (rep_agent.get("by_billing") or [])[:10]:
+    for entry in (rep_agent.get("by_billing") or [])[:20]:
         if not isinstance(entry, dict):
             continue
+        key = str(entry.get("key") or "unset")[:20]
+        plan = entry.get("plan") if key == "subscription" else None
         by_billing.append({
-            "key": str(entry.get("key") or "unset")[:20],
+            "key": key,
+            "plan": str(plan)[:80] if plan else None,
             "works": max(0, int(entry.get("works") or 0)),
             "active_seconds": _int_seconds(entry.get("active_seconds")),
             "cost_usd": _nullable_cost(entry.get("cost_usd")),
@@ -619,9 +631,9 @@ def _render_markdown(period: dict, totals: dict, days_grouped: list[dict],
 
 def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
            target_dir: str | None = None) -> str:
-    """Export work history atomically as Markdown or JSON and return the file path."""
+    """Export work history atomically as Markdown and return the file path."""
     if not isinstance(fmt, str) or fmt not in VALID_FORMATS:
-        raise ReportError('fmt must be "markdown" or "json".')
+        raise ReportError('fmt must be "markdown".')
     clean_days = _validate_days(days, DEFAULT_EXPORT_DAYS)
 
     directory = _prepare_export_dir(default_export_dir() if target_dir is None else target_dir)
@@ -641,29 +653,10 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
     period = rep.get("period") if isinstance(rep.get("period"), dict) else {}
     days_grouped = history(store, days=clean_days)
 
-    ext = "md" if fmt == "markdown" else "json"
-    filename = f"ai-monitor-{today_day}.{ext}"
+    filename = f"ai-monitor-{today_day}.md"
     dest_path = os.path.join(directory, filename)
     _check_export_target_file(dest_path)
 
-    if fmt == "markdown":
-        content = _render_markdown(period, totals, days_grouped, clean_days)
-    else:
-        exported_count = sum(len(d["works"]) for d in days_grouped)
-        payload = {
-            "v": 1,
-            "exported_at": period.get("to") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
-            "period": {
-                "from": period.get("from"),
-                "to": period.get("to"),
-                "days": clean_days,
-            },
-            "totals": totals,
-            "days": days_grouped,
-        }
-        if totals["works"] > exported_count:
-            payload["truncated"] = True
-        content = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
-
+    content = _render_markdown(period, totals, days_grouped, clean_days)
     _atomic_write_0600(directory, dest_path, content)
     return dest_path

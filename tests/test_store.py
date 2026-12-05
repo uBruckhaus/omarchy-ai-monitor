@@ -1002,6 +1002,101 @@ class BillingTest(StoreTestCase):
         self.assertEqual(rep["items"][0]["billing"] in ("subscription", "per_use", None), True)
 
 
+class M6ReviewTest(StoreTestCase):
+    """Milestone 6 review fixes (each test failed before its fix)."""
+
+    def test_read_config_checks_its_folder(self):
+        path = self.write_config({"retention_days": 1})
+        folder = os.path.dirname(path)
+        os.chmod(folder, 0o770)  # another account could swap the file
+        try:
+            self.assertIsNone(store._read_config())
+        finally:
+            os.chmod(folder, 0o700)
+        self.assertEqual(store._read_config(), {"retention_days": 1})
+        real = os.path.join(self.tmp.name, "real-config")
+        os.rename(folder, real)
+        os.symlink(real, folder)
+        self.assertIsNone(store._read_config())  # symlinked folder
+        os.unlink(folder)
+        os.rename(real, folder)
+        orig_lstat = os.lstat
+
+        def foreign_folder(p, *a, **kw):
+            st = orig_lstat(p, *a, **kw)
+            if os.path.abspath(p) == os.path.abspath(folder):
+                fields = list(st)
+                fields[4] = os.geteuid() + 1  # st_uid
+                return os.stat_result(fields)
+            return st
+
+        with mock.patch.object(store.os, "lstat", side_effect=foreign_folder):
+            self.assertIsNone(store._read_config())
+
+    def test_check_db_file_opens_nonblocking_and_wraps_os_errors(self):
+        d = os.path.join(self.tmp.name, "dbf")
+        os.makedirs(d, mode=0o700)
+        path = os.path.join(d, "x.sqlite3")
+        with open(path, "w"):
+            pass
+        os.chmod(path, 0o644)
+        seen = []
+        orig_open = os.open
+
+        def recording_open(p, flags, *a, **kw):
+            seen.append(flags)
+            return orig_open(p, flags, *a, **kw)
+
+        with mock.patch.object(store.os, "open", side_effect=recording_open):
+            self.assertTrue(store._check_db_file(path, "database"))
+        self.assertTrue(seen and seen[-1] & os.O_NONBLOCK)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        os.chmod(path, 0o644)
+        with mock.patch.object(store.os, "open", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(StoreError):
+                store._check_db_file(path, "database")
+        with mock.patch.object(store.os, "fchmod", side_effect=OSError(30, "Read-only file system")):
+            with self.assertRaises(StoreError):
+                store._check_db_file(path, "database")
+
+    def test_report_without_cutoff(self):
+        s = self.open()
+        s.log("Very old", "x", started_at=store._iso(T0 - 400 * DAY))
+        s.log("Recent", "x")
+        self.assertEqual(s.report(days=7)["totals"]["works"], 1)
+        self.assertEqual(s.report(days=365)["totals"]["works"], 1)
+        rep = s.report(days=None)
+        self.assertEqual(rep["totals"]["works"], 2)
+        self.assertIsNone(rep["period"]["days"])
+        self.assertIsNone(rep["period"]["from"])
+        self.assertIn("everything kept", s.report_markdown(rep))
+        # list() keeps its default for None.
+        self.assertEqual(len(s.list(days=None)), 1)
+
+    def test_report_by_billing_carries_the_plan(self):
+        self.write_config(json.dumps({"billing": {"claude": {"type": "subscription", "plan": "Claude Max"},
+                                                  "agy": {"type": "subscription"},
+                                                  "codex": {"type": "per_use", "plan": "x"}}}))
+        s = self.open()
+        s.log("A", "x", agent="claude-code", duration_minutes=60)
+        s.log("B", "x", agent="agy", duration_minutes=30)
+        s.log("C", "x", agent="codex", duration_minutes=10)
+        rep = s.report(days=7)
+        got = sorted(((b["key"], b["plan"], b["works"]) for b in rep["by_billing"]),
+                     key=lambda x: (x[0], x[1] or ""))
+        self.assertEqual(got, [("per_use", None, 1), ("subscription", None, 1),
+                               ("subscription", "Claude Max", 1)])
+        self.assertEqual((rep["by_billing"][0]["key"], rep["by_billing"][0]["plan"]),
+                         ("subscription", "Claude Max"))  # most time first
+
+    def test_one_markdown_escaper(self):
+        self.assertEqual(store.md_escape("a & b *c* [d] <e> #f | `g` _h_ \\"),
+                         "a \\& b \\*c\\* \\[d\\] \\<e\\> \\#f \\| \\`g\\` \\_h\\_ \\\\")
+        s = self.open()
+        s.log("Tom & Jerry", "x")
+        self.assertIn("Tom \\& Jerry", s.report_markdown(s.report()))
+
+
 class ConcurrencyTest(StoreTestCase):
     def test_two_stores_writing_at_once_lose_nothing(self):
         d = os.path.join(self.tmp.name, "shared")

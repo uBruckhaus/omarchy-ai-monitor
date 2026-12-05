@@ -277,21 +277,8 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
             self.assertTrue(res["ok"])
             self.assertEqual(len(res["days"]), 1)
             self.assertEqual(len(res["days"][0]["works"]), 1)
-            _ = harness.next_msg()  # trailing snapshot
-
-            # 5. work ("id" is the request id, "work_id" the work)
-            harness.send({"cmd": "work", "id": "r-work", "work_id": w["id"]})
-            res = harness.next_msg()
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["work"]["id"], w["id"])
-            self.assertIn("notes", res["work"])
-            _ = harness.next_msg()
-
-            harness.send({"cmd": "work", "id": "r-miss", "work_id": "w-missing"})
-            res = harness.next_msg()
-            self.assertFalse(res["ok"])
-            self.assertEqual(res["id"], "r-miss")
-            _ = harness.next_msg()
+            self.assertEqual(res["days"][0]["works"][0]["id"], w["id"])
+            # (read-only: no trailing snapshot)
 
             # 6. stats
             harness.send({"cmd": "stats", "id": "r3", "period": "30d"})
@@ -300,7 +287,6 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
             self.assertEqual(res["stats"]["period"], "30d")
             self.assertEqual(res["stats"]["totals"]["works"], 1)
             self.assertIsNone(res["stats"]["totals"]["cost_usd"])
-            _ = harness.next_msg()
 
             # 7. connect / disconnect / undo / guide without connect.py
             for cmd_obj in (
@@ -314,9 +300,10 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["id"], cmd_obj["id"])
                 self.assertEqual(res["message"], "Agent connection is not available yet.")
-                _ = harness.next_msg()
+                if cmd_obj["cmd"] != "guide":  # guide only answers
+                    _ = harness.next_msg()
 
-            # 8. export (markdown + json into temp HOME/Documents/AI Monitor)
+            # 8. export (Markdown into temp HOME/Documents/AI Monitor; JSON is gone)
             harness.send({"cmd": "export", "id": "e1", "days": 30, "fmt": "markdown"})
             res = harness.next_msg()
             self.assertTrue(res["ok"])
@@ -326,8 +313,7 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
 
             harness.send({"cmd": "export", "id": "e2", "days": 7, "fmt": "json"})
             res = harness.next_msg()
-            self.assertTrue(res["ok"])
-            self.assertTrue(res["path"].endswith(".json"))
+            self.assertFalse(res["ok"])
             _ = harness.next_msg()
 
             # 9. Bad commands (never crash, error results returned)
@@ -384,6 +370,10 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
         harness = PipeHarness(mon)
         try:
             snap = harness.next_msg()
+            self.assertEqual(snap["agents"], [])  # panel closed: agent files not read
+            harness.send({"cmd": "panel", "id": "p", "open": True})
+            self.assertTrue(harness.next_msg()["ok"])
+            snap = harness.next_msg()
             self.assertEqual(len(snap["agents"]), 1)
             self.assertNotIn("<", snap["agents"][0]["label"])
             self.assertNotIn("&", snap["agents"][0]["label"])
@@ -419,7 +409,6 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
             # rule_text/config_snippet are copied verbatim (shown as Text.PlainText).
             self.assertEqual(res["guide"]["rule_text"], "Use work_start & work_finish <plain>.")
             self.assertNotIn("\x07", res["guide"]["steps"][1])
-            _ = harness.next_msg()
 
             # connect error handled cleanly
             fake_conn.fail_on = "connect"
@@ -453,6 +442,7 @@ class TestMonitorAgents(MonitorTestBase):
             mon = monitor.Monitor(data_dir=self.data_dir, err_stream=self.err_buf,
                                   clock=lambda: T0)
             try:
+                mon.handle_command({"cmd": "panel", "id": "p", "open": True})
                 snap = mon.build_snapshot()
                 expected, _trunc = monitor._sanitize_agents(connect.detect())
             finally:
@@ -467,53 +457,6 @@ class TestMonitorAgents(MonitorTestBase):
         for a in snap["agents"]:
             self.assertTrue(a["config_path"].startswith(self.home + os.sep)
                             or a["config_path"].startswith(self.config_home + os.sep))
-
-    def test_agents_are_cached_and_refreshed_after_commands_or_60_s(self):
-        fake = FakeConnectModule()
-        calls = [0]
-        real_detect = fake.detect
-
-        def counting_detect(*, home=None):
-            calls[0] += 1
-            return real_detect(home=home)
-
-        fake.detect = counting_detect
-        now = [T0]
-        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=fake,
-                              err_stream=self.err_buf, clock=lambda: now[0])
-        try:
-            mon.build_snapshot()  # start
-            self.assertEqual(calls[0], 1)
-            mon.build_snapshot()  # e.g. a database change
-            now[0] += 59
-            mon.build_snapshot()
-            self.assertEqual(calls[0], 1)
-            now[0] += 2  # 61 s since the last detect
-            mon.build_snapshot()
-            self.assertEqual(calls[0], 2)
-
-            expected = 2
-            for cmd in ({"cmd": "connect", "agent": "claude"},
-                        {"cmd": "disconnect", "agent": "claude"},
-                        {"cmd": "undo"},
-                        {"cmd": "refresh"}):
-                with self.subTest(cmd=cmd["cmd"]):
-                    _res, emit, _quit = mon.handle_command(dict(cmd, id="x"))
-                    self.assertTrue(emit)
-                    snap = mon.build_snapshot()
-                    expected += 1
-                    self.assertEqual(calls[0], expected)
-                    self.assertEqual(snap["agents"][0]["connected"], fake.connected)
-            for cmd in ({"cmd": "guide", "agent": "codex"}, {"cmd": "stats"},
-                        {"cmd": "history"}):
-                mon.handle_command(dict(cmd, id="y"))
-                mon.build_snapshot()
-            self.assertEqual(calls[0], expected)
-            now[0] -= 3600  # clock went back: not trusted as fresh
-            mon.build_snapshot()
-            self.assertEqual(calls[0], expected + 1)
-        finally:
-            mon.close()
 
     def test_disconnect_warning_is_passed_on(self):
         fake = FakeConnectModule()
@@ -816,19 +759,10 @@ class TestMonitorReviewFixes(MonitorTestBase):
         self.assertEqual(res["guide"]["config_snippet"], yaml_snippet)
         self.assertEqual(res["guide"]["rule_text"], rule)
 
-    def test_work_command_uses_work_id_only(self):
-        w = self._seed("Detail work")
+    def test_no_alias_fields(self):
         mon = monitor.Monitor(data_dir=self.data_dir, err_stream=self.err_buf,
                               clock=lambda: T0)
         try:
-            res, _s, _q = mon.handle_command({"cmd": "work", "id": "r1", "work_id": w["id"]})
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["id"], "r1")
-            self.assertEqual(res["work"]["id"], w["id"])
-            # "id" is only the request id; it is never read as the work id.
-            res, _s, _q = mon.handle_command({"cmd": "work", "id": w["id"]})
-            self.assertFalse(res["ok"])
-            # No alias fields.
             res, _s, _q = mon.handle_command({"command": "refresh", "id": "r2"})
             self.assertFalse(res["ok"])
         finally:
@@ -939,7 +873,7 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
         finally:
             mon.close()
 
-    def test_unusable_file_is_reported_and_replaced_on_save(self):
+    def test_unusable_file_is_reported_and_never_replaced(self):
         folder = os.path.dirname(self._config())
         os.makedirs(folder, mode=0o700)
         with open(self._config(), "w", encoding="utf-8") as fh:
@@ -950,8 +884,10 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
             self.assertTrue(res["ok"])
             self.assertIn("cannot be used", res["problem"])
             res, _e, _q = mon.handle_command({"cmd": "settings", "id": "u2", "retention_days": 365})
-            self.assertTrue(res["ok"], res)
-            self.assertNotIn("problem", res)
+            self.assertFalse(res["ok"], res)
+            self.assertIn("cannot be used", res["problem"])
+            with open(self._config(), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "{broken")
         finally:
             mon.close()
 
@@ -1003,6 +939,7 @@ class TestMonitorBilling(MonitorTestBase):
                                                                      "plan": "Claude Max"}}})
             path = os.path.join(self.config_home, "ai-monitor", "config.json")
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            mon.handle_command({"cmd": "panel", "id": "p", "open": True})
             snap = mon.build_snapshot()
             claude = [a for a in snap["agents"] if a["id"] == "claude"][0]
             self.assertEqual(claude["billing"]["type"], "subscription")
@@ -1045,6 +982,243 @@ class TestMonitorBilling(MonitorTestBase):
         self.assertFalse(os.path.exists(os.path.join(self.config_home, "ai-monitor", "config.json")))
 
 
+class TestMonitorM6ReviewFixes(MonitorTestBase):
+    """Milestone 6 review fixes (each test failed before its fix)."""
+
+    def _counting_fake(self):
+        fake = FakeConnectModule()
+        calls = [0]
+        real_detect = fake.detect
+
+        def counting_detect(*, home=None):
+            calls[0] += 1
+            return real_detect(home=home)
+
+        fake.detect = counting_detect
+        return fake, calls
+
+    def test_agent_files_are_read_only_while_the_panel_is_open(self):
+        fake, calls = self._counting_fake()
+        now = [T0]
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=fake,
+                              err_stream=self.err_buf, clock=lambda: now[0])
+        try:
+            snap = mon.build_snapshot()  # start, for the bar only
+            self.assertEqual(calls[0], 0)
+            self.assertEqual(snap["agents"], [])
+            now[0] += 3600
+            mon.build_snapshot()  # database changes, panel closed
+            self.assertEqual(calls[0], 0)
+            res, emit, _q = mon.handle_command({"cmd": "panel", "id": "p1", "open": True})
+            self.assertTrue(res["ok"])
+            self.assertTrue(emit)
+            snap = mon.build_snapshot()
+            self.assertEqual(calls[0], 1)
+            self.assertEqual(len(snap["agents"]), 1)
+            now[0] += 30
+            mon.build_snapshot()
+            self.assertEqual(calls[0], 1)
+            now[0] += 31  # 61 s while open
+            mon.build_snapshot()
+            self.assertEqual(calls[0], 2)
+            res, emit, _q = mon.handle_command({"cmd": "panel", "id": "p2", "open": False})
+            self.assertTrue(res["ok"])
+            self.assertFalse(emit)
+            now[0] += 3600
+            snap = mon.build_snapshot()
+            self.assertEqual(calls[0], 2)  # closed: no reads, the last list is kept
+            self.assertEqual(len(snap["agents"]), 1)
+            # Explicit actions read them again, open or not.
+            for i, cmd in enumerate(({"cmd": "refresh"}, {"cmd": "connect", "agent": "claude"},
+                                     {"cmd": "disconnect", "agent": "claude"}, {"cmd": "undo"})):
+                with self.subTest(cmd=cmd["cmd"]):
+                    mon.handle_command(dict(cmd, id="x"))
+                    snap = mon.build_snapshot()
+                    self.assertEqual(calls[0], 3 + i)
+                    self.assertEqual(snap["agents"][0]["connected"], fake.connected)
+            res, _e, _q = mon.handle_command({"cmd": "panel", "id": "p3", "open": "yes"})
+            self.assertFalse(res["ok"])
+        finally:
+            mon.close()
+
+    def test_read_only_commands_push_no_snapshot_and_work_is_gone(self):
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                              err_stream=self.err_buf, clock=lambda: T0)
+        try:
+            for cmd in ({"cmd": "history"}, {"cmd": "stats", "period": "30d"},
+                        {"cmd": "guide", "agent": "codex"}):
+                with self.subTest(cmd=cmd["cmd"]):
+                    res, emit, _q = mon.handle_command(dict(cmd, id="r"))
+                    self.assertTrue(res["ok"], res)
+                    self.assertFalse(emit)
+            res, _e, _q = mon.handle_command({"cmd": "work", "id": "w", "work_id": "w-1"})
+            self.assertFalse(res["ok"])
+            self.assertIn("Unknown command", res["message"])
+        finally:
+            mon.close()
+        self.assertFalse(hasattr(monitor, "MAX_NOTES"))
+
+    def test_json_export_is_refused(self):
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                              err_stream=self.err_buf, clock=lambda: T0)
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "export", "id": "e", "days": 7, "fmt": "json"})
+        finally:
+            mon.close()
+        self.assertFalse(res["ok"])
+        docs = os.path.join(self.home, "Documents", "AI Monitor")
+        self.assertFalse(os.path.exists(docs) and os.listdir(docs))
+
+    def _orphan(self, proc_root, title):
+        with store_module.open_store(self.data_dir, clock=lambda: T0,
+                                     proc_root=proc_root) as writer:
+            return writer.start(title, agent="claude-code", owner_pid=424242,
+                                owner_starttime=7)
+
+    def test_orphans_are_closed_at_start(self):
+        proc_root = os.path.join(self.root, "proc")  # empty: every owner is gone
+        os.makedirs(proc_root)
+        self._orphan(proc_root, "Crashed agent work")
+
+        def opener(data_dir, **kw):
+            return store_module.open_store(data_dir, proc_root=proc_root, **kw)
+
+        mon = monitor.Monitor(data_dir=self.data_dir, open_store_fn=opener,
+                              connect_module=FakeConnectModule(), poll_interval=5.0,
+                              err_stream=self.err_buf, clock=lambda: T0)
+        harness = PipeHarness(mon)
+        try:
+            snap = harness.next_msg()
+            self.assertEqual(snap["today"]["live"], [])
+            self.assertEqual([w["outcome"] for w in snap["today"]["done"]], ["auto_closed"])
+        finally:
+            harness.stop()
+
+    def test_orphans_are_closed_every_60_s_while_works_are_live(self):
+        proc_root = os.path.join(self.root, "proc")
+        os.makedirs(proc_root)
+        now = [T0]
+        checks = [0]
+
+        def opener(data_dir, **kw):
+            st = store_module.open_store(data_dir, proc_root=proc_root, **kw)
+            real = st.auto_close_orphans
+
+            def counting():
+                checks[0] += 1
+                return real()
+
+            st.auto_close_orphans = counting
+            return st
+
+        mon = monitor.Monitor(data_dir=self.data_dir, open_store_fn=opener,
+                              connect_module=FakeConnectModule(),
+                              err_stream=self.err_buf, clock=lambda: now[0])
+        try:
+            self.assertEqual(mon.check_orphans(force=True), 0)  # start
+            self.assertEqual(checks[0], 1)
+            mon.build_snapshot()  # nothing live
+            now[0] += 120
+            self.assertFalse(mon.poll())
+            self.assertEqual(checks[0], 1)  # no live works: no /proc reads
+            self._orphan(proc_root, "Crashed later")
+            self.assertTrue(mon.poll())  # database changed
+            snap = mon.build_snapshot()
+            self.assertEqual(len(snap["today"]["live"]), 1)
+            now[0] += 10
+            mon.poll()  # live works, and the last check was 130 s ago
+            self.assertEqual(checks[0], 2)
+            snap = mon.build_snapshot()
+            self.assertEqual(snap["today"]["live"], [])
+            self.assertEqual(snap["today"]["done"][0]["outcome"], "auto_closed")
+        finally:
+            mon.close()
+
+    def test_orphan_checks_are_spaced_60_s_apart(self):
+        proc_root = os.path.join(self.root, "proc")
+        os.makedirs(proc_root)
+        os.makedirs(os.path.join(proc_root, "424242"))
+        with open(os.path.join(proc_root, "424242", "stat"), "w") as fh:
+            fh.write("424242 (python3) S " + " ".join(["0"] * 18) + " 7 0 0\n")
+        now = [T0]
+        checks = [0]
+
+        def opener(data_dir, **kw):
+            st = store_module.open_store(data_dir, proc_root=proc_root, **kw)
+            real = st.auto_close_orphans
+
+            def counting():
+                checks[0] += 1
+                return real()
+
+            st.auto_close_orphans = counting
+            return st
+
+        self._orphan(proc_root, "Still running")
+        mon = monitor.Monitor(data_dir=self.data_dir, open_store_fn=opener,
+                              connect_module=FakeConnectModule(),
+                              err_stream=self.err_buf, clock=lambda: now[0])
+        try:
+            mon.check_orphans(force=True)
+            snap = mon.build_snapshot()
+            self.assertEqual(len(snap["today"]["live"]), 1)  # owner alive
+            for step in (20, 20, 19):
+                now[0] += step
+                mon.poll()
+            self.assertEqual(checks[0], 1)
+            now[0] += 2
+            mon.poll()
+            self.assertEqual(checks[0], 2)
+        finally:
+            mon.close()
+
+    def _config(self):
+        return os.path.join(self.config_home, "ai-monitor", "config.json")
+
+    def test_damaged_or_unsafe_config_is_never_overwritten(self):
+        folder = os.path.dirname(self._config())
+        os.makedirs(folder, mode=0o700)
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                              err_stream=self.err_buf)
+        try:
+            for content, mode in (('{"retention_days": null, oops', 0o600),
+                                  ('[1, 2]', 0o600),
+                                  ('{"retention_days": null}', 0o620),
+                                  ('{"retention_days": null}', 0o602)):
+                with self.subTest(content=content, mode=oct(mode)):
+                    with open(self._config(), "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                    os.chmod(self._config(), mode)
+                    for cmd in ({"cmd": "billing", "agent": "claude", "type": "free"},
+                                {"cmd": "settings", "retention_days": 30}):
+                        res, emit, _q = mon.handle_command(dict(cmd, id="x"))
+                        self.assertFalse(res["ok"], res)
+                        self.assertFalse(emit)
+                        self.assertTrue(res["message"])
+                        with open(self._config(), encoding="utf-8") as fh:
+                            self.assertEqual(fh.read(), content)
+                        self.assertEqual(stat.S_IMODE(os.stat(self._config()).st_mode), mode)
+                    res, _e, _q = mon.handle_command({"cmd": "settings", "id": "r"})
+                    self.assertIn("problem", res)
+                    self.assertNotIn("writes a new one", res["problem"])
+            os.chmod(self._config(), 0o600)
+            with mock.patch.object(monitor.os, "geteuid", return_value=os.geteuid() + 1):
+                with self.assertRaises(monitor.SettingsError):
+                    monitor.write_settings(30)
+        finally:
+            mon.close()
+
+    def test_stats_by_billing_carries_the_plan(self):
+        raw = {"period": "7d", "totals": {}, "by_agent": [], "by_topic": [], "daily": [],
+               "by_billing": [
+                   {"key": "subscription", "plan": "Claude <Max>", "works": 2, "active_seconds": 60},
+                   {"key": "subscription", "plan": None, "works": 1, "active_seconds": 30},
+                   {"key": "per_use", "plan": "dropped", "works": 1, "active_seconds": 5}]}
+        clean, _t = monitor._sanitize_stats(raw)
+        self.assertEqual([(b["key"], b["plan"]) for b in clean["by_billing"]],
+                         [("subscription", "Claude Max"), ("subscription", None), ("per_use", None)])
+
+
 class TestMonitorSubprocessRoundTrip(MonitorTestBase):
     def test_subprocess_round_trip(self):
         monitor_script = os.path.join(SCRIPTS, "monitor.py")
@@ -1080,8 +1254,7 @@ class TestMonitorSubprocessRoundTrip(MonitorTestBase):
             self.assertEqual(res_stats["id"], "sub-1")
             self.assertTrue(res_stats["ok"])
 
-            snap_after = json.loads(proc.stdout.readline().decode("utf-8"))
-            self.assertEqual(snap_after["type"], "snapshot")
+            # stats only answers: the next line is the quit result
 
             res_quit = json.loads(proc.stdout.readline().decode("utf-8"))
             self.assertEqual(res_quit["type"], "result")
