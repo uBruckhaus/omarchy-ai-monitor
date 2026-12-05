@@ -1219,20 +1219,26 @@ class Store:
         return closed
 
     def _retention_days(self):
-        """Configured retention in days; None = keep forever."""
+        """Configured retention in days; None = keep forever (or the config is unusable)."""
         config = _read_config()
+        if config is None:
+            return None  # present but unusable: never prune on a guess
         if "retention_days" not in config:
             return DEFAULT_RETENTION_DAYS
         value = config["retention_days"]
         if value is None:
             return None
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            return DEFAULT_RETENTION_DAYS
+            return None  # invalid value: skip pruning
         return min(value, MAX_RETENTION_DAYS)
 
     @_guard
     def prune(self) -> int:
-        """Delete finished works older than the retention. Bounded batches."""
+        """Delete finished works older than the retention. Bounded batches.
+
+        A missing config means the default 365 days; a config that exists but is a
+        symlink, foreign-owned, unreadable, too big, broken JSON or holds an invalid
+        retention_days skips pruning (returns 0, last_prune unchanged)."""
         days = self._retention_days()
         if days is None:
             return 0
@@ -1254,19 +1260,25 @@ class Store:
         return total
 
 
-def _read_config() -> dict:
-    """config.json: bounded read, O_NOFOLLOW, own regular file. {} when absent or broken."""
+def _read_config() -> dict | None:
+    """config.json: bounded read, O_NOFOLLOW, own regular file.
+
+    {} when it does not exist; None when it exists but cannot be trusted or used
+    (symlink, foreign owner, not a regular file, unreadable, too big, broken JSON,
+    not an object)."""
     path = config_path()
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    except OSError:
+    except FileNotFoundError:
         return {}
+    except OSError:
+        return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != _euid():
-            return {}
+            return None
         if st.st_size > CONFIG_MAX_BYTES:
-            return {}
+            return None
         chunks, size = [], 0
         while size <= CONFIG_MAX_BYTES:
             chunk = os.read(fd, CONFIG_MAX_BYTES + 1 - size)
@@ -1275,11 +1287,11 @@ def _read_config() -> dict:
             chunks.append(chunk)
             size += len(chunk)
         if size > CONFIG_MAX_BYTES:
-            return {}
+            return None
         data = json.loads(b"".join(chunks).decode("utf-8"))
-        return data if isinstance(data, dict) else {}
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError, RecursionError):
-        return {}
+        return None
     finally:
         os.close(fd)
 

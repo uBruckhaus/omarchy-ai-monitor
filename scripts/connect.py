@@ -1,0 +1,1025 @@
+"""AI Monitor agent connector (milestone 3).
+
+Finds the AI agents on this computer and, only when the user asks for it,
+adds or removes the ``ai-monitor`` MCP server entry in the agent's own
+user-level settings file plus a short marked rule block in its rule file.
+The panel map calls this through ``scripts/monitor.py``.
+
+Reviewer notes:
+- Python 3 standard library only.  No network, no subprocesses, agents are
+  never started (``shutil.which`` and the file system only).
+- Files of other apps are opened with O_NOFOLLOW and must be regular files of
+  this account that group/others cannot write; reads are bounded.
+- Writes are atomic (mkstemp in the same folder, original mode or 0600,
+  fsync, os.replace) after re-checking that nobody changed the file meanwhile.
+- The first change of an existing file leaves one ``<file>.ai-monitor.bak``
+  (0600, never overwritten).
+- JSON files are edited as text spans: only our ``ai-monitor`` member (and a
+  container we created) is inserted or removed, every other byte stays.
+- Broken files are reported, never repaired.
+
+See docs/CONTRACT.md, "Milestone 3" and its "Decisions" section.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import shutil
+import stat
+import tempfile
+import time
+import tomllib
+
+import store
+
+__all__ = [
+    "AGENT_IDS",
+    "ConnectError",
+    "connect",
+    "detect",
+    "disconnect",
+    "guide",
+    "server_command",
+    "undo",
+]
+
+SERVER_NAME = "ai-monitor"
+LAUNCHER = "ai-monitor-mcp"
+RULE_START = "<!-- ai-monitor:start -->"
+RULE_END = "<!-- ai-monitor:end -->"
+RULE_BODY = (
+    "## AI Monitor\n"
+    "When you begin a real task, call the `work_start` tool of the `ai-monitor` MCP server "
+    "with a short, plain title. When the task is done, call `work_finish` with a short summary "
+    "in simple words that someone without technical knowledge can follow. Never put code, "
+    "secrets, passwords or the user's prompts into titles, notes or summaries."
+)
+RULE_BLOCK = f"{RULE_START}\n{RULE_BODY}\n{RULE_END}"
+
+MAX_BYTES = 1024 * 1024
+CLAUDE_MAX_BYTES = 8 * 1024 * 1024
+DATA_MAX_BYTES = 256 * 1024
+JOURNAL_NAME = "connect-undo.json"
+STATE_NAME = "connect-state.json"
+JOURNAL_LIMIT = 20
+BAK_SUFFIX = ".ai-monitor.bak"
+
+
+class ConnectError(Exception):
+    """A user-readable reason why a change was not made."""
+
+
+class _Busy(Exception):
+    """The file changed between reading and replacing it."""
+
+
+_DELETE = object()
+
+
+def _euid() -> int:
+    return os.geteuid()
+
+
+def _before_replace(path: str) -> None:
+    """Test hook: runs right before the busy re-check of a write."""
+
+
+# --------------------------------------------------------------------------
+# Agents
+# --------------------------------------------------------------------------
+# base "home" = the home folder, "xdg" = $XDG_CONFIG_HOME (default ~/.config).
+# style: shape of our MCP entry. key: the JSON object holding the servers.
+
+_AGENTS = (
+    {"id": "claude", "label": "Claude Code", "mode": "auto",
+     "bins": ("claude",), "dirs": (("home", ".claude"),),
+     "config": ("home", ".claude.json"), "key": "mcpServers", "style": "claude",
+     "rule": ("home", ".claude/CLAUDE.md"), "max": CLAUDE_MAX_BYTES},
+    {"id": "agy", "label": "Antigravity", "mode": "auto",
+     "bins": ("agy",), "dirs": (("home", ".gemini/antigravity-cli"),),
+     "config": ("home", ".gemini/config/mcp_config.json"), "key": "mcpServers", "style": "plain",
+     "rule": ("home", ".gemini/GEMINI.md"), "max": MAX_BYTES},
+    # ~/.gemini is shared with Antigravity, so only the binary says Gemini CLI is there.
+    {"id": "gemini", "label": "Gemini CLI", "mode": "auto",
+     "bins": ("gemini",), "dirs": (),
+     "config": ("home", ".gemini/settings.json"), "key": "mcpServers", "style": "plain",
+     "rule": ("home", ".gemini/GEMINI.md"), "max": MAX_BYTES},
+    {"id": "opencode", "label": "OpenCode", "mode": "auto",
+     "bins": ("opencode",), "dirs": (("xdg", "opencode"),),
+     "config": ("xdg", "opencode/opencode.json"), "key": "mcp", "style": "opencode",
+     "rule": ("xdg", "opencode/AGENTS.md"), "max": MAX_BYTES},
+    {"id": "copilot", "label": "Copilot CLI", "mode": "auto",
+     "bins": ("copilot",), "dirs": (("home", ".copilot"),),
+     "config": ("home", ".copilot/mcp-config.json"), "key": "mcpServers", "style": "copilot",
+     "rule": ("home", ".copilot/copilot-instructions.md"), "max": MAX_BYTES},
+    {"id": "lmstudio", "label": "LM Studio", "mode": "auto",
+     "bins": ("lms",), "dirs": (("home", ".lmstudio"),),
+     "config": ("home", ".lmstudio/mcp.json"), "key": "mcpServers", "style": "plain",
+     "rule": None, "max": MAX_BYTES},
+    {"id": "codex", "label": "Codex", "mode": "manual",
+     "bins": ("codex",), "dirs": (("home", ".codex"),),
+     "config": ("home", ".codex/config.toml"), "key": "mcp_servers", "style": "toml",
+     "rule": ("home", ".codex/AGENTS.md"), "max": MAX_BYTES},
+    {"id": "goose", "label": "Goose", "mode": "manual",
+     "bins": ("goose",), "dirs": (("xdg", "goose"),),
+     "config": ("xdg", "goose/config.yaml"), "key": "extensions", "style": "yaml",
+     "rule": ("xdg", "goose/.goosehints"), "max": MAX_BYTES},
+)
+AGENT_IDS = tuple(a["id"] for a in _AGENTS)
+
+
+def _spec(agent_id) -> dict:
+    for spec in _AGENTS:
+        if spec["id"] == agent_id:
+            return spec
+    raise ConnectError(f"Unknown agent: {str(agent_id)[:40]!r}.")
+
+
+class _Ctx:
+    def __init__(self, home):
+        if home is None:
+            self.home = os.path.abspath(os.path.expanduser("~"))
+            xdg = os.environ.get("XDG_CONFIG_HOME", "")
+            self.xdg = xdg if os.path.isabs(xdg) else os.path.join(self.home, ".config")
+            self.data_dir = store.default_data_dir()
+        else:
+            # An explicit home pins every path below it (tests, previews).
+            self.home = os.path.abspath(os.fspath(home))
+            self.xdg = os.path.join(self.home, ".config")
+            self.data_dir = os.path.join(self.home, ".local", "share", store.APP_DIR)
+
+    def path(self, ref):
+        if ref is None:
+            return None
+        base, rel = ref
+        return os.path.join(self.home if base == "home" else self.xdg, rel)
+
+    def show(self, path: str) -> str:
+        if path == self.home:
+            return "~"
+        if path.startswith(self.home + os.sep):
+            return "~" + path[len(self.home):]
+        return path
+
+
+def server_command() -> list:
+    """Absolute argv of the MCP server launcher of this plugin."""
+    return [os.path.join(os.path.dirname(os.path.abspath(__file__)), LAUNCHER)]
+
+
+def _installed(spec, ctx) -> bool:
+    if any(shutil.which(b) for b in spec["bins"]):
+        return True
+    return any(os.path.isdir(ctx.path(d)) for d in spec["dirs"])
+
+
+def _entry(style: str) -> dict:
+    cmd = server_command()
+    if style == "claude":
+        return {"type": "stdio", "command": cmd[0], "args": cmd[1:], "env": {}}
+    if style == "copilot":
+        return {"type": "local", "command": cmd[0], "args": cmd[1:], "tools": ["*"]}
+    if style == "opencode":
+        return {"type": "local", "command": cmd, "enabled": True}
+    return {"command": cmd[0], "args": cmd[1:]}
+
+
+def _entry_kind(value, style: str) -> str:
+    """'current', 'older' (our launcher at another path) or 'foreign'."""
+    if not isinstance(value, dict):
+        return "foreign"
+    cmd = server_command()
+    command = value.get("command")
+    if style == "opencode":
+        if not isinstance(command, list) or not command or not all(isinstance(c, str) for c in command):
+            return "foreign"
+        argv = command
+    else:
+        args = value.get("args", [])
+        if not isinstance(command, str) or not isinstance(args, list):
+            return "foreign"
+        argv = [command] + args
+    if argv == cmd:
+        return "current"
+    head = argv[0]
+    if (len(argv) == 1 and os.path.isabs(head) and os.path.basename(head) == LAUNCHER
+            and os.path.basename(os.path.dirname(head)) == "scripts"):
+        return "older"
+    return "foreign"
+
+
+# --------------------------------------------------------------------------
+# Safe file access
+# --------------------------------------------------------------------------
+
+def _check_dir(path: str, show: str) -> None:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ConnectError(f"The folder {show} cannot be used ({exc.strerror}).") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise ConnectError(f"{show} is not a folder.")
+    if st.st_uid != _euid():
+        raise ConnectError(f"The folder {show} belongs to another user.")
+    if st.st_mode & 0o022:
+        raise ConnectError(f"The folder {show} can be changed by other users.")
+
+
+def _read(path: str, limit: int, ctx) -> tuple:
+    """Bounded read of one of our own plain files: (text, stat) or (None, None) when absent."""
+    show = ctx.show(path)
+    _check_dir(os.path.dirname(path), ctx.show(os.path.dirname(path)))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ConnectError(
+                f"{show} is a symbolic link. AI Monitor only changes plain files; "
+                "please make the change by hand.") from None
+        raise ConnectError(f"{show} cannot be read ({exc.strerror}).") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConnectError(f"{show} is not a regular file.")
+        if st.st_uid != _euid():
+            raise ConnectError(f"{show} belongs to another user.")
+        if st.st_mode & 0o022:
+            raise ConnectError(f"{show} can be changed by other users.")
+        too_big = ConnectError(f"{show} is too big (more than {limit // (1024 * 1024) or 1} MB).")
+        if st.st_size > limit:
+            raise too_big
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > limit:
+            raise too_big
+    except OSError as exc:
+        raise ConnectError(f"{show} cannot be read ({exc.strerror}).") from None
+    finally:
+        os.close(fd)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConnectError(f"{show} is not UTF-8 text.") from None
+    return text, st
+
+
+def _same(st_now, st_old) -> bool:
+    if st_old is None or st_now is None:
+        return st_old is None and st_now is None
+    return (st_now.st_ino, st_now.st_size, st_now.st_mtime_ns) == \
+        (st_old.st_ino, st_old.st_size, st_old.st_mtime_ns)
+
+
+def _recheck(path: str, st_old) -> None:
+    _before_replace(path)
+    try:
+        st_now = os.lstat(path)
+    except FileNotFoundError:
+        st_now = None
+    if not _same(st_now, st_old):
+        raise _Busy()
+
+
+def _fsync_dir(path: str) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _backup_once(path: str, old_text: str) -> None:
+    """<file>.ai-monitor.bak with the original content, created once, never overwritten."""
+    try:
+        fd = os.open(path + BAK_SUFFIX,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except FileExistsError:
+        return
+    except OSError as exc:
+        raise ConnectError(f"Cannot write the backup {path + BAK_SUFFIX} ({exc.strerror}).") from None
+    try:
+        os.fchmod(fd, 0o600)
+        data = old_text.encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write(path: str, text: str, st_old, old_text, ctx, *, backup: bool = True, mode=None) -> None:
+    parent = os.path.dirname(path)
+    if st_old is None:
+        old = os.umask(0o077)
+        try:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise ConnectError(f"Cannot create the folder {ctx.show(parent)} ({exc.strerror}).") from None
+        finally:
+            os.umask(old)
+        _check_dir(parent, ctx.show(parent))
+    if mode is None:
+        mode = stat.S_IMODE(st_old.st_mode) if st_old is not None else 0o600
+    try:
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix="." + os.path.basename(path) + ".",
+                                   suffix=".ai-monitor-tmp")
+    except OSError as exc:
+        raise ConnectError(f"Cannot write in {ctx.show(parent)} ({exc.strerror}).") from None
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        _recheck(path, st_old)
+        if backup and st_old is not None:
+            _backup_once(path, old_text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(parent)
+
+
+def _delete(path: str, st_old) -> None:
+    _recheck(path, st_old)
+    os.unlink(path)
+    _fsync_dir(os.path.dirname(path))
+
+
+def _edit(path: str, limit: int, ctx, transform) -> bool:
+    """Read, transform, write back; one retry when another program wrote meanwhile."""
+    for _attempt in range(2):
+        text, st = _read(path, limit, ctx)
+        result = transform(text)
+        if result is None:
+            return False
+        try:
+            if result is _DELETE:
+                _delete(path, st)
+            else:
+                _write(path, result, st, text, ctx)
+            return True
+        except _Busy:
+            continue
+        except OSError as exc:
+            raise ConnectError(f"Cannot change {ctx.show(path)} ({exc.strerror}).") from None
+    raise ConnectError(f"{ctx.show(path)} is busy, try again in a moment.")
+
+
+# --------------------------------------------------------------------------
+# JSON as text spans
+# --------------------------------------------------------------------------
+
+_WS = " \t\n\r"
+_DECODER = json.JSONDecoder()
+
+
+class _Member:
+    __slots__ = ("key", "lead_start", "key_start", "key_end", "val_start", "val_end")
+
+    def __init__(self, *values):
+        for name, value in zip(self.__slots__, values):
+            setattr(self, name, value)
+
+
+def _skip(text: str, i: int) -> int:
+    n = len(text)
+    while i < n and text[i] in _WS:
+        i += 1
+    return i
+
+
+def _members(text: str, open_i: int) -> tuple:
+    """Members of the object starting at text[open_i] == '{' and the index of its '}'."""
+    members = []
+    after = open_i + 1
+    i = _skip(text, after)
+    if text[i] == "}":
+        return members, i
+    while True:
+        if text[i] != '"':
+            raise ValueError("expected a key")
+        key, key_end = json.decoder.scanstring(text, i + 1)
+        j = _skip(text, key_end)
+        if text[j] != ":":
+            raise ValueError("expected ':'")
+        val_start = _skip(text, j + 1)
+        _value, val_end = _DECODER.raw_decode(text, val_start)
+        members.append(_Member(key, after, i, key_end, val_start, val_end))
+        i = _skip(text, val_end)
+        if text[i] == ",":
+            after = i + 1
+            i = _skip(text, after)
+            continue
+        if text[i] == "}":
+            return members, i
+        raise ValueError("expected ',' or '}'")
+
+
+def _line_indent(text: str, i: int) -> str:
+    start = text.rfind("\n", 0, i) + 1
+    end = start
+    while end < len(text) and text[end] in " \t":
+        end += 1
+    return text[start:end]
+
+
+def _fmt(value, unit, indent: str) -> str:
+    if unit is None:
+        return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, indent=unit, ensure_ascii=False).replace("\n", "\n" + indent)
+
+
+def _insert(text: str, open_i: int, members: list, close_i: int, key: str, value, unit) -> str:
+    key_text = json.dumps(key, ensure_ascii=False)
+    if members:
+        last = members[-1]
+        lead = text[last.lead_start:last.key_start]
+        colon = text[last.key_end:last.val_start]
+        if "\n" in lead:
+            indent = lead.rsplit("\n", 1)[1]
+            val = _fmt(value, unit if unit is not None else "  ", indent)
+        else:
+            val = _fmt(value, None, "")
+        return text[:last.val_end] + "," + lead + key_text + colon + val + text[last.val_end:]
+    if unit is None:
+        return text[:open_i + 1] + key_text + ": " + _fmt(value, None, "") + text[close_i:]
+    outer = _line_indent(text, open_i)
+    indent = outer + unit
+    inner = "\n" + indent + key_text + ": " + _fmt(value, unit, indent) + "\n" + outer
+    return text[:open_i + 1] + inner + text[close_i:]
+
+
+def _remove(text: str, open_i: int, members: list, close_i: int, j: int) -> str:
+    if len(members) == 1:
+        return text[:open_i + 1] + text[close_i:]
+    if j > 0:
+        return text[:members[j - 1].val_end] + text[members[j].val_end:]
+    return text[:members[0].key_start] + text[members[1].key_start:]
+
+
+class _JsonDoc:
+    """A validated JSON settings file and the spans that matter to us."""
+
+    def __init__(self, text: str, key: str, show: str):
+        try:
+            root = json.loads(text)
+        except (ValueError, RecursionError):
+            raise ConnectError(
+                f"{show} is not plain JSON (it may contain comments or a typing error). "
+                "AI Monitor does not repair other apps' files.") from None
+        if not isinstance(root, dict):
+            raise ConnectError(f"{show} does not hold a JSON object. AI Monitor does not repair "
+                               "other apps' files.")
+        try:
+            self.open_i = _skip(text, 0)
+            self.top, self.close_i = _members(text, self.open_i)
+            hits = [m for m in self.top if m.key == key]
+            if len(hits) > 1:
+                raise ConnectError(f'{show} has "{key}" more than once. Please fix it by hand.')
+            self.container = hits[0] if hits else None
+            self.inner = self.inner_close = self.ours = None
+            if self.container is not None:
+                if not isinstance(root[key], dict):
+                    raise ConnectError(f'"{key}" in {show} is not a JSON object. AI Monitor does '
+                                       "not repair other apps' files.")
+                self.inner, self.inner_close = _members(text, self.container.val_start)
+                ours = [m for m in self.inner if m.key == SERVER_NAME]
+                if len(ours) > 1:
+                    raise ConnectError(f'{show} has "{SERVER_NAME}" more than once. Please fix it by hand.')
+                if ours:
+                    self.ours = ours[0]
+                    self.ours_value = root[key][SERVER_NAME]
+        except (ValueError, IndexError, RecursionError):
+            raise ConnectError(f"{show} could not be read as JSON.") from None
+        self.text = text
+        self.key = key
+        self.root = root
+        first = self.top[0] if self.top else None
+        if first is None:
+            self.unit = "  "
+        else:
+            lead = text[first.lead_start:first.key_start]
+            self.unit = lead.rsplit("\n", 1)[1] if "\n" in lead else None
+            if self.unit == "":
+                self.unit = "  "
+
+    def kind(self, style):
+        return None if self.ours is None else _entry_kind(self.ours_value, style)
+
+
+def _foreign_problem(spec, ctx, path) -> str:
+    return (f'{ctx.show(path)} already has a different "{SERVER_NAME}" entry. '
+            "Remove it by hand first, then connect again.")
+
+
+def _config_problem(spec, ctx, path):
+    """Problems that stop Connect before the JSON file is even read."""
+    if spec["id"] == "opencode" and not os.path.lexists(path) and \
+            os.path.lexists(os.path.join(os.path.dirname(path), "opencode.jsonc")):
+        return (f"OpenCode uses {ctx.show(os.path.dirname(path))}/opencode.jsonc, which may "
+                "contain comments. Please add AI Monitor by hand (see the guide).")
+    return None
+
+
+# --------------------------------------------------------------------------
+# Our own files: undo journal and "what we created" state
+# --------------------------------------------------------------------------
+
+class _Data:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.dir = ctx.data_dir
+        self.journal = self._load(JOURNAL_NAME, "actions")
+        self.created = self._load(STATE_NAME, "files")
+
+    def _load(self, name, key):
+        path = os.path.join(self.dir, name)
+        if not os.path.isdir(self.dir):
+            return [] if key == "actions" else {}
+        text, _st = _read(path, DATA_MAX_BYTES, self.ctx)
+        try:
+            value = json.loads(text)[key] if text else None
+        except (ValueError, TypeError, KeyError, RecursionError):
+            value = None
+        if key == "actions":
+            return [a for a in value if isinstance(a, dict)][-JOURNAL_LIMIT:] if isinstance(value, list) else []
+        return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+
+    def _save(self, name, payload):
+        try:
+            directory = store._prepare_data_dir(self.dir)
+        except store.StoreError as exc:
+            raise ConnectError(str(exc)) from None
+        path = os.path.join(directory, name)
+        text = json.dumps(payload, indent=1, ensure_ascii=False) + "\n"
+        for _attempt in range(2):
+            _old, st = _read(path, DATA_MAX_BYTES, self.ctx)
+            try:
+                _write(path, text, st, None, self.ctx, backup=False, mode=0o600)
+                return
+            except _Busy:
+                continue
+        raise ConnectError(f"{self.ctx.show(path)} is busy, try again in a moment.")
+
+    def push(self, action):
+        action["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.journal = (self.journal + [action])[-JOURNAL_LIMIT:]
+        self._save(JOURNAL_NAME, {"version": 1, "actions": self.journal})
+
+    def pop(self):
+        self.journal = self.journal[:-1]
+        self._save(JOURNAL_NAME, {"version": 1, "actions": self.journal})
+
+    def file_state(self, path) -> dict:
+        return dict(self.created.get(path, {}))
+
+    def set_file_state(self, path, value: dict):
+        value = {k: v for k, v in value.items() if v not in (None, False)}
+        if value:
+            self.created[path] = value
+        elif path in self.created:
+            del self.created[path]
+        else:
+            return
+        self._save(STATE_NAME, {"version": 1, "files": self.created})
+
+
+# --------------------------------------------------------------------------
+# The four basic changes
+# --------------------------------------------------------------------------
+
+def _add_entry(spec, ctx, data) -> bool:
+    path = ctx.path(spec["config"])
+    problem = _config_problem(spec, ctx, path)
+    if problem:
+        raise ConnectError(problem)
+    show, key, entry = ctx.show(path), spec["key"], _entry(spec["style"])
+    flags = {}
+
+    def transform(text):
+        flags.clear()
+        if text is None or not text.strip():
+            flags.update(created_file=text is None, created_container=True)
+            return json.dumps({key: {SERVER_NAME: entry}}, indent=2, ensure_ascii=False) + "\n"
+        doc = _JsonDoc(text, key, show)
+        if doc.container is None:
+            flags.update(created_container=True)
+            return _insert(text, doc.open_i, doc.top, doc.close_i, key, {SERVER_NAME: entry}, doc.unit)
+        kind = doc.kind(spec["style"])
+        if kind == "current":
+            return None
+        if kind == "foreign":
+            raise ConnectError(_foreign_problem(spec, ctx, path))
+        if kind == "older":
+            flags.update(keep_state=True)
+            m = doc.ours
+            lead = text[m.lead_start:m.key_start]
+            unit = doc.unit if "\n" in lead else None
+            if unit is None and "\n" in lead:
+                unit = "  "
+            return text[:m.val_start] + _fmt(entry, unit, _line_indent(text, m.key_start)) + text[m.val_end:]
+        return _insert(text, doc.container.val_start, doc.inner, doc.inner_close,
+                       SERVER_NAME, entry, doc.unit)
+
+    changed = _edit(path, spec["max"], ctx, transform)
+    if changed and not flags.get("keep_state"):
+        state = data.file_state(path)
+        state["created_file"] = bool(flags.get("created_file"))
+        state["created_container"] = bool(flags.get("created_container"))
+        data.set_file_state(path, state)
+    return changed
+
+
+def _remove_entry(spec, ctx, data) -> bool:
+    path = ctx.path(spec["config"])
+    show, key = ctx.show(path), spec["key"]
+    state = data.file_state(path)
+
+    def transform(text):
+        if text is None or not text.strip():
+            return None
+        doc = _JsonDoc(text, key, show)
+        if doc.ours is None or doc.kind(spec["style"]) == "foreign":
+            return None
+        if state.get("created_container") and len(doc.inner) == 1:
+            j = doc.top.index(doc.container)
+            new = _remove(text, doc.open_i, doc.top, doc.close_i, j)
+        else:
+            j = doc.inner.index(doc.ours)
+            new = _remove(text, doc.container.val_start, doc.inner, doc.inner_close, j)
+        if state.get("created_file"):
+            try:
+                if json.loads(new) == {}:
+                    return _DELETE
+            except ValueError:
+                pass
+        return new
+
+    changed = _edit(path, spec["max"], ctx, transform)
+    if changed:
+        state.pop("created_file", None)
+        state.pop("created_container", None)
+        data.set_file_state(path, state)
+    return changed
+
+
+def _find_block(text: str, show: str):
+    starts, ends = text.count(RULE_START), text.count(RULE_END)
+    if starts == 0 and ends == 0:
+        return None
+    s, e = text.find(RULE_START), text.find(RULE_END)
+    if starts != 1 or ends != 1 or e < s:
+        raise ConnectError(f"{show} has a damaged AI Monitor block (its start and end marks do "
+                           "not match). Please fix it by hand.")
+    return s, e + len(RULE_END)
+
+
+def _add_rule(spec, ctx, data) -> bool:
+    path = ctx.path(spec["rule"])
+    show = ctx.show(path)
+    flags = {}
+
+    def transform(text):
+        flags.clear()
+        if text is None:
+            flags.update(created_file=True, prefix="")
+            return RULE_BLOCK + "\n"
+        span = _find_block(text, show)
+        if span is not None:
+            s, e = span
+            return None if text[s:e] == RULE_BLOCK else text[:s] + RULE_BLOCK + text[e:]
+        if text == "" or text.endswith("\n\n"):
+            prefix = ""
+        elif text.endswith("\n"):
+            prefix = "\n"
+        else:
+            prefix = "\n\n"
+        flags.update(prefix=prefix)
+        return text + prefix + RULE_BLOCK + "\n"
+
+    changed = _edit(path, MAX_BYTES, ctx, transform)
+    if changed and "prefix" in flags:
+        state = data.file_state(path)
+        state["created_file"] = bool(flags.get("created_file"))
+        state["prefix"] = flags["prefix"]
+        state["has_prefix"] = True
+        data.set_file_state(path, state)
+    return changed
+
+
+def _remove_rule(spec, ctx, data) -> bool:
+    path = ctx.path(spec["rule"])
+    show = ctx.show(path)
+    state = data.file_state(path)
+
+    def transform(text):
+        if text is None:
+            return None
+        span = _find_block(text, show)
+        if span is None:
+            return None
+        s, end = span
+        if text[end:end + 1] == "\n":
+            end += 1
+        start = s
+        if state.get("has_prefix"):
+            prefix = state.get("prefix", "")
+            if isinstance(prefix, str) and text[:s].endswith(prefix):
+                start = s - len(prefix)
+        elif text[:s].endswith("\n\n"):
+            start = s - 1
+        new = text[:start] + text[end:]
+        if new == "" and state.get("created_file"):
+            return _DELETE
+        return new
+
+    changed = _edit(path, MAX_BYTES, ctx, transform)
+    if changed:
+        for k in ("created_file", "prefix", "has_prefix"):
+            state.pop(k, None)
+        data.set_file_state(path, state)
+    return changed
+
+
+# --------------------------------------------------------------------------
+# Inspection
+# --------------------------------------------------------------------------
+
+def _json_state(spec, ctx):
+    """(connected, problem) for an auto agent's MCP config."""
+    path = ctx.path(spec["config"])
+    problem = _config_problem(spec, ctx, path)
+    if problem:
+        return False, problem
+    try:
+        text, _st = _read(path, spec["max"], ctx)
+        if text is None or not text.strip():
+            return False, None
+        doc = _JsonDoc(text, spec["key"], ctx.show(path))
+    except ConnectError as exc:
+        return False, str(exc)
+    kind = doc.kind(spec["style"])
+    if kind == "foreign":
+        return False, _foreign_problem(spec, ctx, path)
+    return kind is not None, None
+
+
+def _manual_state(spec, ctx):
+    path = ctx.path(spec["config"])
+    try:
+        text, _st = _read(path, spec["max"], ctx)
+    except ConnectError as exc:
+        return False, str(exc)
+    if not text:
+        return False, None
+    if spec["style"] == "toml":
+        try:
+            servers = tomllib.loads(text).get(spec["key"])
+        except (tomllib.TOMLDecodeError, RecursionError):
+            return False, f"{ctx.show(path)} is not valid TOML."
+        return isinstance(servers, dict) and SERVER_NAME in servers, None
+    # YAML without a parser: an "ai-monitor:" key indented below a top-level "extensions:".
+    inside = False
+    for line in text.splitlines():
+        stripped = line.split("#", 1)[0].rstrip()
+        if not stripped:
+            continue
+        if not line[0].isspace():
+            inside = stripped == spec["key"] + ":"
+            continue
+        if inside and stripped.strip() in (SERVER_NAME + ":", f'"{SERVER_NAME}":', f"'{SERVER_NAME}':"):
+            return True, None
+    return False, None
+
+
+def _rule_state(spec, ctx):
+    if spec["rule"] is None:
+        return False, None
+    path = ctx.path(spec["rule"])
+    try:
+        text, _st = _read(path, MAX_BYTES, ctx)
+        return (text is not None and _find_block(text, ctx.show(path)) is not None), None
+    except ConnectError as exc:
+        return False, str(exc)
+
+
+def _detect_one(spec, ctx) -> dict:
+    if spec["mode"] == "auto":
+        connected, problem = _json_state(spec, ctx)
+    else:
+        connected, problem = _manual_state(spec, ctx)
+    rule, rule_problem = _rule_state(spec, ctx)
+    return {
+        "id": spec["id"],
+        "label": spec["label"],
+        "mode": spec["mode"],
+        "installed": _installed(spec, ctx),
+        "connected": connected,
+        "rule": rule,
+        "config_path": ctx.path(spec["config"]),
+        "rule_path": ctx.path(spec["rule"]),
+        "problem": problem or rule_problem,
+    }
+
+
+def _rule_shared_in_use(spec, ctx) -> bool:
+    """True when another connected agent reads the same rule file (or that is unknown)."""
+    for other in _AGENTS:
+        if other["id"] == spec["id"] or other["rule"] != spec["rule"] or other["mode"] != "auto":
+            continue
+        connected, problem = _json_state(other, ctx)
+        if connected or problem:
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------
+# Public API
+# --------------------------------------------------------------------------
+
+def detect(*, home=None) -> list:
+    """One entry per known agent, fixed order. Reads only; never changes a file."""
+    ctx = _Ctx(home)
+    return [_detect_one(spec, ctx) for spec in _AGENTS]
+
+
+def _do(spec, ctx, data, *, add_entry=False, add_rule=False, remove_entry=False, remove_rule=False):
+    """Apply the requested changes; returns (entry_changed, rule_changed)."""
+    has_rule = spec["rule"] is not None
+    if (add_rule or remove_rule) and has_rule:
+        # Check the rule file first so a broken rule file stops us before any change.
+        _rule_path = ctx.path(spec["rule"])
+        text, _st = _read(_rule_path, MAX_BYTES, ctx)
+        if text is not None:
+            _find_block(text, ctx.show(_rule_path))
+    entry_changed = rule_changed = False
+    if add_entry:
+        entry_changed = _add_entry(spec, ctx, data)
+    elif remove_entry:
+        entry_changed = _remove_entry(spec, ctx, data)
+    try:
+        if add_rule and has_rule:
+            rule_changed = _add_rule(spec, ctx, data)
+        elif remove_rule and has_rule and not _rule_shared_in_use(spec, ctx):
+            rule_changed = _remove_rule(spec, ctx, data)
+    except ConnectError as exc:
+        if entry_changed:
+            return entry_changed, rule_changed, exc
+        raise
+    return entry_changed, rule_changed, None
+
+
+def _finish(spec, ctx, data, action, entry_changed, rule_changed, error):
+    if entry_changed or rule_changed:
+        try:
+            data.push({"action": action, "agent": spec["id"],
+                       "entry": entry_changed, "rule": rule_changed})
+        except ConnectError:
+            pass  # the change itself is done; only Undo will not know about it
+    if error is not None:
+        part = "the rule could not be added" if action == "connect" else "the rule could not be removed"
+        raise ConnectError(f"{spec['label']}: the server entry was changed, but {part}: {error}")
+    return _detect_one(spec, ctx)
+
+
+def connect(agent_id, *, with_rule=True, home=None) -> dict:
+    """Add our MCP entry (and the rule block) for an auto agent; returns its detect() entry."""
+    spec = _spec(agent_id)
+    ctx = _Ctx(home)
+    if spec["mode"] != "auto":
+        raise ConnectError(f"{spec['label']} is connected by hand in this version. "
+                           "Open the guide and follow the steps.")
+    if not _installed(spec, ctx):
+        raise ConnectError(f"{spec['label']} is not installed on this computer.")
+    data = _Data(ctx)
+    result = _do(spec, ctx, data, add_entry=True, add_rule=bool(with_rule))
+    return _finish(spec, ctx, data, "connect", *result)
+
+
+def disconnect(agent_id, *, home=None) -> dict:
+    """Remove our MCP entry and our rule block only; returns the agent's detect() entry."""
+    spec = _spec(agent_id)
+    ctx = _Ctx(home)
+    if spec["mode"] != "auto":
+        raise ConnectError(f"{spec['label']} was connected by hand. To disconnect it, delete the "
+                           "AI Monitor lines from its files again (see the guide).")
+    data = _Data(ctx)
+    result = _do(spec, ctx, data, remove_entry=True, remove_rule=True)
+    return _finish(spec, ctx, data, "disconnect", *result)
+
+
+def undo(*, home=None):
+    """Reverse the last connect/disconnect (the inverse change); None when there is nothing."""
+    ctx = _Ctx(home)
+    data = _Data(ctx)
+    while data.journal:
+        last = data.journal[-1]
+        try:
+            spec = _spec(last.get("agent"))
+        except ConnectError:
+            data.pop()
+            continue
+        if last.get("action") == "connect":
+            changed = _do(spec, ctx, data, remove_entry=bool(last.get("entry")),
+                          remove_rule=bool(last.get("rule")))
+        elif last.get("action") == "disconnect":
+            changed = _do(spec, ctx, data, add_entry=bool(last.get("entry")),
+                          add_rule=bool(last.get("rule")))
+        else:
+            data.pop()
+            continue
+        if changed[2] is not None:
+            raise ConnectError(f"Undo for {spec['label']} was only partly done: {changed[2]}")
+        data.pop()
+        result = _detect_one(spec, ctx)
+        result["undone"] = last["action"]
+        return result
+    return None
+
+
+def guide(agent_id, *, home=None) -> dict:
+    """Plain-language help: manual steps for Codex/Goose, 'what Connect changes' for the others."""
+    spec = _spec(agent_id)
+    ctx = _Ctx(home)
+    config = ctx.path(spec["config"])
+    rule = ctx.path(spec["rule"])
+    cmd = server_command()[0]
+    label = spec["label"]
+    if spec["style"] == "toml":
+        snippet = (f"[mcp_servers.{SERVER_NAME}]\n"
+                   f"command = {json.dumps(cmd, ensure_ascii=False)}\n"
+                   "args = []\n")
+        steps = [
+            f"Open the file {config} in a text editor. If it does not exist yet, create it. "
+            "The folder name starts with a dot, so your file manager may hide it.",
+            "Copy the settings below, paste them at the end of the file and save it.",
+            f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
+            "at the end and save it.",
+            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
+            "for each task.",
+            "To disconnect later, delete the pasted lines from both files again.",
+        ]
+        return {"title": f"Connect {label} to AI Monitor", "steps": steps,
+                "config_snippet": snippet, "rule_text": RULE_BLOCK}
+    if spec["style"] == "yaml":
+        snippet = ("extensions:\n"
+                   f"  {SERVER_NAME}:\n"
+                   "    enabled: true\n"
+                   "    type: stdio\n"
+                   f"    name: {SERVER_NAME}\n"
+                   f"    cmd: {json.dumps(cmd, ensure_ascii=False)}\n"
+                   "    args: []\n"
+                   "    envs: {}\n"
+                   "    timeout: 300\n")
+        steps = [
+            f"Open the file {config} in a text editor. If it does not exist yet, create it. "
+            "The folder name starts with a dot, so your file manager may hide it.",
+            "If the file already has a line that says extensions:, paste the settings below "
+            "without their first line, directly under that line. Otherwise paste all of them "
+            "at the end of the file.",
+            "Keep the spaces at the start of each line exactly as they are, then save the file.",
+            f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
+            "at the end and save it.",
+            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
+            "for each task.",
+            "To disconnect later, delete the pasted lines from both files again.",
+        ]
+        return {"title": f"Connect {label} to AI Monitor", "steps": steps,
+                "config_snippet": snippet, "rule_text": RULE_BLOCK}
+    snippet = json.dumps({spec["key"]: {SERVER_NAME: _entry(spec["style"])}},
+                         indent=2, ensure_ascii=False) + "\n"
+    where = f'Connect adds an entry named "{SERVER_NAME}" to the "{spec["key"]}" section of {config}'
+    if rule is None:
+        # LM Studio: no rule file; the server's own start-up instructions tell it what to do.
+        sentence = (where + ", and Disconnect removes it again; no rule file is needed because "
+                    f"AI Monitor tells {label} what to do when it starts.")
+        rule_text = ""
+    else:
+        shared = [a["label"] for a in _AGENTS if a["rule"] == spec["rule"] and a["id"] != spec["id"]]
+        also = f" (a file that {shared[0]} reads too)" if shared else ""
+        sentence = (where + f" and a short AI Monitor rule block to {rule}{also}, and Disconnect "
+                    "removes both again without touching anything else in these files.")
+        rule_text = RULE_BLOCK
+    return {"title": f"What Connect changes for {label}", "steps": [sentence],
+            "config_snippet": snippet, "rule_text": rule_text}

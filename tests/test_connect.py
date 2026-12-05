@@ -1,0 +1,664 @@
+"""Tests for scripts/connect.py (milestone 3).
+
+Everything runs in a temporary HOME passed as home=; HOME/XDG_* and PATH point
+into the temporary folder and os.path.expanduser is patched, so the real ~ is
+never read or written.  A guard records every file operation outside it.
+"""
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+
+import connect  # noqa: E402
+from connect import ConnectError  # noqa: E402
+
+AUTO = ("claude", "agy", "gemini", "opencode", "copilot", "lmstudio")
+MANUAL = ("codex", "goose")
+KEYS = {"id", "label", "mode", "installed", "connected", "rule", "config_path", "rule_path", "problem"}
+CMD = connect.server_command()
+
+_real = {name: getattr(os, name) for name in ("open", "replace", "unlink", "mkdir", "rename", "rmdir")}
+
+
+class ConnectTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.tmp.name)
+        self.home = os.path.join(self.root, "home")
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.home, mode=0o700)
+        os.makedirs(self.bin, mode=0o700)
+        os.chmod(self.root, 0o700)
+        self.violations = []
+        home = self.home
+        patches = [
+            mock.patch.dict(os.environ, {
+                "HOME": home, "PATH": self.bin,
+                "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+                "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+            }),
+            mock.patch("os.path.expanduser",
+                       lambda p: home + p[1:] if isinstance(p, str) and p.startswith("~") else p),
+        ]
+        for name, real in _real.items():
+            patches.append(mock.patch(f"os.{name}", self._guarded(name, real)))
+        self.patches = patches
+        for p in patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+        self.assertEqual(self.violations, [], "file access outside the temporary HOME")
+
+    def _guarded(self, name, real):
+        def wrapper(*args, **kwargs):
+            for arg in args[:2]:
+                if isinstance(arg, (str, bytes, os.PathLike)) and not isinstance(arg, int):
+                    path = os.path.abspath(os.fsdecode(arg))
+                    if not (path == self.root or path.startswith(self.root + os.sep)):
+                        self.violations.append((name, path))
+                    break
+            return real(*args, **kwargs)
+        return wrapper
+
+    # -- helpers ----------------------------------------------------------
+
+    def p(self, rel):
+        return os.path.join(self.home, rel)
+
+    def install(self, *ids):
+        dirs = {"claude": ".claude", "agy": ".gemini/antigravity-cli", "opencode": ".config/opencode",
+                "copilot": ".copilot", "lmstudio": ".lmstudio", "codex": ".codex", "goose": ".config/goose"}
+        for agent in ids:
+            if agent == "gemini":
+                exe = os.path.join(self.bin, "gemini")
+                with open(exe, "w") as fh:
+                    fh.write("#!/bin/sh\nexit 0\n")
+                os.chmod(exe, 0o700)
+            else:
+                os.makedirs(self.p(dirs[agent]), mode=0o700, exist_ok=True)
+
+    def write(self, rel, data, mode=0o600):
+        path = self.p(rel)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data.encode("utf-8") if isinstance(data, str) else data)
+        os.chmod(path, mode)
+        return path
+
+    def read(self, rel):
+        with open(self.p(rel), "rb") as fh:
+            return fh.read()
+
+    def entry(self, agent_id):
+        return next(a for a in connect.detect(home=self.home) if a["id"] == agent_id)
+
+    def config_rel(self, agent_id):
+        return os.path.relpath(self.entry(agent_id)["config_path"], self.home)
+
+    def rule_rel(self, agent_id):
+        rule = self.entry(agent_id)["rule_path"]
+        return None if rule is None else os.path.relpath(rule, self.home)
+
+    def servers(self, agent_id):
+        key = "mcp" if agent_id == "opencode" else "mcpServers"
+        return json.loads(self.read(self.config_rel(agent_id)))[key]
+
+    def all_files(self):
+        out = []
+        for base, _dirs, files in os.walk(self.home):
+            out += [os.path.relpath(os.path.join(base, f), self.home) for f in files]
+        return sorted(out)
+
+
+# --------------------------------------------------------------------------
+
+class DetectTest(ConnectTestCase):
+    def test_shape_and_order(self):
+        result = connect.detect(home=self.home)
+        self.assertEqual([a["id"] for a in result], list(AUTO + MANUAL))
+        for a in result:
+            self.assertEqual(set(a), KEYS)
+            self.assertEqual(a["mode"], "manual" if a["id"] in MANUAL else "auto")
+            self.assertIsInstance(a["label"], str)
+            self.assertFalse(a["installed"])
+            self.assertFalse(a["connected"])
+            self.assertFalse(a["rule"])
+            self.assertIsNone(a["problem"])
+            self.assertTrue(a["config_path"].startswith(self.home + os.sep))
+            if a["id"] == "lmstudio":
+                self.assertIsNone(a["rule_path"])
+            else:
+                self.assertTrue(a["rule_path"].startswith(self.home + os.sep))
+        json.dumps(result)
+
+    def test_verified_paths(self):
+        expected = {
+            "claude": (".claude.json", ".claude/CLAUDE.md"),
+            "agy": (".gemini/config/mcp_config.json", ".gemini/GEMINI.md"),
+            "gemini": (".gemini/settings.json", ".gemini/GEMINI.md"),
+            "opencode": (".config/opencode/opencode.json", ".config/opencode/AGENTS.md"),
+            "copilot": (".copilot/mcp-config.json", ".copilot/copilot-instructions.md"),
+            "lmstudio": (".lmstudio/mcp.json", None),
+            "codex": (".codex/config.toml", ".codex/AGENTS.md"),
+            "goose": (".config/goose/config.yaml", ".config/goose/.goosehints"),
+        }
+        for a in connect.detect(home=self.home):
+            cfg, rule = expected[a["id"]]
+            self.assertEqual(a["config_path"], self.p(cfg))
+            self.assertEqual(a["rule_path"], rule and self.p(rule))
+
+    def test_installed_by_dir_or_binary_and_read_only(self):
+        self.install(*AUTO, *MANUAL)
+        before = self.all_files()
+        for a in connect.detect(home=self.home):
+            self.assertTrue(a["installed"], a["id"])
+        self.assertEqual(self.all_files(), before)  # detect never writes
+        self.assertFalse(os.path.exists(self.p(".local")))
+
+    def test_gemini_needs_its_binary(self):
+        self.install("agy")  # creates ~/.gemini, which Gemini CLI shares
+        self.assertTrue(self.entry("agy")["installed"])
+        self.assertFalse(self.entry("gemini")["installed"])
+
+    def test_default_home_uses_patched_home(self):
+        self.install("claude")
+        result = connect.detect()
+        self.assertTrue(all(a["config_path"].startswith(self.home + os.sep) for a in result))
+        self.assertTrue(result[0]["installed"])
+
+    def test_manual_agents_detect_connected(self):
+        self.install("codex", "goose")
+        self.write(".codex/config.toml", 'model = "x"\n\n[mcp_servers.ai-monitor]\ncommand = "/x"\n')
+        self.write(".config/goose/config.yaml",
+                   "extensions:\n  developer:\n    enabled: true\n  ai-monitor:\n    cmd: /x\n")
+        self.write(".codex/AGENTS.md", "Mine\n\n" + connect.RULE_BLOCK + "\n")
+        codex, goose = self.entry("codex"), self.entry("goose")
+        self.assertTrue(codex["connected"])
+        self.assertTrue(codex["rule"])
+        self.assertTrue(goose["connected"])
+        self.write(".config/goose/config.yaml", "ai-monitor:\n  x: 1\nextensions:\n  other: {}\n")
+        self.assertFalse(self.entry("goose")["connected"])
+        self.write(".codex/config.toml", "this is = = not toml")
+        self.assertIn("TOML", self.entry("codex")["problem"])
+
+    def test_manual_agents_cannot_be_connected_automatically(self):
+        self.install(*MANUAL)
+        for agent in MANUAL:
+            with self.assertRaises(ConnectError):
+                connect.connect(agent, home=self.home)
+            with self.assertRaises(ConnectError):
+                connect.disconnect(agent, home=self.home)
+        self.assertEqual(self.all_files(), [])
+
+    def test_unknown_and_not_installed(self):
+        with self.assertRaises(ConnectError):
+            connect.connect("nope", home=self.home)
+        with self.assertRaisesRegex(ConnectError, "not installed"):
+            connect.connect("claude", home=self.home)
+        self.assertEqual(self.all_files(), [])
+
+
+# --------------------------------------------------------------------------
+
+EXISTING = {
+    # 2-space, like Claude Code / JSON.stringify(x, null, 2); keys before and after.
+    "claude": ('{\n  "numStartups": 3,\n  "tiny": 1e-07,\n  "big": 1.0E5,\n  "name": "Üwe \\u00e9",\n'
+               '  "mcpServers": {\n    "cadcraft": {\n      "type": "stdio",\n      "command": "/c",\n'
+               '      "args": []\n    }\n  },\n  "projects": {}\n}\n'),
+    # Tabs, no trailing newline, container missing.
+    "agy": '{\n\t"other": [1, 2, {"a": null}],\n\t"z": true\n}',
+    # 4 spaces with an empty container.
+    "gemini": '{\n    "security": {\n        "auth": {}\n    },\n    "mcpServers": {}\n}\n',
+    # One line.
+    "opencode": '{"$schema": "https://opencode.ai/config.json", "mcp": {"x": {"type": "local", "command": ["x"]}}, "theme": "t"}',
+    # Odd spacing kept as is.
+    "copilot": '{ "mcpServers" : { "gh" : { "type" : "local" , "command" : "gh" } } , "k":1 }\n',
+    "lmstudio": '{\n  "mcpServers": {}\n}',
+}
+RULES = {
+    "claude": "# My rules\n\nBe nice.\n",
+    "agy": "No newline at the end",
+    "opencode": "",
+    "copilot": "Line 1\n\n\n",
+}
+
+
+class RoundTripTest(ConnectTestCase):
+    def test_existing_files_are_byte_identical_after_disconnect(self):
+        self.install(*AUTO)
+        originals = {}
+        for agent in AUTO:
+            originals[self.config_rel(agent)] = self.write(self.config_rel(agent), EXISTING[agent])
+            if agent in RULES:
+                self.write(self.rule_rel(agent), RULES[agent])
+        snapshot = {rel: self.read(rel) for rel in self.all_files()}
+        for agent in AUTO:
+            with self.subTest(agent=agent):
+                result = connect.connect(agent, home=self.home)
+                self.assertTrue(result["connected"])
+                self.assertEqual(result["rule"], agent != "lmstudio")
+                self.assertIsNone(result["problem"])
+                json.loads(self.read(self.config_rel(agent)))  # still valid JSON
+        for agent in AUTO:
+            connect.disconnect(agent, home=self.home)
+        for rel, data in snapshot.items():
+            with self.subTest(file=rel):
+                self.assertEqual(self.read(rel), data)
+        for a in connect.detect(home=self.home):
+            self.assertFalse(a["connected"])
+            self.assertFalse(a["rule"])
+
+    def test_missing_files_are_removed_again(self):
+        self.install(*AUTO)
+        before = self.all_files()
+        for agent in AUTO:
+            connect.connect(agent, home=self.home)
+            path = self.p(self.config_rel(agent))
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertFalse(os.path.exists(path + connect.BAK_SUFFIX))
+        self.assertTrue(os.path.exists(self.p(".claude/CLAUDE.md")))
+        for agent in AUTO:
+            connect.disconnect(agent, home=self.home)
+        after = [f for f in self.all_files() if not f.startswith(".local/")]
+        self.assertEqual(after, before)
+
+    def test_unrelated_keys_order_and_rules_are_kept(self):
+        self.install("claude")
+        self.write(".claude.json", EXISTING["claude"])
+        self.write(".claude/CLAUDE.md", RULES["claude"])
+        connect.connect("claude", home=self.home)
+        root = json.loads(self.read(".claude.json"))
+        self.assertEqual(list(root), ["numStartups", "tiny", "big", "name", "mcpServers", "projects"])
+        self.assertEqual(list(root["mcpServers"]), ["cadcraft", "ai-monitor"])
+        self.assertEqual(root["mcpServers"]["cadcraft"], {"type": "stdio", "command": "/c", "args": []})
+        self.assertEqual(root["mcpServers"]["ai-monitor"],
+                         {"type": "stdio", "command": CMD[0], "args": [], "env": {}})
+        text = self.read(".claude.json").decode()
+        self.assertIn('"tiny": 1e-07', text)  # untouched bytes, not re-serialized
+        self.assertIn('    "ai-monitor": {\n      "type": "stdio",', text)  # file's own indent
+        rule = self.read(".claude/CLAUDE.md").decode()
+        self.assertTrue(rule.startswith(RULES["claude"]))
+        self.assertEqual(rule.count(connect.RULE_START), 1)
+
+    def test_entry_shapes(self):
+        self.install(*AUTO)
+        for agent in AUTO:
+            connect.connect(agent, home=self.home)
+        self.assertEqual(self.servers("opencode")["ai-monitor"],
+                         {"type": "local", "command": CMD, "enabled": True})
+        self.assertEqual(self.servers("copilot")["ai-monitor"],
+                         {"type": "local", "command": CMD[0], "args": [], "tools": ["*"]})
+        for agent in ("agy", "gemini", "lmstudio"):
+            self.assertEqual(self.servers(agent)["ai-monitor"], {"command": CMD[0], "args": []})
+
+    def test_connect_twice_changes_nothing(self):
+        self.install("claude")
+        connect.connect("claude", home=self.home)
+        first = (self.read(".claude.json"), self.read(".claude/CLAUDE.md"))
+        connect.connect("claude", home=self.home)
+        self.assertEqual((self.read(".claude.json"), self.read(".claude/CLAUDE.md")), first)
+        self.assertEqual(len(self._journal()), 1)
+
+    def test_without_rule(self):
+        self.install("claude")
+        result = connect.connect("claude", with_rule=False, home=self.home)
+        self.assertTrue(result["connected"])
+        self.assertFalse(result["rule"])
+        self.assertFalse(os.path.exists(self.p(".claude/CLAUDE.md")))
+
+    def test_shared_gemini_rule(self):
+        self.install("agy", "gemini")
+        self.write(".gemini/GEMINI.md", "Gemini notes\n")
+        connect.connect("agy", home=self.home)
+        connect.connect("gemini", home=self.home)
+        text = self.read(".gemini/GEMINI.md").decode()
+        self.assertEqual(text.count(connect.RULE_START), 1)
+        self.assertTrue(self.entry("gemini")["rule"])
+        connect.disconnect("agy", home=self.home)
+        self.assertFalse(self.entry("agy")["connected"])
+        self.assertTrue(self.entry("agy")["rule"])  # Gemini CLI still uses it
+        self.assertTrue(self.entry("gemini")["connected"])
+        connect.disconnect("gemini", home=self.home)
+        self.assertEqual(self.read(".gemini/GEMINI.md"), b"Gemini notes\n")
+
+    def test_older_own_path_is_updated(self):
+        self.install("agy")
+        old = "/somewhere/old/ubruckhaus.ai-monitor/scripts/ai-monitor-mcp"
+        self.write(".gemini/config/mcp_config.json",
+                   json.dumps({"mcpServers": {"ai-monitor": {"command": old, "args": []}}}, indent=2))
+        self.assertTrue(self.entry("agy")["connected"])
+        connect.connect("agy", home=self.home)
+        self.assertEqual(self.servers("agy")["ai-monitor"]["command"], CMD[0])
+        connect.disconnect("agy", home=self.home)
+        self.assertEqual(self.servers("agy"), {})
+
+
+# --------------------------------------------------------------------------
+
+class RefusalTest(ConnectTestCase):
+    def assert_refused(self, agent, pattern):
+        before = {rel: self.read(rel) for rel in self.all_files()}
+        self.assertRegex(self.entry(agent)["problem"] or "", pattern)
+        with self.assertRaisesRegex(ConnectError, pattern):
+            connect.connect(agent, home=self.home)
+        self.assertEqual({rel: self.read(rel) for rel in self.all_files()}, before)
+
+    def test_symlinked_config(self):
+        self.install("lmstudio")
+        target = os.path.join(self.root, "elsewhere.json")
+        with open(target, "w") as fh:
+            fh.write("{}")
+        os.symlink(target, self.p(".lmstudio/mcp.json"))
+        self.assert_refused("lmstudio", "symbolic link")
+        with open(target) as fh:
+            self.assertEqual(fh.read(), "{}")
+
+    def test_symlinked_rule_file_stops_before_any_change(self):
+        self.install("claude")
+        self.write(".claude.json", "{}\n")
+        target = os.path.join(self.root, "rules.md")
+        with open(target, "w") as fh:
+            fh.write("x")
+        os.symlink(target, self.p(".claude/CLAUDE.md"))
+        self.assert_refused("claude", "symbolic link")
+
+    def test_foreign_owner(self):
+        self.install("copilot")
+        self.write(".copilot/mcp-config.json", '{"mcpServers": {}}')
+        with mock.patch.object(connect, "_euid", return_value=os.geteuid() + 1):
+            self.assert_refused("copilot", "another user")
+
+    def test_group_writable(self):
+        self.install("copilot")
+        self.write(".copilot/mcp-config.json", '{"mcpServers": {}}', mode=0o620)
+        self.assert_refused("copilot", "other users")
+
+    def test_oversized(self):
+        self.install("agy", "claude")
+        self.write(".gemini/config/mcp_config.json", '{"a": "' + "x" * connect.MAX_BYTES + '"}')
+        self.assert_refused("agy", "too big")
+        # Claude Code's file may be bigger, up to 8 MiB.
+        self.write(".claude.json", '{"a": "' + "x" * (2 * 1024 * 1024) + '"}')
+        connect.connect("claude", with_rule=False, home=self.home)
+        connect.disconnect("claude", home=self.home)
+        with mock.patch.object(connect, "CLAUDE_MAX_BYTES", 1024):
+            for spec in connect._AGENTS:
+                if spec["id"] == "claude":
+                    with mock.patch.dict(spec, {"max": 1024}):
+                        self.assert_refused("claude", "too big")
+
+    def test_bad_json_and_wrong_types(self):
+        self.install("gemini")
+        for content, pattern in (("{ // comment\n}", "not plain JSON"),
+                                 ("[1, 2]", "JSON object"),
+                                 ('{"mcpServers": []}', "not a JSON object"),
+                                 ('{"mcpServers": {}, "mcpServers": {}}', "more than once"),
+                                 ('{"mcpServers": {"ai-monitor": {"command": "/a"}, '
+                                  '"ai-monitor": {"command": "/b"}}}', "more than once")):
+            with self.subTest(content=content):
+                self.write(".gemini/settings.json", content)
+                self.assert_refused("gemini", pattern)
+
+    def test_foreign_entry(self):
+        self.install("lmstudio")
+        self.write(".lmstudio/mcp.json",
+                   '{"mcpServers": {"ai-monitor": {"command": "/usr/bin/other-tool", "args": ["x"]}}}')
+        self.assert_refused("lmstudio", "different")
+        self.assertFalse(self.entry("lmstudio")["connected"])
+        connect.disconnect("lmstudio", home=self.home)  # never removes a foreign entry
+        self.assertIn("ai-monitor", self.servers("lmstudio"))
+
+    def test_damaged_rule_block(self):
+        self.install("copilot")
+        self.write(".copilot/copilot-instructions.md", "x\n" + connect.RULE_START + "\nno end\n")
+        self.assert_refused("copilot", "damaged")
+
+    def test_opencode_jsonc(self):
+        self.install("opencode")
+        self.write(".config/opencode/opencode.jsonc", "{ // mine\n}")
+        self.assert_refused("opencode", "opencode.jsonc")
+
+
+# --------------------------------------------------------------------------
+
+class BusyAndBackupTest(ConnectTestCase):
+    def test_busy_once_then_retry_succeeds(self):
+        self.install("claude")
+        self.write(".claude.json", '{\n  "a": 1\n}\n')
+        calls = []
+
+        def other_app_writes(path):
+            if path.endswith(".claude.json") and not calls:
+                calls.append(path)
+                with _real_open_write(path) as fh:
+                    fh.write(b'{\n  "a": 2,\n  "b": 3\n}\n')
+
+        with mock.patch.object(connect, "_before_replace", other_app_writes):
+            connect.connect("claude", with_rule=False, home=self.home)
+        root = json.loads(self.read(".claude.json"))
+        self.assertEqual((root["a"], root["b"]), (2, 3))  # the other app's change survived
+        self.assertIn("ai-monitor", root["mcpServers"])
+
+    def test_busy_twice_gives_up(self):
+        self.install("claude")
+        self.write(".claude.json", '{"a": 1}')
+        counter = [0]
+
+        def keeps_writing(path):
+            if path.endswith(".claude.json"):
+                counter[0] += 1
+                with _real_open_write(path) as fh:
+                    fh.write(b'{"a": %d}' % counter[0])
+
+        with mock.patch.object(connect, "_before_replace", keeps_writing):
+            with self.assertRaisesRegex(ConnectError, "is busy, try again"):
+                connect.connect("claude", with_rule=False, home=self.home)
+        self.assertEqual(self.read(".claude.json"), b'{"a": 2}')
+        self.assertEqual([f for f in self.all_files() if "tmp" in f], [])
+        self.assertEqual(self._journal(), [])
+
+    def test_mtime_change_alone_counts_as_busy(self):
+        self.install("lmstudio")
+        path = self.write(".lmstudio/mcp.json", '{"mcpServers": {}}')
+
+        def touch(p):
+            st = os.stat(path)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+        with mock.patch.object(connect, "_before_replace", touch):
+            with self.assertRaisesRegex(ConnectError, "busy"):
+                connect.connect("lmstudio", home=self.home)
+        self.assertEqual(self.read(".lmstudio/mcp.json"), b'{"mcpServers": {}}')
+
+    def test_backup_only_once_and_mode_kept(self):
+        self.install("copilot")
+        path = self.write(".copilot/mcp-config.json", '{"mcpServers": {}}\n', mode=0o644)
+        connect.connect("copilot", with_rule=False, home=self.home)
+        bak = path + connect.BAK_SUFFIX
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(os.stat(bak).st_mode), 0o600)
+        with open(bak, "rb") as fh:
+            self.assertEqual(fh.read(), b'{"mcpServers": {}}\n')
+        connect.disconnect("copilot", home=self.home)
+        self.write(".copilot/mcp-config.json", '{"mcpServers": {}, "changed": true}\n', mode=0o644)
+        connect.connect("copilot", with_rule=False, home=self.home)
+        with open(bak, "rb") as fh:
+            self.assertEqual(fh.read(), b'{"mcpServers": {}}\n')
+
+    def _journal(self):
+        path = self.p(".local/share/ai-monitor/connect-undo.json")
+        if not os.path.exists(path):
+            return []
+        with open(path) as fh:
+            return json.load(fh)["actions"]
+
+
+def _real_open_write(path):
+    fd = _real["open"](path, os.O_WRONLY | os.O_TRUNC)
+    return os.fdopen(fd, "wb")
+
+
+ConnectTestCase._journal = BusyAndBackupTest._journal
+
+
+# --------------------------------------------------------------------------
+
+class UndoTest(ConnectTestCase):
+    def test_undo_order_and_inverse(self):
+        self.install("claude", "agy")
+        self.write(".claude.json", EXISTING["claude"])
+        self.write(".claude/CLAUDE.md", RULES["claude"])
+        snapshot = {rel: self.read(rel) for rel in self.all_files()}
+        self.assertIsNone(connect.undo(home=self.home))
+
+        connect.connect("claude", home=self.home)
+        connect.connect("agy", home=self.home)
+        connect.disconnect("claude", home=self.home)
+        self.assertEqual([a["action"] for a in self._journal()], ["connect", "connect", "disconnect"])
+
+        r = connect.undo(home=self.home)  # reconnects Claude Code
+        self.assertEqual((r["id"], r["undone"], r["connected"], r["rule"]), ("claude", "disconnect", True, True))
+        r = connect.undo(home=self.home)  # disconnects Antigravity
+        self.assertEqual((r["id"], r["undone"], r["connected"], r["rule"]), ("agy", "connect", False, False))
+        r = connect.undo(home=self.home)  # disconnects Claude Code
+        self.assertEqual((r["id"], r["undone"], r["connected"]), ("claude", "connect", False))
+        self.assertIsNone(connect.undo(home=self.home))
+        self.assertEqual(self._journal(), [])
+        left = {rel: self.read(rel) for rel in self.all_files()
+                if not rel.startswith(".local/") and not rel.endswith(connect.BAK_SUFFIX)}
+        self.assertEqual(left, snapshot)
+
+    def test_undo_connect_keeps_rule_it_did_not_add(self):
+        self.install("agy", "gemini")
+        connect.connect("agy", home=self.home)
+        connect.connect("gemini", home=self.home)  # rule already there: not added by this step
+        self.assertEqual(self._journal()[-1], {**self._journal()[-1], "entry": True, "rule": False})
+        connect.undo(home=self.home)
+        self.assertTrue(self.entry("agy")["rule"])
+        self.assertFalse(self.entry("gemini")["connected"])
+
+    def test_journal_is_private_and_capped(self):
+        self.install("lmstudio")
+        for _ in range(13):
+            connect.connect("lmstudio", home=self.home)
+            connect.disconnect("lmstudio", home=self.home)
+        self.assertEqual(len(self._journal()), connect.JOURNAL_LIMIT)
+        data_dir = self.p(".local/share/ai-monitor")
+        self.assertEqual(stat.S_IMODE(os.stat(data_dir).st_mode), 0o700)
+        for name in os.listdir(data_dir):
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(data_dir, name)).st_mode), 0o600)
+
+    def test_symlinked_journal_is_refused(self):
+        self.install("lmstudio")
+        data_dir = self.p(".local/share/ai-monitor")
+        os.makedirs(data_dir, mode=0o700)
+        target = os.path.join(self.root, "j.json")
+        with open(target, "w") as fh:
+            fh.write('{"actions": []}')
+        os.symlink(target, os.path.join(data_dir, "connect-undo.json"))
+        with self.assertRaisesRegex(ConnectError, "symbolic link"):
+            connect.connect("lmstudio", home=self.home)
+        self.assertFalse(os.path.exists(self.p(".lmstudio/mcp.json")))
+
+
+# --------------------------------------------------------------------------
+
+# User-visible text must not promise locality (see docs/RULES-agents.md).
+BANNED = ("stays on this", "local only", "offline", "private")
+
+
+class GuideTest(ConnectTestCase):
+    def test_every_agent_has_a_guide(self):
+        for agent in AUTO + MANUAL:
+            with self.subTest(agent=agent):
+                g = connect.guide(agent, home=self.home)
+                self.assertEqual(set(g), {"title", "steps", "config_snippet", "rule_text"})
+                self.assertTrue(g["title"])
+                self.assertTrue(all(isinstance(s, str) and s for s in g["steps"]))
+                self.assertIn(CMD[0], g["config_snippet"])
+                text = " ".join([g["title"], *g["steps"]]).lower()
+                for word in BANNED:
+                    self.assertNotIn(word, text)
+                if agent == "lmstudio":
+                    self.assertEqual(g["rule_text"], "")
+                else:
+                    self.assertIn(connect.RULE_START, g["rule_text"])
+                    self.assertIn("work_finish", g["rule_text"])
+
+    def test_auto_guides_are_one_sentence_naming_file_entry_and_rule(self):
+        for agent in AUTO:
+            g = connect.guide(agent, home=self.home)
+            a = self.entry(agent)
+            self.assertEqual(len(g["steps"]), 1)
+            self.assertIn(a["config_path"], g["steps"][0])
+            self.assertIn('"ai-monitor"', g["steps"][0])
+            if a["rule_path"]:
+                self.assertIn(a["rule_path"], g["steps"][0])
+            json.loads(g["config_snippet"])
+        self.assertIn("Gemini CLI", connect.guide("agy", home=self.home)["steps"][0])
+
+    def test_manual_snippets(self):
+        codex = connect.guide("codex", home=self.home)
+        parsed = tomllib.loads(codex["config_snippet"])
+        self.assertEqual(parsed["mcp_servers"]["ai-monitor"], {"command": CMD[0], "args": []})
+        self.assertGreaterEqual(len(codex["steps"]), 4)
+        self.assertIn(self.p(".codex/config.toml"), codex["steps"][0])
+        goose = connect.guide("goose", home=self.home)
+        self.assertTrue(goose["config_snippet"].startswith("extensions:\n  ai-monitor:\n"))
+        self.assertIn(f"cmd: {json.dumps(CMD[0])}", goose["config_snippet"])
+        self.assertIn("type: stdio", goose["config_snippet"])
+        self.assertIn(self.p(".config/goose/.goosehints"), " ".join(goose["steps"]))
+        # A pasted Codex snippet + rule are detected as connected.
+        self.install("codex")
+        self.write(".codex/config.toml", codex["config_snippet"])
+        self.write(".codex/AGENTS.md", codex["rule_text"])
+        self.assertTrue(self.entry("codex")["connected"])
+        self.assertTrue(self.entry("codex")["rule"])
+
+
+class ServerCommandTest(unittest.TestCase):
+    def test_launcher(self):
+        self.assertEqual(len(CMD), 1)
+        self.assertTrue(os.path.isabs(CMD[0]))
+        self.assertTrue(CMD[0].endswith(os.path.join("scripts", "ai-monitor-mcp")))
+        self.assertTrue(os.access(CMD[0], os.X_OK))
+
+
+class GuardTest(ConnectTestCase):
+    def test_nothing_outside_the_temporary_home(self):
+        self.install(*AUTO, *MANUAL)
+        for agent in AUTO:
+            connect.connect(agent, home=self.home)
+        connect.detect()
+        for agent in AUTO + MANUAL:
+            connect.guide(agent)
+        for agent in AUTO:
+            connect.disconnect(agent)
+        while connect.undo():
+            pass
+        for a in connect.detect():
+            for key in ("config_path", "rule_path"):
+                if a[key]:
+                    self.assertTrue(os.path.realpath(a[key]).startswith(self.root + os.sep))
+        self.assertEqual(self.violations, [])
+        # The guard itself works.
+        try:
+            os.open("/nonexistent-ai-monitor-guard-check", os.O_RDONLY)
+        except OSError:
+            pass
+        self.assertEqual(len(self.violations), 1)
+        self.violations.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()

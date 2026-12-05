@@ -781,16 +781,20 @@ class PruneTest(StoreTestCase):
         self.assertIsNotNone(s._conn.execute("SELECT value FROM meta WHERE key='last_prune'").fetchone())
 
     def test_retention_values(self):
+        ALL = ["Ancient but open", "Mid", "New", "Old"]
         cases = [
             ({"retention_days": 30}, ["Ancient but open", "New"]),
             ({"retention_days": None}, ["Ancient but open", "Mid", "New", "Old"]),
-            ({}, ["Ancient but open", "Mid", "New"]),
-            ({"retention_days": 0}, ["Ancient but open", "Mid", "New"]),
-            ({"retention_days": "30"}, ["Ancient but open", "Mid", "New"]),
-            ({"retention_days": True}, ["Ancient but open", "Mid", "New"]),
-            ("{broken json", ["Ancient but open", "Mid", "New"]),
-            ("[1, 2]", ["Ancient but open", "Mid", "New"]),
-            ('{"retention_days": null}' + " " * (70 * 1024), ["Ancient but open", "Mid", "New"]),
+            ({}, ["Ancient but open", "Mid", "New"]),  # no key: default 365
+            # Present but unusable: skip pruning, never guess.
+            ({"retention_days": 0}, ALL),
+            ({"retention_days": -5}, ALL),
+            ({"retention_days": "30"}, ALL),
+            ({"retention_days": True}, ALL),
+            ({"retention_days": 1.5}, ALL),
+            ("{broken json", ALL),
+            ("[1, 2]", ALL),
+            ('{"retention_days": 30}' + " " * (70 * 1024), ALL),
         ]
         for i, (config, expected) in enumerate(cases):
             with self.subTest(config=str(config)[:60]):
@@ -800,24 +804,42 @@ class PruneTest(StoreTestCase):
                 s.prune()
                 self.assertEqual(self.remaining(s), expected)
 
-    def test_symlinked_or_foreign_config_is_ignored(self):
+    def test_symlinked_foreign_or_unreadable_config_skips_pruning(self):
         real = os.path.join(self.tmp.name, "real.json")
         with open(real, "w") as fh:
-            json.dump({"retention_days": None}, fh)
+            json.dump({"retention_days": 1}, fh)  # would delete everything if followed
         path = store.config_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         os.symlink(real, path)
+        self.assertIsNone(store._read_config())
         s = self.open(os.path.join(self.tmp.name, "a"))
         self.make_works(s)
-        self.assertEqual(s.prune(), 1)  # default 365, not "forever" through the link
+        self.assertEqual(s.prune(), 0)  # neither the link's value nor the 365-day default
+        self.assertEqual(len(self.remaining(s)), 4)
+        self.assertIsNone(s._conn.execute("SELECT value FROM meta WHERE key='last_prune'").fetchone())
         os.unlink(path)
-        self.write_config({"retention_days": None})
+
+        self.write_config({"retention_days": 30})
         s2 = self.open(os.path.join(self.tmp.name, "b"))
         self.make_works(s2)
-        real_uid = os.geteuid()
-        with mock.patch.object(store, "_euid", return_value=real_uid + 1):
-            self.assertEqual(store._read_config(), {})
-        self.assertEqual(s2.prune(), 0)  # own file again: forever
+        with mock.patch.object(store, "_euid", return_value=os.geteuid() + 1):
+            self.assertIsNone(store._read_config())
+            self.assertEqual(s2.prune(), 0)  # foreign owner: skip
+        self.assertEqual(len(self.remaining(s2)), 4)
+
+        if os.geteuid() != 0:  # root can read a 0000 file
+            os.chmod(path, 0)
+            try:
+                self.assertIsNone(store._read_config())
+                self.assertEqual(s2.prune(), 0)  # unreadable: skip
+            finally:
+                os.chmod(path, 0o600)
+        self.assertEqual(s2.prune(), 2)  # own readable file again: 30 days
+
+    def test_missing_config_folder_means_default(self):
+        self.assertEqual(store._read_config(), {})
+        os.makedirs(os.path.dirname(store.config_path()), exist_ok=True)
+        self.assertEqual(store._read_config(), {})
 
     def test_bounded_batches(self):
         s = self.open()
