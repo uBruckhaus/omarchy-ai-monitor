@@ -1154,5 +1154,24 @@ class ConcurrencyTest(StoreTestCase):
         self.assertEqual(len(a.get(w["id"])["highlights"]), 12)
 
 
+class WalVanishesTest(unittest.TestCase):
+    def test_wal_vanishing_between_lstat_and_open_is_fine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "x.sqlite3-wal")
+            with open(path, "w") as fh:
+                fh.write("")
+            os.chmod(path, 0o644)
+            real_open = os.open
+
+            def vanish(p, *a, **k):
+                if p == path:
+                    os.unlink(path)
+                    raise FileNotFoundError(2, "No such file or directory")
+                return real_open(p, *a, **k)
+
+            with mock.patch.object(store.os, "open", side_effect=vanish):
+                self.assertFalse(store._check_db_file(path, "database file"))
+
+
 if __name__ == "__main__":
     unittest.main()

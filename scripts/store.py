@@ -505,9 +505,15 @@ def _check_db_file(path: str, label: str) -> bool:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
             try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_uid != _euid():
+                    raise StoreError(f"Refusing the {label} {path}: it changed while being checked.")
                 os.fchmod(fd, 0o600)
             finally:
                 os.close(fd)
+        except FileNotFoundError:
+            # Gone between lstat and open (e.g. SQLite checkpoint): nothing to fix.
+            return False
         except OSError as exc:
             raise StoreError(f"Cannot use the {label} {path}: {exc.strerror}.") from None
     return True

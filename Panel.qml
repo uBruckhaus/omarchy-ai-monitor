@@ -197,7 +197,7 @@ Panel {
     if (cmd === "billing") {
       root.billingMessage = res.ok ? root.t("billSaved") : (res.message || "")
       root.billingUrgent = !res.ok
-      billingTimer.restart()
+      if (res.ok) billingTimer.restart(); else billingTimer.stop()
       return
     }
     if (cmd === "clear_all") {
