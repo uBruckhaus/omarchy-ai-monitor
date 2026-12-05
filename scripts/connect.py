@@ -201,26 +201,50 @@ def _entry_kind(value, style: str) -> str:
         if not isinstance(command, str) or not isinstance(args, list):
             return "foreign"
         argv = [command] + args
-    if argv == cmd:
-        return "current"
     head = argv[0]
-    if (len(argv) == 1 and os.path.isabs(head) and os.path.basename(head) == LAUNCHER
-            and os.path.basename(os.path.dirname(head)) == "scripts"):
+    if argv != cmd and not (len(argv) == 1 and os.path.isabs(head) and os.path.basename(head) == LAUNCHER
+                            and os.path.basename(os.path.dirname(head)) == "scripts"):
+        return "foreign"
+    if argv != cmd or _disabled(value, style):
+        # Our launcher at another path, or switched off in OpenCode: Connect rewrites it.
         return "older"
-    return "foreign"
+    return "current"
+
+
+def _disabled(value, style: str) -> bool:
+    """OpenCode keeps an entry with "enabled": false but does not start it."""
+    return style == "opencode" and isinstance(value, dict) and value.get("enabled") is False
 
 
 # --------------------------------------------------------------------------
 # Safe file access
 # --------------------------------------------------------------------------
 
-def _check_dir(path: str, show: str) -> None:
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise ConnectError(f"The folder {show} cannot be used ({exc.strerror}).") from None
+def _within(path: str, bounds) -> bool:
+    return any(path == b or path.startswith(b.rstrip(os.sep) + os.sep) for b in bounds)
+
+
+def _check_dir(path: str, ctx, *, follow: bool = True) -> None:
+    """The folder must be ours and not writable by others.
+
+    A missing folder is created later inside its nearest existing ancestor, so
+    that ancestor is checked instead (the walk stays inside the home and XDG
+    config folders).  follow=False: the folder itself must not be a symlink."""
+    bounds = (ctx.home, ctx.xdg)
+    while True:
+        try:
+            st = os.stat(path) if follow else os.lstat(path)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(path)
+            if path in bounds or parent == path or not _within(parent, bounds):
+                return
+            path = parent
+        except OSError as exc:
+            raise ConnectError(f"The folder {ctx.show(path)} cannot be used ({exc.strerror}).") from None
+    show = ctx.show(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise ConnectError(f"The folder {show} is a symbolic link.")
     if not stat.S_ISDIR(st.st_mode):
         raise ConnectError(f"{show} is not a folder.")
     if st.st_uid != _euid():
@@ -229,10 +253,16 @@ def _check_dir(path: str, show: str) -> None:
         raise ConnectError(f"The folder {show} can be changed by other users.")
 
 
-def _read(path: str, limit: int, ctx) -> tuple:
+def _size_text(limit: int) -> str:
+    if limit >= 1024 * 1024:
+        return f"{limit // (1024 * 1024)} MB"
+    return f"{max(1, limit // 1024)} KB"
+
+
+def _read(path: str, limit: int, ctx, *, follow_dir: bool = True) -> tuple:
     """Bounded read of one of our own plain files: (text, stat) or (None, None) when absent."""
     show = ctx.show(path)
-    _check_dir(os.path.dirname(path), ctx.show(os.path.dirname(path)))
+    _check_dir(os.path.dirname(path), ctx, follow=follow_dir)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -251,7 +281,7 @@ def _read(path: str, limit: int, ctx) -> tuple:
             raise ConnectError(f"{show} belongs to another user.")
         if st.st_mode & 0o022:
             raise ConnectError(f"{show} can be changed by other users.")
-        too_big = ConnectError(f"{show} is too big (more than {limit // (1024 * 1024) or 1} MB).")
+        too_big = ConnectError(f"{show} is too big (more than {_size_text(limit)}).")
         if st.st_size > limit:
             raise too_big
         chunks, size = [], 0
@@ -304,28 +334,44 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
-def _backup_once(path: str, old_text: str) -> None:
-    """<file>.ai-monitor.bak with the original content, created once, never overwritten."""
+def _backup_once(path: str, old_text: str, ctx) -> None:
+    """<file>.ai-monitor.bak with the original content, created once, never overwritten.
+
+    A backup that could not be written completely is removed again, so a
+    truncated one never counts as "already there"."""
+    bak = path + BAK_SUFFIX
     try:
-        fd = os.open(path + BAK_SUFFIX,
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except FileExistsError:
         return
     except OSError as exc:
-        raise ConnectError(f"Cannot write the backup {path + BAK_SUFFIX} ({exc.strerror}).") from None
+        raise ConnectError(f"Cannot write the backup {ctx.show(bak)} ({exc.strerror}).") from None
     try:
         os.fchmod(fd, 0o600)
         data = old_text.encode("utf-8")
         while data:
             data = data[os.write(fd, data):]
         os.fsync(fd)
-    finally:
+    except BaseException as exc:
         os.close(fd)
+        fd = -1
+        try:
+            os.unlink(bak)
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            raise ConnectError(f"Cannot write the backup {ctx.show(bak)} ({exc.strerror}).") from None
+        raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
-def _write(path: str, text: str, st_old, old_text, ctx, *, backup: bool = True, mode=None) -> None:
+def _write(path: str, text: str, st_old, old_text, ctx, *, backup: bool = True, mode=None,
+           follow_dir: bool = True) -> None:
     parent = os.path.dirname(path)
     if st_old is None:
+        _check_dir(parent, ctx, follow=follow_dir)  # or its nearest existing ancestor
         old = os.umask(0o077)
         try:
             os.makedirs(parent, mode=0o700, exist_ok=True)
@@ -333,9 +379,12 @@ def _write(path: str, text: str, st_old, old_text, ctx, *, backup: bool = True, 
             raise ConnectError(f"Cannot create the folder {ctx.show(parent)} ({exc.strerror}).") from None
         finally:
             os.umask(old)
-        _check_dir(parent, ctx.show(parent))
+        _check_dir(parent, ctx, follow=follow_dir)
     if mode is None:
         mode = stat.S_IMODE(st_old.st_mode) if st_old is not None else 0o600
+    if backup and st_old is not None:
+        # Before the re-check, so re-check -> replace stays as short as possible.
+        _backup_once(path, old_text, ctx)
     try:
         fd, tmp = tempfile.mkstemp(dir=parent, prefix="." + os.path.basename(path) + ".",
                                    suffix=".ai-monitor-tmp")
@@ -348,8 +397,6 @@ def _write(path: str, text: str, st_old, old_text, ctx, *, backup: bool = True, 
             fh.flush()
             os.fsync(fh.fileno())
         _recheck(path, st_old)
-        if backup and st_old is not None:
-            _backup_once(path, old_text)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -547,17 +594,28 @@ def _config_problem(spec, ctx, path):
 # --------------------------------------------------------------------------
 
 class _Data:
+    """Undo journal + "what we created" state.
+
+    Created before any agent file is touched: the data folder is prepared and
+    validated (no symlink, a folder of ours, not writable by others) and both
+    files are loaded, so a bad data folder stops a change before it starts."""
+
     def __init__(self, ctx):
         self.ctx = ctx
-        self.dir = ctx.data_dir
+        self.dir = self._prepare(ctx.data_dir)
         self.journal = self._load(JOURNAL_NAME, "actions")
         self.created = self._load(STATE_NAME, "files")
 
+    @staticmethod
+    def _prepare(directory):
+        try:
+            return store._prepare_data_dir(directory)
+        except store.StoreError as exc:
+            raise ConnectError(str(exc)) from None
+
     def _load(self, name, key):
         path = os.path.join(self.dir, name)
-        if not os.path.isdir(self.dir):
-            return [] if key == "actions" else {}
-        text, _st = _read(path, DATA_MAX_BYTES, self.ctx)
+        text, _st = _read(path, DATA_MAX_BYTES, self.ctx, follow_dir=False)
         try:
             value = json.loads(text)[key] if text else None
         except (ValueError, TypeError, KeyError, RecursionError):
@@ -567,16 +625,13 @@ class _Data:
         return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
 
     def _save(self, name, payload):
-        try:
-            directory = store._prepare_data_dir(self.dir)
-        except store.StoreError as exc:
-            raise ConnectError(str(exc)) from None
+        directory = self._prepare(self.dir)
         path = os.path.join(directory, name)
         text = json.dumps(payload, indent=1, ensure_ascii=False) + "\n"
         for _attempt in range(2):
-            _old, st = _read(path, DATA_MAX_BYTES, self.ctx)
+            _old, st = _read(path, DATA_MAX_BYTES, self.ctx, follow_dir=False)
             try:
-                _write(path, text, st, None, self.ctx, backup=False, mode=0o600)
+                _write(path, text, st, None, self.ctx, backup=False, mode=0o600, follow_dir=False)
                 return
             except _Busy:
                 continue
@@ -782,7 +837,7 @@ def _json_state(spec, ctx):
     kind = doc.kind(spec["style"])
     if kind == "foreign":
         return False, _foreign_problem(spec, ctx, path)
-    return kind is not None, None
+    return kind is not None and not _disabled(doc.ours_value, spec["style"]), None
 
 
 def _manual_state(spec, ctx):
@@ -865,32 +920,43 @@ def detect(*, home=None) -> list:
 
 
 def _do(spec, ctx, data, *, add_entry=False, add_rule=False, remove_entry=False, remove_rule=False):
-    """Apply the requested changes; returns (entry_changed, rule_changed)."""
+    """Apply the requested changes; returns (entry_changed, rule_changed, error, warning).
+
+    error: the rule could not be added after the entry was changed.
+    warning: our rule block could not be removed; the entry removal happened anyway,
+    so Disconnect always works even with a broken or symlinked rule file."""
+    if spec["mode"] != "auto":
+        raise ConnectError(f"{spec['label']} is connected by hand; AI Monitor does not change its files.")
     has_rule = spec["rule"] is not None
-    if (add_rule or remove_rule) and has_rule:
-        # Check the rule file first so a broken rule file stops us before any change.
-        _rule_path = ctx.path(spec["rule"])
-        text, _st = _read(_rule_path, MAX_BYTES, ctx)
+    if add_rule and has_rule:
+        # Check the rule file first so a broken rule file stops Connect before any change.
+        rule_path = ctx.path(spec["rule"])
+        text, _st = _read(rule_path, MAX_BYTES, ctx)
         if text is not None:
-            _find_block(text, ctx.show(_rule_path))
+            _find_block(text, ctx.show(rule_path))
     entry_changed = rule_changed = False
+    error = warning = None
     if add_entry:
         entry_changed = _add_entry(spec, ctx, data)
     elif remove_entry:
         entry_changed = _remove_entry(spec, ctx, data)
-    try:
-        if add_rule and has_rule:
+    if add_rule and has_rule:
+        try:
             rule_changed = _add_rule(spec, ctx, data)
-        elif remove_rule and has_rule and not _rule_shared_in_use(spec, ctx):
+        except ConnectError as exc:
+            if not entry_changed:
+                raise
+            error = exc
+    elif remove_rule and has_rule and not _rule_shared_in_use(spec, ctx):
+        try:
             rule_changed = _remove_rule(spec, ctx, data)
-    except ConnectError as exc:
-        if entry_changed:
-            return entry_changed, rule_changed, exc
-        raise
-    return entry_changed, rule_changed, None
+        except ConnectError as exc:
+            warning = (f"The AI Monitor rule block was not removed: {exc} You can delete it by hand "
+                       "(the lines from the AI Monitor start mark to its end mark).")
+    return entry_changed, rule_changed, error, warning
 
 
-def _finish(spec, ctx, data, action, entry_changed, rule_changed, error):
+def _finish(spec, ctx, data, action, entry_changed, rule_changed, error, warning):
     if entry_changed or rule_changed:
         try:
             data.push({"action": action, "agent": spec["id"],
@@ -900,7 +966,10 @@ def _finish(spec, ctx, data, action, entry_changed, rule_changed, error):
     if error is not None:
         part = "the rule could not be added" if action == "connect" else "the rule could not be removed"
         raise ConnectError(f"{spec['label']}: the server entry was changed, but {part}: {error}")
-    return _detect_one(spec, ctx)
+    result = _detect_one(spec, ctx)
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 def connect(agent_id, *, with_rule=True, home=None) -> dict:
@@ -918,7 +987,10 @@ def connect(agent_id, *, with_rule=True, home=None) -> dict:
 
 
 def disconnect(agent_id, *, home=None) -> dict:
-    """Remove our MCP entry and our rule block only; returns the agent's detect() entry."""
+    """Remove our MCP entry and our rule block only; returns the agent's detect() entry.
+
+    When the rule block cannot be removed safely, the entry is still removed and
+    the result carries a readable "warning"."""
     spec = _spec(agent_id)
     ctx = _Ctx(home)
     if spec["mode"] != "auto":
@@ -940,6 +1012,9 @@ def undo(*, home=None):
         except ConnectError:
             data.pop()
             continue
+        if spec["mode"] != "auto":
+            data.pop()  # never written by us: a damaged or hand-edited journal
+            continue
         if last.get("action") == "connect":
             changed = _do(spec, ctx, data, remove_entry=bool(last.get("entry")),
                           remove_rule=bool(last.get("rule")))
@@ -949,11 +1024,14 @@ def undo(*, home=None):
         else:
             data.pop()
             continue
-        if changed[2] is not None:
-            raise ConnectError(f"Undo for {spec['label']} was only partly done: {changed[2]}")
+        _entry_changed, _rule_changed, error, warning = changed
+        if error is not None:
+            raise ConnectError(f"Undo for {spec['label']} was only partly done: {error}")
         data.pop()
         result = _detect_one(spec, ctx)
         result["undone"] = last["action"]
+        if warning:
+            result["warning"] = warning
         return result
     return None
 

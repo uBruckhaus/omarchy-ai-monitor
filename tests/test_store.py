@@ -836,6 +836,22 @@ class PruneTest(StoreTestCase):
                 os.chmod(path, 0o600)
         self.assertEqual(s2.prune(), 2)  # own readable file again: 30 days
 
+    def test_group_or_other_writable_config_skips_pruning(self):
+        # Another account could have written retention_days: 1 into it.
+        for i, mode in enumerate((0o620, 0o602, 0o666)):
+            with self.subTest(mode=oct(mode)):
+                path = self.write_config({"retention_days": 1})
+                os.chmod(path, mode)
+                self.assertIsNone(store._read_config())
+                s = self.open(os.path.join(self.tmp.name, f"w{i}"))
+                self.make_works(s)
+                self.assertEqual(s.prune(), 0)
+                self.assertEqual(len(self.remaining(s)), 4)
+                self.assertIsNone(
+                    s._conn.execute("SELECT value FROM meta WHERE key='last_prune'").fetchone())
+        os.chmod(path, 0o644)  # only readable by others: still trusted
+        self.assertEqual(store._read_config(), {"retention_days": 1})
+
     def test_missing_config_folder_means_default(self):
         self.assertEqual(store._read_config(), {})
         os.makedirs(os.path.dirname(store.config_path()), exist_ok=True)

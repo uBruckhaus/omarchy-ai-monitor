@@ -201,7 +201,22 @@ class MonitorTestBase(unittest.TestCase):
 
 
 class TestMonitorCommandsAndErrors(MonitorTestBase):
+    def _without_connect_module(self):
+        """Make the lazy `import connect` in Monitor._load_connect fail."""
+        missing = object()
+        saved = sys.modules.get("connect", missing)
+        sys.modules["connect"] = None  # import raises ImportError
+
+        def restore():
+            if saved is missing:
+                sys.modules.pop("connect", None)
+            else:
+                sys.modules["connect"] = saved
+
+        self.addCleanup(restore)
+
     def test_empty_db_all_commands_without_connect_and_eof_exit(self):
+        self._without_connect_module()
         mon = monitor.Monitor(
             data_dir=self.data_dir,
             poll_interval=0.5,
@@ -423,6 +438,102 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
             self.assertEqual(harness.wait_exit(timeout=3.0), 0)
         finally:
             harness.stop()
+
+
+class TestMonitorAgents(MonitorTestBase):
+    """Merge follow-ups: real connect.detect() and the agents cache."""
+
+    def test_agents_come_from_connect_detect_under_temp_home(self):
+        import connect  # noqa: PLC0415  (the real module, as the panel uses it)
+
+        bin_dir = os.path.join(self.root, "bin")
+        os.makedirs(bin_dir, mode=0o700)
+        os.makedirs(os.path.join(self.home, ".claude"), mode=0o700)
+        with mock.patch.dict(os.environ, {"PATH": bin_dir}):
+            mon = monitor.Monitor(data_dir=self.data_dir, err_stream=self.err_buf,
+                                  clock=lambda: T0)
+            try:
+                snap = mon.build_snapshot()
+                expected, _trunc = monitor._sanitize_agents(connect.detect())
+            finally:
+                mon.close()
+        self.assertEqual(snap["agents"], expected)
+        self.assertEqual([a["id"] for a in snap["agents"]], list(connect.AGENT_IDS))
+        claude = snap["agents"][0]
+        self.assertEqual((claude["id"], claude["installed"], claude["connected"]),
+                         ("claude", True, False))
+        for a in snap["agents"]:
+            self.assertTrue(a["config_path"].startswith(self.home + os.sep)
+                            or a["config_path"].startswith(self.config_home + os.sep))
+
+    def test_agents_are_cached_and_refreshed_after_commands_or_60_s(self):
+        fake = FakeConnectModule()
+        calls = [0]
+        real_detect = fake.detect
+
+        def counting_detect(*, home=None):
+            calls[0] += 1
+            return real_detect(home=home)
+
+        fake.detect = counting_detect
+        now = [T0]
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=fake,
+                              err_stream=self.err_buf, clock=lambda: now[0])
+        try:
+            mon.build_snapshot()  # start
+            self.assertEqual(calls[0], 1)
+            mon.build_snapshot()  # e.g. a database change
+            now[0] += 59
+            mon.build_snapshot()
+            self.assertEqual(calls[0], 1)
+            now[0] += 2  # 61 s since the last detect
+            mon.build_snapshot()
+            self.assertEqual(calls[0], 2)
+
+            expected = 2
+            for cmd in ({"cmd": "connect", "agent": "claude"},
+                        {"cmd": "disconnect", "agent": "claude"},
+                        {"cmd": "undo"},
+                        {"cmd": "refresh"}):
+                with self.subTest(cmd=cmd["cmd"]):
+                    _res, emit, _quit = mon.handle_command(dict(cmd, id="x"))
+                    self.assertTrue(emit)
+                    snap = mon.build_snapshot()
+                    expected += 1
+                    self.assertEqual(calls[0], expected)
+                    self.assertEqual(snap["agents"][0]["connected"], fake.connected)
+            for cmd in ({"cmd": "guide", "agent": "codex"}, {"cmd": "stats"},
+                        {"cmd": "history"}):
+                mon.handle_command(dict(cmd, id="y"))
+                mon.build_snapshot()
+            self.assertEqual(calls[0], expected)
+            now[0] -= 3600  # clock went back: not trusted as fresh
+            mon.build_snapshot()
+            self.assertEqual(calls[0], expected + 1)
+        finally:
+            mon.close()
+
+    def test_disconnect_warning_is_passed_on(self):
+        fake = FakeConnectModule()
+        real_disconnect = fake.disconnect
+
+        def disconnect(agent_id, *, home=None):
+            entry = real_disconnect(agent_id, home=home)
+            entry["warning"] = "The AI Monitor rule block was not removed: <b>x</b> is a symbolic link."
+            return entry
+
+        fake.disconnect = disconnect
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=fake,
+                              err_stream=self.err_buf, clock=lambda: T0)
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "disconnect", "id": "d", "agent": "claude"})
+            self.assertTrue(res["ok"])
+            self.assertIn("symbolic link", res["warning"])
+            self.assertNotIn("<", res["warning"])
+            res, _e, _q = mon.handle_command({"cmd": "connect", "id": "c", "agent": "claude"})
+            self.assertNotIn("warning", res)
+        finally:
+            mon.close()
 
 
 class TestMonitorDbChangeAndCaps(MonitorTestBase):

@@ -1264,8 +1264,8 @@ def _read_config() -> dict | None:
     """config.json: bounded read, O_NOFOLLOW, own regular file.
 
     {} when it does not exist; None when it exists but cannot be trusted or used
-    (symlink, foreign owner, not a regular file, unreadable, too big, broken JSON,
-    not an object)."""
+    (symlink, foreign owner, group/other-writable, not a regular file, unreadable,
+    too big, broken JSON, not an object)."""
     path = config_path()
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -1276,6 +1276,8 @@ def _read_config() -> dict | None:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != _euid():
+            return None
+        if st.st_mode & 0o022:  # another account could have set retention_days
             return None
         if st.st_size > CONFIG_MAX_BYTES:
             return None

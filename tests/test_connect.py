@@ -5,6 +5,7 @@ into the temporary folder and os.path.expanduser is patched, so the real ~ is
 never read or written.  A guard records every file operation outside it.
 """
 
+import errno
 import json
 import os
 import stat
@@ -569,6 +570,239 @@ class UndoTest(ConnectTestCase):
         with self.assertRaisesRegex(ConnectError, "symbolic link"):
             connect.connect("lmstudio", home=self.home)
         self.assertFalse(os.path.exists(self.p(".lmstudio/mcp.json")))
+
+
+# --------------------------------------------------------------------------
+
+class ReviewFixesTest(ConnectTestCase):
+    """Milestone 3 review (Antigravity); each test failed before its fix."""
+
+    DATA = ".local/share/ai-monitor"
+
+    def _bad_data_dirs(self):
+        data = self.p(self.DATA)
+        other = os.path.join(self.root, "other-data")
+
+        def regular_file():
+            with open(data, "w") as fh:
+                fh.write("x")
+
+        def dangling():
+            os.symlink(os.path.join(self.root, "missing-dir"), data)
+
+        def other_own_dir():
+            os.makedirs(other, mode=0o700, exist_ok=True)
+            os.symlink(other, data)
+
+        return {"regular file": regular_file, "dangling symlink": dangling,
+                "symlink to another folder": other_own_dir}
+
+    def _clear_data(self):
+        data = self.p(self.DATA)
+        if os.path.islink(data) or os.path.isfile(data):
+            os.unlink(data)
+        elif os.path.isdir(data):
+            for name in os.listdir(data):
+                os.unlink(os.path.join(data, name))
+            os.rmdir(data)
+
+    # 1 -------------------------------------------------------------------
+    def test_bad_data_dir_stops_connect_and_disconnect_before_any_change(self):
+        self.install("claude")
+        os.makedirs(self.p(".local/share"), mode=0o700)
+        connected = json.dumps({"mcpServers": {"ai-monitor": {
+            "type": "stdio", "command": CMD[0], "args": [], "env": {}}}}, indent=2) + "\n"
+        for name, make in self._bad_data_dirs().items():
+            for action, content in (("connect", "{}\n"), ("disconnect", connected)):
+                with self.subTest(data_dir=name, action=action):
+                    self._clear_data()
+                    self.write(".claude.json", content)
+                    make()
+                    with self.assertRaises(ConnectError):
+                        getattr(connect, action)("claude", home=self.home)
+                    self.assertEqual(self.read(".claude.json").decode(), content)
+                    self.assertFalse(os.path.exists(self.p(".claude/CLAUDE.md")))
+                    with self.assertRaises(ConnectError):
+                        connect.undo(home=self.home)
+        self.assertEqual(os.listdir(os.path.join(self.root, "other-data")), [])
+
+    # 2 -------------------------------------------------------------------
+    def test_disconnect_removes_entry_even_when_rule_file_is_unusable(self):
+        self.install("claude")
+        self.write(".claude.json", '{\n  "numStartups": 1\n}\n')
+        target = os.path.join(self.root, "rules.md")
+        with open(target, "w") as fh:
+            fh.write("x")
+
+        def symlinked():
+            os.unlink(self.p(".claude/CLAUDE.md"))
+            os.symlink(target, self.p(".claude/CLAUDE.md"))
+
+        def damaged():
+            self.write(".claude/CLAUDE.md", "a\n" + connect.RULE_START + "\n" + connect.RULE_START + "\n")
+
+        def oversized():
+            self.write(".claude/CLAUDE.md", "x" * (connect.MAX_BYTES + 1))
+
+        for name, (spoil, pattern) in {"symlink": (symlinked, "symbolic link"),
+                                       "damaged": (damaged, "damaged"),
+                                       "oversized": (oversized, "too big")}.items():
+            with self.subTest(rule_file=name):
+                connect.connect("claude", home=self.home)
+                spoil()
+                result = connect.disconnect("claude", home=self.home)
+                self.assertFalse(result["connected"])
+                self.assertNotIn("ai-monitor", json.loads(self.read(".claude.json")).get("mcpServers", {}))
+                self.assertRegex(result["warning"], pattern)
+                self.assertIn("~/.claude/CLAUDE.md", result["warning"])
+                self.assertEqual(self._journal()[-1]["entry"], True)
+                self.assertEqual(self._journal()[-1]["rule"], False)
+                os.unlink(self.p(".claude/CLAUDE.md"))
+        with open(target) as fh:
+            self.assertEqual(fh.read(), "x")
+        # Connect still refuses an unusable rule file before any change.
+        self.write(".claude/CLAUDE.md", "a\n" + connect.RULE_START + "\n")
+        before = self.read(".claude.json")
+        with self.assertRaisesRegex(ConnectError, "damaged"):
+            connect.connect("claude", home=self.home)
+        self.assertEqual(self.read(".claude.json"), before)
+
+    def test_disconnect_agy_ignores_shared_rule_file_it_does_not_touch(self):
+        self.install("agy", "gemini")
+        connect.connect("agy", home=self.home)
+        connect.connect("gemini", home=self.home)
+        damaged = "a\n" + connect.RULE_START + "\n"
+        self.write(".gemini/GEMINI.md", damaged)
+        result = connect.disconnect("agy", home=self.home)
+        self.assertFalse(result["connected"])
+        self.assertNotIn("warning", result)
+        self.assertEqual(self.read(".gemini/GEMINI.md").decode(), damaged)
+        self.assertTrue(self.entry("gemini")["connected"])
+
+    def test_clean_disconnect_has_no_warning(self):
+        self.install("claude")
+        connect.connect("claude", home=self.home)
+        self.assertNotIn("warning", connect.disconnect("claude", home=self.home))
+
+    # 3 -------------------------------------------------------------------
+    def test_undo_skips_and_drops_manual_agent_entries(self):
+        self.install("lmstudio", "codex", "goose")
+        self.write(".config/goose/config.yaml", "extensions:\n  other:\n    enabled: true\n")
+        self.write(".config/goose/.goosehints", "hints\n")
+        connect.connect("lmstudio", home=self.home)
+        journal = self.p(self.DATA + "/connect-undo.json")
+        with open(journal) as fh:
+            payload = json.load(fh)
+        payload["actions"] += [
+            {"action": "connect", "agent": "goose", "entry": True, "rule": True},
+            {"action": "disconnect", "agent": "codex", "entry": True, "rule": True},
+        ]
+        with open(journal, "w") as fh:
+            json.dump(payload, fh)
+        before = {rel: self.read(rel) for rel in self.all_files() if not rel.startswith(".local/")}
+        result = connect.undo(home=self.home)
+        self.assertEqual((result["id"], result["undone"]), ("lmstudio", "connect"))
+        self.assertFalse(os.path.exists(self.p(".codex/config.toml")))
+        self.assertFalse(os.path.exists(self.p(".codex/AGENTS.md")))
+        after = {rel: self.read(rel) for rel in self.all_files()
+                 if not rel.startswith(".local/") and rel != ".lmstudio/mcp.json"}
+        before.pop(".lmstudio/mcp.json", None)
+        self.assertEqual(after, before)
+        self.assertEqual(self._journal(), [])
+
+    def test_do_refuses_manual_agents(self):
+        self.install("codex")
+        ctx = connect._Ctx(self.home)
+        data = connect._Data(ctx)
+        for kwargs in ({"add_entry": True}, {"remove_entry": True}, {"add_rule": True},
+                       {"remove_rule": True}):
+            with self.subTest(**kwargs):
+                with self.assertRaises(ConnectError):
+                    connect._do(connect._spec("codex"), ctx, data, **kwargs)
+        self.assertEqual(self.all_files(), [])
+
+    # 4 -------------------------------------------------------------------
+    def test_failed_backup_is_removed_again(self):
+        self.install("copilot")
+        path = self.write(".copilot/mcp-config.json", '{"mcpServers": {}}\n')
+        real_write = os.write
+
+        def full_disk(fd, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch("os.write", full_disk):
+            with self.assertRaises(ConnectError):
+                connect.connect("copilot", with_rule=False, home=self.home)
+        self.assertIs(os.write, real_write)
+        self.assertFalse(os.path.lexists(path + connect.BAK_SUFFIX))
+        self.assertEqual(self.read(".copilot/mcp-config.json"), b'{"mcpServers": {}}\n')
+        self.assertEqual([f for f in self.all_files() if "tmp" in f], [])
+        connect.connect("copilot", with_rule=False, home=self.home)
+        with open(path + connect.BAK_SUFFIX, "rb") as fh:
+            self.assertEqual(fh.read(), b'{"mcpServers": {}}\n')
+
+    def test_backup_is_written_before_the_final_recheck(self):
+        self.install("copilot")
+        path = self.write(".copilot/mcp-config.json", '{"mcpServers": {}}\n')
+        seen = []
+
+        def at_recheck(p):
+            if p == path:
+                seen.append(os.path.exists(path + connect.BAK_SUFFIX))
+
+        with mock.patch.object(connect, "_before_replace", at_recheck):
+            connect.connect("copilot", with_rule=False, home=self.home)
+        self.assertEqual(seen, [True])
+
+    # 5 is in test_store.py (config.json writable by others) ---------------
+
+    # 6 -------------------------------------------------------------------
+    def test_missing_parent_checks_nearest_existing_ancestor(self):
+        self.install("agy")  # ~/.gemini exists, ~/.gemini/config does not
+        os.chmod(self.p(".gemini"), 0o777)
+        try:
+            self.assertRegex(self.entry("agy")["problem"] or "", "other users")
+            with self.assertRaisesRegex(ConnectError, "other users"):
+                connect.connect("agy", with_rule=False, home=self.home)
+            self.assertFalse(os.path.exists(self.p(".gemini/config")))
+        finally:
+            os.chmod(self.p(".gemini"), 0o700)
+        connect.connect("agy", with_rule=False, home=self.home)
+        self.assertTrue(self.entry("agy")["connected"])
+
+    def test_missing_xdg_folder_is_fine(self):
+        exe = os.path.join(self.bin, "opencode")
+        with open(exe, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(exe, 0o700)
+        self.assertFalse(os.path.exists(self.p(".config")))
+        connect.connect("opencode", home=self.home)
+        self.assertTrue(self.entry("opencode")["connected"])
+
+    # 7 -------------------------------------------------------------------
+    def test_opencode_disabled_entry_is_enabled_again(self):
+        self.install("opencode")
+        self.write(".config/opencode/opencode.json", json.dumps(
+            {"mcp": {"ai-monitor": {"type": "local", "command": CMD, "enabled": False}}}, indent=2))
+        a = self.entry("opencode")
+        self.assertFalse(a["connected"])
+        self.assertIsNone(a["problem"])
+        result = connect.connect("opencode", with_rule=False, home=self.home)
+        self.assertTrue(result["connected"])
+        self.assertIs(self.servers("opencode")["ai-monitor"]["enabled"], True)
+        connect.disconnect("opencode", home=self.home)
+        self.assertEqual(self.servers("opencode"), {})
+
+    # 8 -------------------------------------------------------------------
+    def test_small_limits_are_shown_in_kb(self):
+        self.install("lmstudio")
+        os.makedirs(self.p(self.DATA), mode=0o700)
+        self.write(self.DATA + "/connect-undo.json", "x" * (connect.DATA_MAX_BYTES + 1))
+        with self.assertRaisesRegex(ConnectError, r"more than 256 KB\)"):
+            connect.connect("lmstudio", home=self.home)
+        self.assertFalse(os.path.exists(self.p(".lmstudio/mcp.json")))
+        self.write(".lmstudio/mcp.json", "x" * (connect.MAX_BYTES + 1))
+        self.assertRegex(self.entry("lmstudio")["problem"], r"more than 1 MB\)")
 
 
 # --------------------------------------------------------------------------

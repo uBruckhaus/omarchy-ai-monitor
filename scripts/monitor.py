@@ -9,6 +9,7 @@ Protocol:
   stdout:
     {"v":1, "type":"snapshot", "today":..., "stats7":..., "agents":[...], "error":null|str}
     {"v":1, "type":"result", "id":..., "cmd":..., "ok":bool, "message":str, ...}
+    (connect/disconnect/undo results may carry "warning": a step that was skipped)
   stdin (one JSON object per line, <= 64 KiB):
     {"cmd":"refresh", "id":...}
     {"cmd":"history", "id":..., "days":30, "topic":null, "agent":null}
@@ -53,6 +54,11 @@ MAX_SNAPSHOT_BYTES = 256 * 1024
 MAX_RESULT_BYTES = 256 * 1024
 READ_CHUNK = 8192
 DEFAULT_POLL_SECONDS = 2.0
+# connect.detect() reads the agents' files (~/.claude.json can be large): its
+# result is reused for snapshots and refreshed at start, after connect /
+# disconnect / undo / refresh, and otherwise at most once per this interval.
+AGENTS_REFRESH_SECONDS = 60.0
+AGENT_COMMANDS = ("refresh", "connect", "disconnect", "undo")
 
 CONNECT_UNAVAILABLE_MSG = "Agent connection is not available yet."
 
@@ -95,6 +101,7 @@ STR_CAPS = {
     "message": 300,
     "error": 300,
     "problem": 300,
+    "warning": 600,
     "step": 300,
     "snippet": 4000,
     "cmd": 32,
@@ -398,6 +405,14 @@ def _sanitize_agent(entry: dict) -> dict:
     }
 
 
+def _warning(entry) -> dict:
+    """{"warning": text} when connect.py reported a partial result (e.g. a rule
+    block it could not remove), else {}."""
+    text = entry.get("warning") if isinstance(entry, dict) else None
+    text = clean_text(text, STR_CAPS["warning"]) if isinstance(text, str) else ""
+    return {"warning": text} if text else {}
+
+
 def _sanitize_agents(raw_agents) -> tuple[list[dict], bool]:
     if not isinstance(raw_agents, list):
         return [], False
@@ -639,6 +654,8 @@ class Monitor:
         self.store_error: str | None = None
         self._store_ino = None
         self._last_fp = None
+        self._agents_cache = None  # (agents, truncated)
+        self._agents_at = None
 
     def close(self) -> None:
         if self.store is not None:
@@ -681,20 +698,27 @@ class Monitor:
         base = self.data_dir if self.data_dir is not None else store_module.default_data_dir()
         return os.path.join(base, store_module.DB_NAME)
 
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.time()
+
     def _detect_agents(self) -> tuple[list[dict], bool]:
+        now = self._now()
+        if (self._agents_cache is not None and self._agents_at is not None
+                and 0 <= now - self._agents_at < AGENTS_REFRESH_SECONDS):
+            return self._agents_cache
+        result = [], False
         conn = self._load_connect()
-        if conn is None:
-            return [], False
-        try:
-            raw = conn.detect()
-        except Exception as exc:  # noqa: BLE001
-            log_diag(f"connect.detect failed: {type(exc).__name__}: {exc}", self._err)
-            return [], False
-        return _sanitize_agents(raw)
+        if conn is not None:
+            try:
+                result = _sanitize_agents(conn.detect())
+            except Exception as exc:  # noqa: BLE001
+                log_diag(f"connect.detect failed: {type(exc).__name__}: {exc}", self._err)
+        self._agents_cache, self._agents_at = result, now
+        return result
 
     def _fingerprint(self):
         """Database + WAL signature and the local day (a new day changes "today")."""
-        now = self._clock() if self._clock is not None else time.time()
+        now = self._now()
         day = _dt.datetime.fromtimestamp(int(now)).date()
         return db_fingerprint(self._db_path()), day
 
@@ -776,6 +800,8 @@ class Monitor:
             )
         cmd = raw_cmd.strip().lower()
         params = obj
+        if cmd in AGENT_COMMANDS:
+            self._agents_cache = None  # the next snapshot reads the agents' files again
 
         if cmd == "quit":
             return self._result(req_id, "quit", True, "Stopping."), False, True
@@ -889,7 +915,7 @@ class Monitor:
                 return self._result(req_id, cmd, False, "Nothing to undo.")
             return self._result(
                 req_id, cmd, True, "Undid last change.",
-                agent=_sanitize_agent(entry),
+                agent=_sanitize_agent(entry), **_warning(entry),
             )
 
         agent_id = params.get("agent")
@@ -908,7 +934,8 @@ class Monitor:
                 return self._result(req_id, cmd, False, str(exc) or "Could not connect agent.")
             cleaned = _sanitize_agent(entry)
             label = cleaned.get("label") or clean_text(agent_id, STR_CAPS["agent"])
-            return self._result(req_id, cmd, True, f"Connected {label}.", agent=cleaned)
+            return self._result(req_id, cmd, True, f"Connected {label}.", agent=cleaned,
+                                **_warning(entry))
 
         if cmd == "disconnect":
             try:
@@ -918,7 +945,8 @@ class Monitor:
                 return self._result(req_id, cmd, False, str(exc) or "Could not disconnect agent.")
             cleaned = _sanitize_agent(entry)
             label = cleaned.get("label") or clean_text(agent_id, STR_CAPS["agent"])
-            return self._result(req_id, cmd, True, f"Disconnected {label}.", agent=cleaned)
+            return self._result(req_id, cmd, True, f"Disconnected {label}.", agent=cleaned,
+                                **_warning(entry))
 
         # guide
         try:
