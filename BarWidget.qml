@@ -7,16 +7,18 @@ import qs.Commons as Commons
 import qs.Ui as Ui
 import "I18n.js" as I18n
 import "corners.js" as Corners
+import "WindowHub.js" as WindowHub
 
 // Bar icon of AI Monitor: a clipboard with a clock, in the theme's green while an
 // AI agent is working on a task (the house "running" colour). Its tooltip names
-// the work and the agent. A click opens the panel (map, today, history, stats).
+// the work and the agent. A click opens the panel (map, today, history, stats);
+// the panel's "Open in window" button opens the same pages as a normal window.
 //
 // This widget owns the one helper process (scripts/monitor.py) and shares it with
-// the panel: snapshots and command results come in here as JSON lines and are
-// pushed into the panel; the panel sends its commands through send(). Commands
-// are JSON objects on the helper's stdin; nothing the user or an agent wrote is
-// ever put on a command line.
+// the panel and the window: snapshots and command results come in here as JSON
+// lines and are pushed into both; they send their commands through send().
+// Commands are JSON objects on the helper's stdin; nothing the user or an agent
+// wrote is ever put on a command line.
 Ui.BarWidget {
   id: root
   moduleName: "ubruckhaus.ai-monitor"
@@ -98,6 +100,57 @@ Ui.BarWidget {
   function setPanelHeight(h) { root.setPanelGeometry(root.panelWidthSetting, h) }
   function resetPanelGeometry() { root.setPanelGeometry(root.panelWidthDefault, 0) }
 
+  // ------------------------------------------------------------------ window
+  // AI Monitor can also open as a normal window (MonitorWindow.qml, the panel's
+  // "Open in window" button). Its size is saved in this widget's shell.json entry
+  // like the panel's (the default as no key): windowWidth / windowHeight, logical
+  // pixels, 420..4000, default 960 × 760. One window per shell (WindowHub.js):
+  // opening it again brings the open one to the front.
+  readonly property int windowWidthDefault: 960
+  readonly property int windowHeightDefault: 760
+  readonly property int windowSizeMin: 420
+  readonly property int windowSizeMax: 4000
+  function clampWindowSize(value, fallback) {
+    var n = value === null || value === undefined || value === "" ? NaN : Math.round(Number(value))
+    return isFinite(n) ? Math.max(root.windowSizeMin, Math.min(root.windowSizeMax, n)) : fallback
+  }
+  readonly property int windowWidthSetting: root.clampWindowSize(root.setting("windowWidth", root.windowWidthDefault), root.windowWidthDefault)
+  readonly property int windowHeightSetting: root.clampWindowSize(root.setting("windowHeight", root.windowHeightDefault), root.windowHeightDefault)
+  function setWindowSize(width, height) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var w = root.clampWindowSize(width, root.windowWidthDefault)
+    var h = root.clampWindowSize(height, root.windowHeightDefault)
+    if (w === root.windowWidthSetting && h === root.windowHeightSetting) return
+    var next = Object.assign({}, root.settings || {})
+    if (w === root.windowWidthDefault) delete next.windowWidth; else next.windowWidth = w
+    if (h === root.windowHeightDefault) delete next.windowHeight; else next.windowHeight = h
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+
+  readonly property bool windowShown: windowLoader.item ? windowLoader.item.shown === true : false
+  function openWindow() {
+    var other = WindowHub.current()
+    if (other && other !== root) {
+      try { other.raiseWindow() } catch (e) { /* that widget is going away */ }
+      return
+    }
+    if (windowLoader.item && root.windowShown) { root.raiseWindow(); return }
+    WindowHub.claim(root)
+    // A per-load query, like the panel: a plugin reload uses the changed file.
+    windowLoader.setSource(Qt.resolvedUrl("MonitorWindow.qml") + "?load=" + Date.now(), {
+      hostWidget: root,
+      initialWidth: root.windowWidthSetting,
+      initialHeight: root.windowHeightSetting
+    })
+  }
+  function raiseWindow() { if (windowLoader.item) windowLoader.item.raise() }
+  // Called by the window when it was closed (it saved its size first). Dropped a
+  // moment later, outside the window's own signal handler.
+  function windowClosed() {
+    WindowHub.release(root)
+    Qt.callLater(function() { windowLoader.source = "" })
+  }
+
   // The theme's green for the "an agent is working" icon (colors.toml), as in the
   // other plugins of this author.
   property color green: "#66c98b"
@@ -140,7 +193,7 @@ Ui.BarWidget {
     onStarted: {
       ready = true
       root.send({ cmd: "settings" })
-      if (root.opened) root.send({ cmd: "panel", open: true })
+      if (root.viewsOpen) root.send({ cmd: "panel", open: true })
     }
     stdout: SplitParser {
       splitMarker: "\n"
@@ -151,6 +204,7 @@ Ui.BarWidget {
   Timer { id: restart; interval: 5000; onTriggered: helper.running = true }
   Component.onDestruction: {
     root.destroying = true
+    WindowHub.release(root)
     restart.stop()
     helper.running = false
   }
@@ -167,7 +221,9 @@ Ui.BarWidget {
     if (data.type !== "result") return
     if (data.cmd === "settings" && data.settings)
       root.settingsInfo = { retention_days: data.settings.retention_days, problem: data.problem || "" }
+    // To both views: each shows the messages of its own requests (MonitorView).
     if (panelLoader.item && typeof panelLoader.item.handleResult === "function") panelLoader.item.handleResult(data)
+    if (windowLoader.item && typeof windowLoader.item.handleResult === "function") windowLoader.item.handleResult(data)
   }
 
   // Sends one command; returns its request id ("" when the helper is not running).
@@ -198,10 +254,12 @@ Ui.BarWidget {
   function toggle() { if (panelLoader.item) panelLoader.item.toggle() }
   function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
 
-  // The helper reads the agents' settings files only while the panel is open
-  // (opening looks for agents again; one may have been installed meanwhile).
-  // The bar itself needs only the work log.
-  onOpenedChanged: root.send({ cmd: "panel", open: root.opened })
+  // The helper reads the agents' settings files only while the panel or the
+  // window is open (opening looks for agents again; one may have been installed
+  // meanwhile). The bar itself needs only the work log. "Open in window" opens
+  // the window before the panel closes, so this stays true across the hand-over.
+  readonly property bool viewsOpen: root.opened || root.windowShown
+  onViewsOpenChanged: root.send({ cmd: "panel", open: root.viewsOpen })
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -215,6 +273,13 @@ Ui.BarWidget {
     source: Qt.resolvedUrl("Panel.qml") + "?load=" + Date.now()
     visible: false
     onLoaded: { root.injectPanel(); Qt.callLater(root.injectPanel) }
+  }
+
+  // The window (MonitorWindow.qml), loaded by openWindow() and dropped when it
+  // closes. Its root is a plain Item that holds the FloatingWindow.
+  Loader {
+    id: windowLoader
+    visible: false
   }
 
   Ui.WidgetButton {

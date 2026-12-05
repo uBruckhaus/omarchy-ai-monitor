@@ -31,6 +31,10 @@ what it did, a short summary and how long it took. For example
 The bar icon turns green while an agent is working; its tooltip names the task
 and the agent.
 
+**Open in window** (the button left of ⓘ in the panel) shows the same pages as
+a normal window that you can move, tile, maximize, make fullscreen or put on
+another workspace; it opens at its last size, and Esc there only goes back.
+
 ### Getting started in 3 steps
 
 1. Click the bar icon and open the **Map** tab.
@@ -192,6 +196,14 @@ Nothing else is written. Language and corners are kept in the widget's entry
 in the shell settings, which the shell itself writes. The ⓘ page's “More
 plugins” cards open `https://plugins.omarchy.org/…` in your browser only when
 you click one.
+
+**The window** (*Open in window*) is a normal window of the shell (title “AI
+Monitor”). While it is open, AI Monitor reads exactly what it reads while the
+panel is open (the rows marked “while the panel is open” above apply to the
+window too); the only thing it adds is its size, saved as `windowWidth` and
+`windowHeight` in the widget's entry in the shell settings. To bring an open
+window to the front, it looks for its own title in the shell's list of open
+windows.
 
 **Agent settings that Connect, Disconnect and Undo change** (only for the
 agent you act on; read while the panel is open, see above):
