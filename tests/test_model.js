@@ -60,7 +60,9 @@ assert.strictEqual(gBig.nodeD, 54)
 assert.ok(M.mapGeometry(410, 300, 2).hubR === 72, "minimums follow the shell's scale")
 // Wide panel: the map sits in the left pane (56 % of 680..900 px).
 for (const [w, h] of [[340, 300], [410, 300], [560, 380], [860, 585], [860, 900], [600, 1000], [300, 300],
-                      [374, 340], [496, 460], [496, 520], [374, 900]]) {
+                      [374, 340], [496, 460], [496, 520], [374, 900],
+                      // exact left-pane sizes: auto height at 680/790/900 px, a set height (square)
+                      [374, 344], [435, 400], [496, 456], [374, 374], [496, 496]]) {
   const g = M.mapGeometry(w, h, 1)
   const label = 16
   assert.ok(g.ringR > g.hubR + g.nodeD / 2, `ring clear of the hub at ${w}x${h}`)
