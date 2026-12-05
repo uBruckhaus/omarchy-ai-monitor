@@ -2267,18 +2267,18 @@ Panel {
                     width: (chart.width - chart.spacing * 6) / 7
                     spacing: Style.space(2)
                     Item {
-                      width: dayBar.width
+                      width: dayBar ? dayBar.width : 0
                       height: chart.barArea
                       Column {
                         anchors.bottom: parent.bottom
                         anchors.horizontalCenter: parent.horizontalCenter
-                        width: dayBar.width * 0.6
+                        width: dayBar ? dayBar.width * 0.6 : 0
                         Repeater {
                           model: dayBar.modelData.parts.length > 0 ? dayBar.modelData.parts.slice().reverse()
                             : (dayBar.modelData.total > 0 ? [{ seconds: dayBar.modelData.total, color: root.dim }] : [])
                           Rectangle {
                             required property var modelData
-                            width: dayBar.width * 0.6
+                            width: dayBar ? dayBar.width * 0.6 : 0
                             height: chart.week.max > 0 ? Math.max(1, chart.barArea * modelData.seconds / chart.week.max) : 0
                             color: modelData.color
                           }
