@@ -1101,6 +1101,65 @@ Panel {
     }
   }
 
+  // A small summary card (wide Stats): a caption, a value, a detail line.
+  component KpiCard: Rectangle {
+    id: kpi
+    property string label: ""
+    property string value: ""
+    property string detail: ""
+    property color dotColor: "transparent"
+    height: kpiColumn.implicitHeight + Style.space(12)
+    radius: root.corners.radius
+    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035)
+    border.width: 1
+    border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+    Column {
+      id: kpiColumn
+      x: Style.space(10)
+      y: Style.space(6)
+      width: parent.width - Style.space(20)
+      spacing: Style.space(2)
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: kpi.label.toUpperCase()
+        elide: Text.ElideRight
+        color: root.dim
+        font.family: root.font
+        font.pixelSize: Style.font.caption * 0.85
+        font.letterSpacing: 1
+      }
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: (kpi.dotColor.a > 0 ? "● " : "") + kpi.value
+        elide: Text.ElideRight
+        color: root.fg
+        font.family: root.font
+        font.pixelSize: Style.font.body
+        font.bold: true
+        Text {
+          visible: kpi.dotColor.a > 0
+          textFormat: Text.PlainText
+          text: "●"
+          color: kpi.dotColor
+          font.family: root.font
+          font.pixelSize: Style.font.body
+          font.bold: true
+        }
+      }
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: kpi.detail
+        elide: Text.ElideRight
+        color: root.dim
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+      }
+    }
+  }
+
   // A running or paused work with its live clock (Today, and the Map overview).
   component LiveCard: Rectangle {
     id: liveCard
@@ -2865,7 +2924,52 @@ Panel {
                 text: root.t("loading")
               }
 
+              // Wide panel: the period at a glance (tasks and time, top agent, top topic,
+              // most used payment type), from the lists below.
+              Row {
+                id: kpiRow
+                readonly property var topAgent: (root.statsView.by_agent || [])[0] || null
+                readonly property var topTopic: (root.statsView.by_topic || [])[0] || null
+                readonly property var topBilling: (root.statsView.by_billing || []).reduce(function(best, e) {
+                  return !best || (Number(e.active_seconds) || 0) > (Number(best.active_seconds) || 0) ? e : best
+                }, null)
+                readonly property int count: 1 + (kpiRow.topAgent ? 1 : 0) + (kpiRow.topTopic ? 1 : 0) + (kpiRow.topBilling ? 1 : 0)
+                readonly property real cardWidth: Math.max(0, (statsPage.width - kpiRow.spacing * (kpiRow.count - 1)) / kpiRow.count)
+                visible: root.wide && (statsPage.totals.works || 0) > 0
+                spacing: Style.space(8)
+                KpiCard {
+                  width: kpiRow.cardWidth
+                  label: root.statsPeriod === "7d" ? root.t("period7") : (root.statsPeriod === "30d" ? root.t("period30") : root.t("periodAll"))
+                  value: root.tn("worksN", statsPage.totals.works || 0)
+                  detail: root.durationText(statsPage.totals.active_seconds || 0)
+                }
+                KpiCard {
+                  visible: kpiRow.topAgent !== null
+                  width: kpiRow.cardWidth
+                  label: root.t("byAgent")
+                  dotColor: kpiRow.topAgent ? Model.agentColor(kpiRow.topAgent.key) : "transparent"
+                  value: kpiRow.topAgent ? String(kpiRow.topAgent.key || root.t("unknownAgent")) : ""
+                  detail: kpiRow.topAgent ? root.durationText(kpiRow.topAgent.active_seconds) + " · " + Math.round((kpiRow.topAgent.share || 0) * 100) + "%" : ""
+                }
+                KpiCard {
+                  visible: kpiRow.topTopic !== null
+                  width: kpiRow.cardWidth
+                  label: root.t("byTopic")
+                  value: kpiRow.topTopic ? String(kpiRow.topTopic.key || "") : ""
+                  detail: kpiRow.topTopic ? root.durationText(kpiRow.topTopic.active_seconds) + " · " + Math.round((kpiRow.topTopic.share || 0) * 100) + "%" : ""
+                }
+                KpiCard {
+                  visible: kpiRow.topBilling !== null
+                  width: kpiRow.cardWidth
+                  label: root.t("byBilling")
+                  value: kpiRow.topBilling ? root.billingName(kpiRow.topBilling.key)
+                    + (kpiRow.topBilling.plan ? " · " + root.planName(kpiRow.topBilling.plan) : "") : ""
+                  detail: kpiRow.topBilling ? root.durationText(kpiRow.topBilling.active_seconds) : ""
+                }
+              }
+
               Text {
+                visible: !kpiRow.visible
                 width: parent.width
                 textFormat: Text.PlainText
                 text: root.tn("worksN", statsPage.totals.works || 0) + "  ·  " + root.durationText(statsPage.totals.active_seconds || 0)
@@ -2885,34 +2989,50 @@ Panel {
                 text: root.t("statsEmpty")
               }
 
-              PanelSectionHeader {
-                visible: (root.statsView.by_agent || []).length > 0
-                text: root.t("byAgent").toUpperCase(); foreground: root.fg; fontFamily: root.font
-              }
-              Repeater {
-                model: root.statsView.by_agent || []
-                Meter {
-                  required property var modelData
-                  width: statsPage.width
-                  label: modelData.key
-                  value: root.durationText(modelData.active_seconds) + " · " + Math.round((modelData.share || 0) * 100) + "%"
-                  fraction: modelData.share || 0
-                  fill: Model.agentColor(modelData.key)
+              // By agent and by topic: one below the other, side by side when wide.
+              Grid {
+                id: shareGrid
+                readonly property bool hasAgents: (root.statsView.by_agent || []).length > 0
+                readonly property bool hasTopics: (root.statsView.by_topic || []).length > 0
+                readonly property real cellWidth: shareGrid.columns === 2 ? root.halfWidth : statsPage.width
+                visible: shareGrid.hasAgents || shareGrid.hasTopics
+                columns: root.wide && shareGrid.hasAgents && shareGrid.hasTopics ? 2 : 1
+                columnSpacing: root.colGap
+                rowSpacing: Style.space(8)
+                Column {
+                  id: agentShares
+                  visible: shareGrid.hasAgents
+                  width: shareGrid.cellWidth
+                  spacing: Style.space(8)
+                  PanelSectionHeader { text: root.t("byAgent").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+                  Repeater {
+                    model: root.statsView.by_agent || []
+                    Meter {
+                      required property var modelData
+                      width: agentShares ? agentShares.width : 0
+                      label: modelData.key
+                      value: root.durationText(modelData.active_seconds) + " · " + Math.round((modelData.share || 0) * 100) + "%"
+                      fraction: modelData.share || 0
+                      fill: Model.agentColor(modelData.key)
+                    }
+                  }
                 }
-              }
-
-              PanelSectionHeader {
-                visible: (root.statsView.by_topic || []).length > 0
-                text: root.t("byTopic").toUpperCase(); foreground: root.fg; fontFamily: root.font
-              }
-              Repeater {
-                model: root.statsView.by_topic || []
-                Meter {
-                  required property var modelData
-                  width: statsPage.width
-                  label: modelData.key
-                  value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
-                  fraction: modelData.share || 0
+                Column {
+                  id: topicShares
+                  visible: shareGrid.hasTopics
+                  width: shareGrid.cellWidth
+                  spacing: Style.space(8)
+                  PanelSectionHeader { text: root.t("byTopic").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+                  Repeater {
+                    model: root.statsView.by_topic || []
+                    Meter {
+                      required property var modelData
+                      width: topicShares ? topicShares.width : 0
+                      label: modelData.key
+                      value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
+                      fraction: modelData.share || 0
+                    }
+                  }
                 }
               }
 
@@ -2921,14 +3041,21 @@ Panel {
                 visible: (root.statsView.by_billing || []).length > 0
                 text: root.t("byBilling").toUpperCase(); foreground: root.fg; fontFamily: root.font
               }
-              Repeater {
-                model: root.statsView.by_billing || []
-                Body {
-                  required property var modelData
-                  width: statsPage.width
-                  text: root.billingLine(modelData)
-                  color: modelData.key === "unset" ? root.dim : root.fg
-                  font.pixelSize: Style.font.caption
+              Grid {
+                id: billGrid
+                visible: (root.statsView.by_billing || []).length > 0
+                columns: root.wide ? 2 : 1
+                columnSpacing: root.colGap
+                rowSpacing: Style.space(8)
+                Repeater {
+                  model: root.statsView.by_billing || []
+                  Body {
+                    required property var modelData
+                    width: billGrid && billGrid.columns === 2 ? root.halfWidth : (statsPage ? statsPage.width : 0)
+                    text: root.billingLine(modelData)
+                    color: modelData.key === "unset" ? root.dim : root.fg
+                    font.pixelSize: Style.font.caption
+                  }
                 }
               }
               Caption {
@@ -2937,62 +3064,127 @@ Panel {
                 text: root.t("billStatsHint")
               }
 
-              // The last seven days, one stacked bar per day (colour = agent).
-              PanelSectionHeader { text: root.t("last7").toUpperCase(); foreground: root.fg; fontFamily: root.font }
-              Row {
+              // Stacked bars per day (colour = agent): the last seven days; on a wide
+              // panel with 30 days or All picked, the last 30 days, with guide lines.
+              PanelSectionHeader {
+                text: (chart.days === 30 ? root.t("period30") : root.t("last7")).toUpperCase()
+                foreground: root.fg
+                fontFamily: root.font
+              }
+              Item {
                 id: chart
-                readonly property var week: Model.dailyBars(root.stats7.daily, 7)
+                readonly property int days: root.wide && root.statsPeriod !== "7d" && (root.statsView.daily || []).length > 7 ? 30 : 7
+                readonly property var series: Model.dailyBars(chart.days === 30 ? root.statsView.daily : root.stats7.daily, chart.days)
+                readonly property int count: Math.max(1, chart.series.bars.length)
+                // Guide lines with their durations in a left gutter (wide only).
+                readonly property bool guides: root.wide && chart.series.max > 0
+                readonly property real gutter: root.wide ? Style.space(64) : 0
+                // The time of each day above its bar (wide, seven days).
+                readonly property bool valueLabels: root.wide && chart.days === 7
+                readonly property real labelRoom: chart.valueLabels ? Math.round(Style.font.caption * 0.85) + Style.space(6) : 0
                 // Taller on a wider panel, so the bars keep their shape.
-                readonly property real barArea: Math.max(Style.space(60), Math.min(Style.space(140), width * 0.15))
+                readonly property real barArea: root.wide ? (root.tall ? Style.space(170) : Style.space(135))
+                  : Math.max(Style.space(60), Math.min(Style.space(140), width * 0.15))
                 width: parent.width
-                spacing: Style.space(6)
+                height: barsRow.height
+
                 Repeater {
-                  model: chart.week.bars
-                  Column {
-                    id: dayBar
+                  model: chart.guides ? [1, 0.5] : []
+                  Item {
+                    id: guide
                     required property var modelData
-                    width: (chart.width - chart.spacing * 6) / 7
-                    spacing: Style.space(2)
-                    Item {
-                      width: dayBar ? dayBar.width : 0
-                      height: chart.barArea
-                      Column {
-                        anchors.bottom: parent.bottom
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        width: dayBar ? dayBar.width * 0.6 : 0
-                        Repeater {
-                          model: dayBar.modelData.parts.length > 0 ? dayBar.modelData.parts.slice().reverse()
-                            : (dayBar.modelData.total > 0 ? [{ seconds: dayBar.modelData.total, color: root.dim }] : [])
-                          Rectangle {
-                            required property var modelData
-                            width: dayBar ? dayBar.width * 0.6 : 0
-                            height: chart.week.max > 0 ? Math.max(1, chart.barArea * modelData.seconds / chart.week.max) : 0
-                            color: modelData.color
-                          }
-                        }
-                      }
-                      Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
-                      }
-                      MouseArea { id: barMouse; anchors.fill: parent; hoverEnabled: true }
-                      PanelToolTip {
-                        visible: barMouse.containsMouse
-                        text: root.dayTitle(dayBar.modelData.day) + "\n" + root.durationText(dayBar.modelData.total)
-                        fontFamily: root.font
-                      }
+                    y: chart ? chart.labelRoom + chart.barArea * (1 - guide.modelData) : 0
+                    width: chart ? chart.width : 0
+                    Rectangle {
+                      x: chart ? chart.gutter : 0
+                      width: chart ? chart.width - chart.gutter : 0
+                      height: 1
+                      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.1)
                     }
                     Text {
-                      width: parent.width
-                      horizontalAlignment: Text.AlignHCenter
+                      anchors.verticalCenter: parent.top
+                      width: chart ? chart.gutter - Style.space(6) : 0
+                      horizontalAlignment: Text.AlignRight
                       textFormat: Text.PlainText
-                      text: root.weekday(dayBar.modelData.day)
+                      text: chart ? root.durationText(chart.series.max * guide.modelData) : ""
                       elide: Text.ElideRight
                       color: root.dim
                       font.family: root.font
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: Style.font.caption * 0.85
+                    }
+                  }
+                }
+
+                Row {
+                  id: barsRow
+                  x: chart.gutter
+                  width: chart.width - chart.gutter
+                  spacing: chart.days === 30 ? Style.space(3) : Style.space(6)
+                  Repeater {
+                    model: chart.series.bars
+                    Column {
+                      id: dayBar
+                      required property var modelData
+                      required property int index
+                      readonly property real stackHeight: chart && chart.series.max > 0 ? chart.barArea * dayBar.modelData.total / chart.series.max : 0
+                      width: barsRow && chart ? (barsRow.width - barsRow.spacing * (chart.count - 1)) / chart.count : 0
+                      spacing: Style.space(2)
+                      Item {
+                        width: dayBar ? dayBar.width : 0
+                        height: chart ? chart.labelRoom + chart.barArea : 0
+                        Text {
+                          visible: chart !== null && chart.valueLabels && dayBar.modelData.total > 0
+                          y: parent.height - dayBar.stackHeight - implicitHeight - Style.space(2)
+                          width: parent.width
+                          horizontalAlignment: Text.AlignHCenter
+                          textFormat: Text.PlainText
+                          text: root.durationText(dayBar.modelData.total)
+                          elide: Text.ElideRight
+                          color: root.dim
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption * 0.85
+                        }
+                        Column {
+                          anchors.bottom: parent.bottom
+                          anchors.horizontalCenter: parent.horizontalCenter
+                          width: dayBar ? dayBar.width * 0.6 : 0
+                          Repeater {
+                            model: dayBar.modelData.parts.length > 0 ? dayBar.modelData.parts.slice().reverse()
+                              : (dayBar.modelData.total > 0 ? [{ seconds: dayBar.modelData.total, color: root.dim }] : [])
+                            Rectangle {
+                              required property var modelData
+                              width: dayBar ? dayBar.width * 0.6 : 0
+                              height: chart && chart.series.max > 0 ? Math.max(1, chart.barArea * modelData.seconds / chart.series.max) : 0
+                              color: modelData.color
+                            }
+                          }
+                        }
+                        Rectangle {
+                          anchors.bottom: parent.bottom
+                          width: parent.width
+                          height: 1
+                          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
+                        }
+                        MouseArea { id: barMouse; anchors.fill: parent; hoverEnabled: true }
+                        PanelToolTip {
+                          visible: barMouse.containsMouse
+                          text: root.dayTitle(dayBar.modelData.day) + "\n" + root.durationText(dayBar.modelData.total)
+                          fontFamily: root.font
+                        }
+                      }
+                      // Weekdays for seven days; every fifth day's date (ending today) for 30.
+                      Text {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        textFormat: Text.PlainText
+                        text: chart && chart.days === 30
+                          ? ((chart.count - 1 - dayBar.index) % 5 === 0 ? String(Number(String(dayBar.modelData.day).slice(8)) || "") : "")
+                          : root.weekday(dayBar.modelData.day)
+                        elide: Text.ElideRight
+                        color: root.dim
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                      }
                     }
                   }
                 }
