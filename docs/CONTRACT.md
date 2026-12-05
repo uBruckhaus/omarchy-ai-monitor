@@ -48,3 +48,21 @@ The agent name defaults to `clientInfo.name` when the tool call omits it.
 Limits: one line ≤ 512 KiB (longer → JSON-RPC parse error, line discarded without buffering it whole), batch ≤ 32, results capped.
 On stdin EOF: `auto_close_owned(os.getpid(), own starttime)`. On startup: `auto_close_orphans()` + `prune()`.
 stdout carries only protocol; diagnostics to stderr.
+
+## Decisions (store.py, milestone 1)
+- `open_store(data_dir)`: `data_dir` is the final folder (no `ai-monitor` appended). Extra keyword-only test hooks: `clock` (returns epoch seconds), `proc_root` (default `/proc`). An existing data folder that is only group/other-readable is tightened to 0700; a group/other-writable one is refused.
+- Extra public helpers: `read_starttime(pid, proc_root="/proc") -> int | None` (field 22, for the server's own starttime), `sanitize_text`, `sanitize_list`, `redact_secrets`, `default_data_dir()`, `config_path()`, `MIGRATIONS` (version → additive migration function).
+- A database with `user_version` greater than 1 is opened as-is (additive-only promise); it is never downgraded.
+- No SQL CHECK constraints on status/outcome/kind (they would block additive changes); the values are enforced in Python.
+- Returned work dicts: the public columns plus `highlights`/`tags` lists and a live `active_seconds`; `owner_pid`/`owner_starttime` and the `*_json` columns are not returned. The id key is `id`. `get()` adds `notes` (`ts`, `kind`, `text`).
+- `active_seconds` while a work is `active` is the total up to `updated_at`; live value = `active_seconds + (now - updated_at)`. Every write to an active work folds the elapsed time in; pause freezes it; resume restarts counting at the resume time. (The Maprisma app must use the same rule.)
+- Work-id resolution: with `owner_pid`, only that process's open works (active + paused) count; when it has none, there is NO fallback to other agents' works (error lists the open works). Without `owner_pid`: the single open work overall. An explicit `work_id` may be any work; a finished one → StoreError "already finished".
+- `topic` defaults to `General`. Extra caps: agent 80, model 120, client 120, language 35, query 200.
+- Tokens and cost are the work's totals: `update`/`finish` overwrite them (latest report wins). Negative, non-numeric, NaN/inf → StoreError; numeric strings are accepted.
+- Highlights from `update(add_highlights)` are merged without duplicates, keeping the newest 12; tags keep the first 12. `finish(highlights=...)` replaces the list when given.
+- Notes cap: after 50, the oldest non-`start` notes are dropped (the newest and the start note stay). pause/resume/start notes have no text; the finish note's text is the outcome.
+- `log`: `started_at` naive times are local time; a future start (> 60 s) is an error; `ended_at` = start + duration, but never later than now.
+- `list`/`report` window: works still open, or whose `ended_at` (else `updated_at`) lies within `days`. `days` clamps to 1..365, `limit` to 1..100; non-numbers fall back to the defaults. `status` also accepts `completed` (= done) and `open` (active + paused). `topic`/`agent` filters are case-insensitive exact matches.
+- `report`: day keys are local dates of `started_at`; topic/agent groups are ordered by active time. Extra keys: `group_by`, `filters`, `items_truncated`; items (≤100) carry `summary` and `highlights`.
+- Auto-close: owned (EOF) counts active time up to now; orphans count it only up to their last activity (`updated_at`), because the time of death is unknown. A process is alive only if `/proc/<pid>/stat` exists, belongs to our uid, is not a zombie and (when stored) its starttime matches. Works without `owner_pid` (e.g. from `log`) are never auto-closed.
+- `prune`: a config that is missing, unreadable, a symlink, foreign-owned, > 64 KiB, invalid JSON, or has a non-int / < 1 / bool `retention_days` means the default 365 days; `null` keeps forever; values cap at 36500. Only finished works are pruned, at most 10 batches of 500 per call; `meta.last_prune` is recorded.

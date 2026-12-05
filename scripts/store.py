@@ -1,0 +1,1324 @@
+"""AI Monitor work log storage (milestone 1).
+
+One SQLite database (WAL) shared by every AI Monitor process: each agent's MCP
+server, the bar widget helper and, later, a Maprisma desktop app.  This module
+is the only code that writes it.  Every text is cleaned at the write boundary:
+control characters removed, lengths capped and common secrets replaced with
+``[REDACTED]``.
+
+Python 3 standard library only.  No network, no subprocesses, no signals.
+See docs/CONTRACT.md for the binding API and docs/CONTRACT.md "Decisions".
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import functools
+import itertools
+import json
+import math
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+__all__ = [
+    "StoreError",
+    "Store",
+    "open_store",
+    "default_data_dir",
+    "config_path",
+    "read_starttime",
+    "sanitize_text",
+    "sanitize_list",
+    "redact_secrets",
+    "SCHEMA_VERSION",
+]
+
+# --------------------------------------------------------------------------
+# Constants
+# --------------------------------------------------------------------------
+
+SCHEMA_VERSION = 1
+APP_DIR = "ai-monitor"
+DB_NAME = "ai-monitor.sqlite3"
+CONFIG_NAME = "config.json"
+BUSY_TIMEOUT_MS = 5000
+CONFIG_MAX_BYTES = 64 * 1024
+DEFAULT_RETENTION_DAYS = 365
+MAX_RETENTION_DAYS = 36500
+NOTES_PER_WORK = 50
+MAX_DURATION_MINUTES = 1440
+MAX_DAYS = 365
+MAX_LIMIT = 100
+REPORT_ITEMS = 100
+REPORT_GROUPS = 400
+ACTIVE_LIMIT = 100
+ORPHAN_SCAN_LIMIT = 1000
+AUTO_CLOSE_LIMIT = 1000
+PRUNE_BATCH = 500
+PRUNE_MAX_BATCHES = 10
+MAX_TOKENS = 10**13
+MAX_COST_USD = 1_000_000.0
+PID_MAX = 4_194_304
+PROC_STAT_READ = 4096
+DEFAULT_TOPIC = "General"
+
+CAPS = {
+    "title": 160,
+    "topic": 60,
+    "description": 500,
+    "note": 240,
+    "summary": 2000,
+    "highlight": 200,
+    "tag": 40,
+    "agent": 80,
+    "model": 120,
+    "client": 120,
+    "language": 35,
+    "query": 200,
+}
+MAX_HIGHLIGHTS = 12
+MAX_TAGS = 12
+
+STATUSES = ("active", "paused", "done")
+FINISH_OUTCOMES = ("done", "partial", "cancelled")
+OUTCOMES = FINISH_OUTCOMES + ("auto_closed",)
+NOTE_KINDS = ("start", "note", "pause", "resume", "finish", "auto_closed")
+GROUP_BY = ("day", "topic", "agent")
+
+_PUBLIC_COLUMNS = (
+    "id", "title", "topic", "description", "summary", "status", "outcome",
+    "agent", "model", "client", "language", "started_at", "updated_at",
+    "ended_at", "active_seconds", "paused_at", "input_tokens",
+    "output_tokens", "cost_usd",
+)
+_WORK_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
+
+
+class StoreError(Exception):
+    """A user-readable problem, safe to show to the agent."""
+
+
+def _euid() -> int:
+    return os.geteuid()
+
+
+# --------------------------------------------------------------------------
+# Sanitizing
+# --------------------------------------------------------------------------
+
+_SURROGATES = re.compile("[\ud800-\udfff]")
+_NEWLINES = re.compile("\r\n|[\r\x0b\x0c\x85  ]")
+_CONTROL = re.compile(
+    "[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f"
+    "​‎‏‪-‮⁠⁦-⁩﻿￹-￻]"
+)
+_SPACES = re.compile(r"[ \t]+")
+_MANY_NEWLINES = re.compile(r"\n{3,}")
+_REDACTED = "[REDACTED]"
+
+# (name, pattern, replacement); applied in this order.
+SECRET_PATTERNS = (
+    ("pem_private_key", re.compile(
+        r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*?"
+        r"(?:-----END[A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|\Z)", re.S), _REDACTED),
+    ("url_credentials", re.compile(
+        r"\b([A-Za-z][A-Za-z0-9+.\-]{0,20}://)[^\s/@:]*:[^\s/@]+@"),
+        r"\1" + _REDACTED + "@"),
+    ("bearer", re.compile(
+        r"(?i)\b(bearer)\s+(?=[A-Za-z._~+/\-]*[0-9])[A-Za-z0-9._~+/\-]{16,}=*"),
+        r"\1 " + _REDACTED),
+    ("sk_key", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{16,}"), _REDACTED),
+    ("github_token", re.compile(
+        r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+        _REDACTED),
+    ("google_api_key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{30,}"), _REDACTED),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9])xox[a-z]-[A-Za-z0-9\-]{10,}"), _REDACTED),
+    ("aws_access_key", re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])"),
+     _REDACTED),
+    ("huggingface_token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}"), _REDACTED),
+    ("jwt", re.compile(
+        r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
+        _REDACTED),
+    ("keyword_token", re.compile(
+        r"(?i)((?:key|token|secret|passw(?:or)?d|pwd)[A-Za-z0-9_\-]*[\"']?\s*"
+        r"(?:[:=]|\bis\b)?\s*[\"']?)[A-Za-z0-9+/_\-]{32,}={0,2}"),
+        r"\1" + _REDACTED),
+    ("password_assignment", re.compile(
+        r"(?i)\b(passw(?:or)?d|passwd|pwd)(\s*[:=]\s*)(?!\[REDACTED\])[^\s,;]+"),
+        r"\1\2" + _REDACTED),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Replace common secret shapes with [REDACTED]."""
+    for _name, pattern, repl in SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def _coerce_text(value, window: int) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value[:window]  # also turns a str subclass into a plain str
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value[: window * 4]).decode("utf-8", "replace")[:window]
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)[:window]
+    return ""
+
+
+def _sanitize(value, cap: int, multiline: bool) -> str:
+    cap = max(1, int(cap))
+    window = cap * 2 + 8192  # bounded work on huge input; secrets near the cap still match
+    text = _coerce_text(value, window)
+    if not text:
+        return ""
+    text = _SURROGATES.sub("", text)
+    text = _NEWLINES.sub("\n", text)
+    text = text.replace("\t", " ")
+    text = _CONTROL.sub("", text)
+    if multiline:
+        text = "\n".join(_SPACES.sub(" ", line).strip() for line in text.split("\n"))
+        text = _MANY_NEWLINES.sub("\n\n", text)
+    else:
+        text = _SPACES.sub(" ", text.replace("\n", " "))
+    text = redact_secrets(text).strip()
+    if len(text) > cap:
+        text = text[: cap - 1].rstrip() + "…"
+    return text
+
+
+def sanitize_text(value, cap: int, *, multiline: bool = False) -> str:
+    """Clean one text for storage. Never raises; odd input becomes ''."""
+    try:
+        return _sanitize(value, cap, multiline)
+    except Exception:  # noqa: BLE001 - the write boundary must never fail on input
+        return ""
+
+
+def sanitize_list(value, cap: int, max_items: int, *, casefold_dedupe: bool = False) -> list:
+    """Clean a list of short texts: drop empties and duplicates, keep order. Never raises."""
+    try:
+        if isinstance(value, (str, bytes)):
+            items = [value]
+        elif isinstance(value, (list, tuple)):
+            items = itertools.islice(value, max_items * 8 + 32)
+        else:
+            return []
+        out, seen = [], set()
+        for item in items:
+            text = sanitize_text(item, cap)
+            if not text:
+                continue
+            key = text.casefold() if casefold_dedupe else text
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _merge(existing: list, new: list, max_items: int, *, keep: str, casefold: bool) -> list:
+    out, seen = [], set()
+    for text in list(existing) + list(new):
+        key = text.casefold() if casefold else text
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+    if len(out) > max_items:
+        out = out[-max_items:] if keep == "newest" else out[:max_items]
+    return out
+
+
+def _load_list(raw) -> list:
+    """Read a *_json column defensively (another app may have written it)."""
+    if not isinstance(raw, str) or len(raw) > 200_000:
+        return []
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [x for x in data[:50] if isinstance(x, str)]
+
+
+def _dump_list(items: list) -> str:
+    return json.dumps(items, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------
+# Numbers and times
+# --------------------------------------------------------------------------
+
+def _number(name: str, value, *, integer: bool):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise StoreError(f"{name} must be a number.")
+    if isinstance(value, str):
+        try:
+            value = float(value.strip()[:40])
+        except ValueError:
+            raise StoreError(f"{name} must be a number.") from None
+    if not isinstance(value, (int, float)):
+        raise StoreError(f"{name} must be a number.")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise StoreError(f"{name} must be a finite number.")
+    return int(value) if integer else float(value)
+
+
+def _tokens(name: str, value):
+    value = _number(name, value, integer=True)
+    if value is None:
+        return None
+    if value < 0:
+        raise StoreError(f"{name} cannot be negative.")
+    return min(value, MAX_TOKENS)
+
+
+def _cost(value):
+    value = _number("cost_usd", value, integer=False)
+    if value is None:
+        return None
+    if value < 0:
+        raise StoreError("cost_usd cannot be negative.")
+    return round(min(value, MAX_COST_USD), 6)
+
+
+def _duration_seconds(value):
+    value = _number("duration_minutes", value, integer=False)
+    if value is None:
+        return None
+    minutes = min(max(int(round(value)), 0), MAX_DURATION_MINUTES)
+    return minutes * 60
+
+
+def _clamp_int(value, lo: int, hi: int, default: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
+    try:
+        number = float(value) if not isinstance(value, int) else value
+        if isinstance(number, float):
+            if not math.isfinite(number):
+                return default
+            number = int(number)
+    except (ValueError, OverflowError):
+        return default
+    return min(max(number, lo), hi)
+
+
+def _owner_pid(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= PID_MAX:
+        raise StoreError("owner_pid must be a process id.")
+    return value
+
+
+def _owner_starttime(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise StoreError("owner_starttime must be a non-negative whole number.")
+    return value
+
+
+def _iso(ts: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
+
+
+def _parse_iso(text) -> int | None:
+    """UTC ISO-8601 text -> epoch seconds; None when unreadable."""
+    if not isinstance(text, str) or not 10 <= len(text) <= 40:
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(text.strip().replace("z", "Z"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+    try:
+        return int(parsed.timestamp())
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _parse_user_time(text) -> int:
+    """started_at from an agent: ISO-8601; naive times are local time."""
+    if not isinstance(text, str) or not 10 <= len(text.strip()) <= 40:
+        raise StoreError("started_at must be an ISO-8601 time such as 2026-12-05T14:30:00Z.")
+    try:
+        parsed = _dt.datetime.fromisoformat(text.strip())
+    except ValueError:
+        raise StoreError(
+            "started_at must be an ISO-8601 time such as 2026-12-05T14:30:00Z.") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()  # naive -> local time
+    try:
+        return int(parsed.timestamp())
+    except (OverflowError, OSError, ValueError):
+        raise StoreError("started_at is out of range.") from None
+
+
+# --------------------------------------------------------------------------
+# Paths and file checks
+# --------------------------------------------------------------------------
+
+def _xdg(var: str, fallback: str) -> str:
+    value = os.environ.get(var, "")
+    if value and os.path.isabs(value):
+        return value
+    return os.path.join(os.path.expanduser("~"), fallback)
+
+
+def default_data_dir() -> str:
+    return os.path.join(_xdg("XDG_DATA_HOME", ".local/share"), APP_DIR)
+
+
+def config_path() -> str:
+    return os.path.join(_xdg("XDG_CONFIG_HOME", ".config"), APP_DIR, CONFIG_NAME)
+
+
+def _prepare_data_dir(path: str) -> str:
+    path = os.path.abspath(path)
+    old = os.umask(0o077)
+    try:
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise StoreError(f"Cannot create the data folder {path}: {exc.strerror}.") from None
+    finally:
+        os.umask(old)
+    try:
+        lst = os.lstat(path)
+    except OSError as exc:
+        raise StoreError(f"Cannot use the data folder {path}: {exc.strerror}.") from None
+    if stat.S_ISLNK(lst.st_mode):
+        raise StoreError(f"Refusing the data folder {path}: it is a symbolic link.")
+    if not stat.S_ISDIR(lst.st_mode):
+        raise StoreError(f"Refusing the data folder {path}: it is not a folder.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise StoreError(f"Cannot open the data folder {path}: {exc.strerror}.") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise StoreError(f"Refusing the data folder {path}: it is not a folder.")
+        if st.st_uid != _euid():
+            raise StoreError(f"Refusing the data folder {path}: it belongs to another user.")
+        if st.st_mode & 0o022:
+            raise StoreError(
+                f"Refusing the data folder {path}: other users can write to it.")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _check_db_file(path: str, label: str) -> bool:
+    """Validate an existing database-related file; return False if absent."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise StoreError(f"Cannot use the {label} {path}: {exc.strerror}.") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise StoreError(f"Refusing the {label} {path}: it is a symbolic link.")
+    if not stat.S_ISREG(st.st_mode):
+        raise StoreError(f"Refusing the {label} {path}: it is not a regular file.")
+    if st.st_uid != _euid():
+        raise StoreError(f"Refusing the {label} {path}: it belongs to another user.")
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    return True
+
+
+def _prepare_db_files(data_dir: str) -> str:
+    db_path = os.path.join(data_dir, DB_NAME)
+    exists = _check_db_file(db_path, "database")
+    for suffix in ("-wal", "-shm"):
+        _check_db_file(db_path + suffix, "database file")
+    if not exists:
+        old = os.umask(0o077)
+        try:
+            fd = os.open(db_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError as exc:
+            raise StoreError(f"Cannot create the database {db_path}: {exc.strerror}.") from None
+        finally:
+            os.umask(old)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != _euid():
+                raise StoreError(f"Refusing the database {db_path}.")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    return db_path
+
+
+# --------------------------------------------------------------------------
+# /proc
+# --------------------------------------------------------------------------
+
+def _read_proc_stat(pid, proc_root: str = "/proc"):
+    """(state, starttime, uid) of a process, or None. One bounded read, read-only."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not 1 <= pid <= PID_MAX:
+        return None
+    path = os.path.join(proc_root, str(pid), "stat")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        uid = os.fstat(fd).st_uid
+        data = os.read(fd, PROC_STAT_READ)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    end = data.rfind(b")")  # comm may contain spaces and parentheses
+    if end < 0:
+        return None
+    fields = data[end + 1:].split()
+    # fields[0] is field 3 (state); field 22 (starttime) is fields[19].
+    if len(fields) < 20:
+        return None
+    try:
+        state = fields[0].decode("ascii", "replace")
+        starttime = int(fields[19])
+    except ValueError:
+        return None
+    return state, starttime, uid
+
+
+def read_starttime(pid, proc_root: str = "/proc") -> int | None:
+    """Start time (clock ticks since boot, /proc/<pid>/stat field 22) or None."""
+    info = _read_proc_stat(pid, proc_root)
+    return info[1] if info else None
+
+
+# --------------------------------------------------------------------------
+# Schema
+# --------------------------------------------------------------------------
+
+def _migrate_to_1(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS works (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            topic TEXT,
+            description TEXT,
+            summary TEXT,
+            highlights_json TEXT NOT NULL DEFAULT '[]',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL,
+            outcome TEXT,
+            agent TEXT,
+            model TEXT,
+            client TEXT,
+            language TEXT,
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            ended_at TEXT,
+            active_seconds INTEGER NOT NULL DEFAULT 0,
+            paused_at TEXT,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cost_usd REAL,
+            owner_pid INTEGER,
+            owner_starttime INTEGER
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS works_started_at ON works(started_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS works_status ON works(status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS works_ended_at ON works(ended_at)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY,
+            work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+            ts TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            text TEXT
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS notes_work ON notes(work_id, id)")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+
+
+# Additive-only migrations: version -> function bringing the schema to it.
+MIGRATIONS = {1: _migrate_to_1}
+
+
+def _user_version(conn) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _migrate(conn: sqlite3.Connection, target: int = SCHEMA_VERSION) -> None:
+    if _user_version(conn) >= target:
+        return  # newer schemas are additive; this code keeps working on them
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = _user_version(conn)  # re-check under the write lock
+        for step in range(version + 1, target + 1):
+            MIGRATIONS[step](conn)
+            conn.execute(f"PRAGMA user_version = {int(step)}")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+# --------------------------------------------------------------------------
+# Store
+# --------------------------------------------------------------------------
+
+def _guard(method):
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if self._conn is None:
+            raise StoreError("The work log is closed.")
+        try:
+            return method(self, *args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            text = str(exc).lower()
+            if "locked" in text or "busy" in text:
+                raise StoreError("The work log is busy right now; please try again.") from None
+            raise StoreError("The work log could not be read or written.") from None
+        except (sqlite3.ProgrammingError, sqlite3.InterfaceError):
+            raise
+        except sqlite3.DatabaseError:
+            raise StoreError("The work log database is damaged or not a database.") from None
+    return wrapper
+
+
+def _md(text) -> str:
+    """Inline Markdown-safe text (one line, punctuation escaped)."""
+    text = sanitize_text(text, 2000)
+    return re.sub(r"([\\`*_\[\]|<>#])", r"\\\1", text)
+
+
+def _fmt_seconds(seconds) -> str:
+    seconds = int(seconds or 0)
+    if seconds < 60:
+        return "under 1 min" if seconds > 0 else "0 min"
+    minutes = seconds // 60
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes:02d} min" if hours else f"{minutes} min"
+
+
+class Store:
+    """The work log. Create with open_store(); safe to share between threads."""
+
+    def __init__(self, conn: sqlite3.Connection, data_dir: str, db_path: str,
+                 clock=None, proc_root: str = "/proc"):
+        self._conn = conn
+        self.data_dir = data_dir
+        self.db_path = db_path
+        self._clock = clock or time.time
+        self._proc_root = proc_root
+        self._lock = threading.RLock()
+
+    # -- plumbing ----------------------------------------------------------
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _now(self) -> int:
+        return int(self._clock())
+
+    @contextmanager
+    def _tx(self):
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def _read(self, sql: str, params=()):
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def _fix_wal_modes(self) -> None:
+        for suffix in ("-wal", "-shm"):
+            try:
+                _check_db_file(self.db_path + suffix, "database file")
+            except OSError:
+                pass  # vanished between lstat and open
+
+    # -- helpers -----------------------------------------------------------
+
+    def _live_seconds(self, row, now: int) -> int:
+        seconds = int(row["active_seconds"] or 0)
+        if row["status"] == "active":
+            since = _parse_iso(row["updated_at"])
+            if since is not None:
+                seconds += max(0, now - since)
+        return seconds
+
+    def _work_dict(self, row, now: int) -> dict:
+        work = {key: row[key] for key in _PUBLIC_COLUMNS}
+        work["highlights"] = _load_list(row["highlights_json"])
+        work["tags"] = _load_list(row["tags_json"])
+        work["active_seconds"] = self._live_seconds(row, now)
+        return work
+
+    def _row(self, conn, work_id: str):
+        return conn.execute("SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
+
+    def _add_note(self, conn, work_id: str, ts: str, kind: str, text=None) -> None:
+        conn.execute("INSERT INTO notes (work_id, ts, kind, text) VALUES (?, ?, ?, ?)",
+                     (work_id, ts, kind, text))
+        count = conn.execute("SELECT COUNT(*) FROM notes WHERE work_id = ?",
+                             (work_id,)).fetchone()[0]
+        excess = count - NOTES_PER_WORK
+        if excess > 0:
+            conn.execute(
+                "DELETE FROM notes WHERE id IN (SELECT id FROM notes WHERE work_id = ? "
+                "AND kind != 'start' ORDER BY id LIMIT ?)", (work_id, excess))
+
+    def _new_id(self, now: int) -> str:
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now))
+        return f"w-{stamp}-{secrets.token_hex(3)}"
+
+    def _insert_work(self, conn, values: dict) -> str:
+        columns = ", ".join(values)
+        marks = ", ".join("?" for _ in values)
+        for _attempt in range(8):
+            values["id"] = self._new_id(self._now())
+            try:
+                conn.execute(f"INSERT INTO works (id, {columns}) VALUES (?, {marks})",
+                             (values["id"], *[values[k] for k in values if k != "id"]))
+                return values["id"]
+            except sqlite3.IntegrityError:
+                continue
+        raise StoreError("Could not create a new work id; please try again.")
+
+    @staticmethod
+    def _choices(rows) -> str:
+        parts = [f'{r["id"]} "{r["title"]}"' for r in rows[:10]]
+        more = f" and {len(rows) - 10} more" if len(rows) > 10 else ""
+        return "; ".join(parts) + more
+
+    def _resolve(self, conn, work_id, owner_pid):
+        """Row of the work to change; raises StoreError naming the choices."""
+        if work_id is not None:
+            if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
+                raise StoreError("Unknown work id. Use work_list to see the ids.")
+            row = self._row(conn, work_id)
+            if row is None:
+                raise StoreError(f"No work with id {work_id}. Use work_list to see the ids.")
+            return row
+        owner_pid = _owner_pid(owner_pid)
+        open_rows = conn.execute(
+            "SELECT * FROM works WHERE status IN ('active','paused') "
+            "ORDER BY started_at DESC LIMIT 200").fetchall()
+        if owner_pid is not None:
+            mine = [r for r in open_rows if r["owner_pid"] == owner_pid]
+            if len(mine) == 1:
+                return mine[0]
+            if len(mine) > 1:
+                raise StoreError("This connection has more than one open work; pass work_id, "
+                                 "one of: " + self._choices(mine) + ".")
+            if open_rows:
+                raise StoreError("This connection has no open work. Pass work_id to change "
+                                 "another one: " + self._choices(open_rows) + ".")
+            raise StoreError("There is no open work. Start one with work_start first.")
+        if len(open_rows) == 1:
+            return open_rows[0]
+        if not open_rows:
+            raise StoreError("There is no open work. Start one with work_start first.")
+        raise StoreError("More than one work is open; pass work_id, one of: "
+                         + self._choices(open_rows) + ".")
+
+    @staticmethod
+    def _require_open(row) -> None:
+        if row["status"] == "done":
+            raise StoreError(f'Work {row["id"]} "{row["title"]}" is already finished.')
+
+    # -- public API ----------------------------------------------------------
+
+    @_guard
+    def start(self, title, *, topic=None, description=None, agent=None, model=None,
+              client=None, language=None, tags=None, owner_pid=None,
+              owner_starttime=None) -> dict:
+        clean_title = sanitize_text(title, CAPS["title"])
+        if not clean_title:
+            raise StoreError("A title is required: say in plain words what the work is about.")
+        values = {
+            "title": clean_title,
+            "topic": sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC,
+            "description": sanitize_text(description, CAPS["description"], multiline=True) or None,
+            "summary": None,
+            "highlights_json": "[]",
+            "tags_json": _dump_list(sanitize_list(tags, CAPS["tag"], MAX_TAGS,
+                                                  casefold_dedupe=True)[:MAX_TAGS]),
+            "status": "active",
+            "outcome": None,
+            "agent": sanitize_text(agent, CAPS["agent"]) or None,
+            "model": sanitize_text(model, CAPS["model"]) or None,
+            "client": sanitize_text(client, CAPS["client"]) or None,
+            "language": sanitize_text(language, CAPS["language"]) or None,
+            "active_seconds": 0,
+            "owner_pid": _owner_pid(owner_pid),
+            "owner_starttime": _owner_starttime(owner_starttime),
+        }
+        with self._tx() as conn:
+            now = self._now()
+            values["started_at"] = values["updated_at"] = _iso(now)
+            work_id = self._insert_work(conn, values)
+            self._add_note(conn, work_id, _iso(now), "start")
+            row = self._row(conn, work_id)
+        self._fix_wal_modes()
+        return self._work_dict(row, now)
+
+    @_guard
+    def update(self, work_id=None, *, title=None, topic=None, status=None, note=None,
+               add_highlights=None, add_tags=None, input_tokens=None, output_tokens=None,
+               cost_usd=None, owner_pid=None) -> dict:
+        if status is not None and status not in ("active", "paused"):
+            raise StoreError('status must be "active" or "paused"; use work_finish to end a work.')
+        in_tok = _tokens("input_tokens", input_tokens)
+        out_tok = _tokens("output_tokens", output_tokens)
+        cost = _cost(cost_usd)
+        clean_title = sanitize_text(title, CAPS["title"]) if title is not None else ""
+        clean_topic = sanitize_text(topic, CAPS["topic"]) if topic is not None else ""
+        clean_note = sanitize_text(note, CAPS["note"]) if note is not None else ""
+        new_highlights = sanitize_list(add_highlights, CAPS["highlight"], MAX_HIGHLIGHTS)
+        new_tags = sanitize_list(add_tags, CAPS["tag"], MAX_TAGS, casefold_dedupe=True)
+        with self._tx() as conn:
+            now = self._now()
+            ts = _iso(now)
+            row = self._resolve(conn, work_id, owner_pid)
+            self._require_open(row)
+            active_seconds = self._live_seconds(row, now)  # fold elapsed active time
+            sets = {"updated_at": ts, "active_seconds": active_seconds}
+            if clean_title:
+                sets["title"] = clean_title
+            if clean_topic:
+                sets["topic"] = clean_topic
+            if new_highlights:
+                sets["highlights_json"] = _dump_list(_merge(
+                    _load_list(row["highlights_json"]), new_highlights, MAX_HIGHLIGHTS,
+                    keep="newest", casefold=False))
+            if new_tags:
+                sets["tags_json"] = _dump_list(_merge(
+                    _load_list(row["tags_json"]), new_tags, MAX_TAGS,
+                    keep="oldest", casefold=True))
+            if in_tok is not None:
+                sets["input_tokens"] = in_tok
+            if out_tok is not None:
+                sets["output_tokens"] = out_tok
+            if cost is not None:
+                sets["cost_usd"] = cost
+            status_note = None
+            if status == "paused" and row["status"] == "active":
+                sets.update(status="paused", paused_at=ts)
+                status_note = "pause"
+            elif status == "active" and row["status"] == "paused":
+                sets.update(status="active", paused_at=None)
+                status_note = "resume"
+            assignments = ", ".join(f"{key} = ?" for key in sets)
+            conn.execute(f"UPDATE works SET {assignments} WHERE id = ?",
+                         (*sets.values(), row["id"]))
+            if status_note:
+                self._add_note(conn, row["id"], ts, status_note)
+            if clean_note:
+                self._add_note(conn, row["id"], ts, "note", clean_note)
+            row = self._row(conn, row["id"])
+        return self._work_dict(row, now)
+
+    @_guard
+    def finish(self, work_id=None, *, summary, highlights=None, outcome="done",
+               duration_minutes=None, input_tokens=None, output_tokens=None, cost_usd=None,
+               owner_pid=None) -> dict:
+        clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
+        if not clean_summary:
+            raise StoreError("A summary is required: one to three plain sentences about "
+                             "what was done.")
+        outcome = "done" if outcome is None else outcome
+        if outcome not in FINISH_OUTCOMES:
+            raise StoreError('outcome must be "done", "partial" or "cancelled".')
+        override = _duration_seconds(duration_minutes)
+        in_tok = _tokens("input_tokens", input_tokens)
+        out_tok = _tokens("output_tokens", output_tokens)
+        cost = _cost(cost_usd)
+        new_highlights = (sanitize_list(highlights, CAPS["highlight"], MAX_HIGHLIGHTS)
+                          if highlights is not None else None)
+        with self._tx() as conn:
+            now = self._now()
+            ts = _iso(now)
+            row = self._resolve(conn, work_id, owner_pid)
+            self._require_open(row)
+            sets = {
+                "summary": clean_summary,
+                "status": "done",
+                "outcome": outcome,
+                "ended_at": ts,
+                "updated_at": ts,
+                "paused_at": None,
+                "active_seconds": override if override is not None
+                else self._live_seconds(row, now),
+            }
+            if new_highlights:
+                sets["highlights_json"] = _dump_list(new_highlights[:MAX_HIGHLIGHTS])
+            if in_tok is not None:
+                sets["input_tokens"] = in_tok
+            if out_tok is not None:
+                sets["output_tokens"] = out_tok
+            if cost is not None:
+                sets["cost_usd"] = cost
+            assignments = ", ".join(f"{key} = ?" for key in sets)
+            conn.execute(f"UPDATE works SET {assignments} WHERE id = ?",
+                         (*sets.values(), row["id"]))
+            self._add_note(conn, row["id"], ts, "finish", outcome)
+            row = self._row(conn, row["id"])
+        return self._work_dict(row, now)
+
+    @_guard
+    def log(self, title, summary, *, topic=None, highlights=None, outcome="done", agent=None,
+            model=None, client=None, started_at=None, duration_minutes=5, tags=None,
+            input_tokens=None, output_tokens=None, cost_usd=None) -> dict:
+        clean_title = sanitize_text(title, CAPS["title"])
+        if not clean_title:
+            raise StoreError("A title is required: say in plain words what the work was about.")
+        clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
+        if not clean_summary:
+            raise StoreError("A summary is required: one to three plain sentences about "
+                             "what was done.")
+        outcome = "done" if outcome is None else outcome
+        if outcome not in FINISH_OUTCOMES:
+            raise StoreError('outcome must be "done", "partial" or "cancelled".')
+        duration = _duration_seconds(5 if duration_minutes is None else duration_minutes)
+        now = self._now()
+        if started_at is not None:
+            start_ts = _parse_user_time(started_at)
+            if start_ts > now + 60:
+                raise StoreError("started_at lies in the future.")
+            start_ts = min(start_ts, now)
+            end_ts = min(start_ts + duration, now)
+        else:
+            end_ts = now
+            start_ts = now - duration
+        values = {
+            "title": clean_title,
+            "topic": sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC,
+            "description": None,
+            "summary": clean_summary,
+            "highlights_json": _dump_list(
+                sanitize_list(highlights, CAPS["highlight"], MAX_HIGHLIGHTS)[:MAX_HIGHLIGHTS]),
+            "tags_json": _dump_list(
+                sanitize_list(tags, CAPS["tag"], MAX_TAGS, casefold_dedupe=True)[:MAX_TAGS]),
+            "status": "done",
+            "outcome": outcome,
+            "agent": sanitize_text(agent, CAPS["agent"]) or None,
+            "model": sanitize_text(model, CAPS["model"]) or None,
+            "client": sanitize_text(client, CAPS["client"]) or None,
+            "language": None,
+            "started_at": _iso(start_ts),
+            "updated_at": _iso(now),
+            "ended_at": _iso(end_ts),
+            "active_seconds": duration,
+            "paused_at": None,
+            "input_tokens": _tokens("input_tokens", input_tokens),
+            "output_tokens": _tokens("output_tokens", output_tokens),
+            "cost_usd": _cost(cost_usd),
+            "owner_pid": None,
+            "owner_starttime": None,
+        }
+        with self._tx() as conn:
+            work_id = self._insert_work(conn, values)
+            self._add_note(conn, work_id, _iso(start_ts), "start")
+            self._add_note(conn, work_id, _iso(end_ts), "finish", outcome)
+            row = self._row(conn, work_id)
+        self._fix_wal_modes()
+        return self._work_dict(row, now)
+
+    @_guard
+    def get(self, work_id) -> dict | None:
+        if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
+            return None
+        with self._lock:
+            now = self._now()
+            row = self._row(self._conn, work_id)
+            if row is None:
+                return None
+            notes = self._conn.execute(
+                "SELECT ts, kind, text FROM notes WHERE work_id = ? ORDER BY id LIMIT ?",
+                (work_id, NOTES_PER_WORK)).fetchall()
+        work = self._work_dict(row, now)
+        work["notes"] = [{"ts": n["ts"], "kind": n["kind"], "text": n["text"]} for n in notes]
+        return work
+
+    def _window(self, days, topic, agent, now: int):
+        days = _clamp_int(days, 1, MAX_DAYS, 7)
+        cutoff = now - days * 86400
+        where = ["(status IN ('active','paused') OR COALESCE(ended_at, updated_at) >= :cutoff)"]
+        params = {"cutoff": _iso(cutoff), "now": now}
+        clean_topic = sanitize_text(topic, CAPS["topic"]) if topic is not None else ""
+        if clean_topic:
+            where.append("COALESCE(NULLIF(topic,''), :default_topic) = :topic COLLATE NOCASE")
+            params.update(topic=clean_topic, default_topic=DEFAULT_TOPIC)
+        clean_agent = sanitize_text(agent, CAPS["agent"]) if agent is not None else ""
+        if clean_agent:
+            where.append("agent = :agent COLLATE NOCASE")
+            params["agent"] = clean_agent
+        return days, cutoff, where, params
+
+    @_guard
+    def list(self, *, days=7, topic=None, agent=None, status="all", query=None,
+             limit=20) -> list:
+        status_map = {"all": None, "active": ("active",), "paused": ("paused",),
+                      "done": ("done",), "completed": ("done",), "open": ("active", "paused")}
+        key = "all" if status is None else status
+        if not isinstance(key, str) or key not in status_map:
+            raise StoreError('status must be "active", "paused", "done" or "all".')
+        limit = _clamp_int(limit, 1, MAX_LIMIT, 20)
+        now = self._now()
+        _days, _cutoff, where, params = self._window(days, topic, agent, now)
+        if status_map[key]:
+            marks = ", ".join(f":st{i}" for i in range(len(status_map[key])))
+            where.append(f"status IN ({marks})")
+            params.update({f"st{i}": s for i, s in enumerate(status_map[key])})
+        clean_query = sanitize_text(query, CAPS["query"]) if query is not None else ""
+        if clean_query:
+            escaped = (clean_query.replace("\\", "\\\\").replace("%", "\\%")
+                       .replace("_", "\\_"))
+            params["q"] = f"%{escaped}%"
+            where.append("(" + " OR ".join(
+                f"COALESCE({col},'') LIKE :q ESCAPE '\\'"
+                for col in ("title", "topic", "summary", "highlights_json")) + ")")
+        params["limit"] = limit
+        sql = ("SELECT * FROM works WHERE " + " AND ".join(where)
+               + " ORDER BY started_at DESC, id DESC LIMIT :limit")
+        rows = self._read(sql, params)
+        return [self._work_dict(r, now) for r in rows]
+
+    @_guard
+    def active(self) -> list:
+        now = self._now()
+        rows = self._read("SELECT * FROM works WHERE status IN ('active','paused') "
+                          "ORDER BY started_at DESC LIMIT ?", (ACTIVE_LIMIT,))
+        return [self._work_dict(r, now) for r in rows]
+
+    @_guard
+    def report(self, *, days=7, group_by="day", topic=None, agent=None) -> dict:
+        group_by = "day" if group_by is None else group_by
+        if group_by not in GROUP_BY:
+            raise StoreError('group_by must be "day", "topic" or "agent".')
+        now = self._now()
+        days, cutoff, where, params = self._window(days, topic, agent, now)
+        params["default_topic"] = DEFAULT_TOPIC
+        live = ("(CASE WHEN status = 'active' THEN active_seconds + MAX(0, :now - "
+                "COALESCE(CAST(strftime('%s', updated_at) AS INTEGER), :now)) "
+                "ELSE active_seconds END)")
+        key_expr = {
+            "day": "COALESCE(date(started_at, 'localtime'), '?')",
+            "topic": "COALESCE(NULLIF(topic, ''), :default_topic)",
+            "agent": "COALESCE(NULLIF(agent, ''), 'unknown')",
+        }[group_by]
+        order = {"day": "k DESC", "topic": "secs DESC, k", "agent": "secs DESC, k"}[group_by]
+        cond = " AND ".join(where)
+        aggregates = (f"COUNT(*) AS n, SUM({live}) AS secs, SUM(input_tokens) AS itok, "
+                      "SUM(output_tokens) AS otok, SUM(cost_usd) AS cost")
+        total = self._read(f"SELECT {aggregates} FROM works WHERE {cond}", params)[0]
+        groups = self._read(
+            f"SELECT {key_expr} AS k, {aggregates} FROM works WHERE {cond} "
+            f"GROUP BY k ORDER BY {order} LIMIT {REPORT_GROUPS}", params)
+        items = self._read(
+            f"SELECT *, {live} AS live_secs FROM works WHERE {cond} "
+            f"ORDER BY started_at DESC, id DESC LIMIT {REPORT_ITEMS + 1}", params)
+
+        def money(value):
+            return None if value is None else round(float(value), 6)
+
+        def numbers(r):
+            return {"works": int(r["n"] or 0), "active_seconds": int(r["secs"] or 0),
+                    "input_tokens": r["itok"], "output_tokens": r["otok"],
+                    "cost_usd": money(r["cost"])}
+
+        return {
+            "period": {"from": _iso(cutoff), "to": _iso(now), "days": days},
+            "group_by": group_by,
+            "filters": {"topic": params.get("topic"), "agent": params.get("agent")},
+            "totals": numbers(total),
+            "groups": [{"key": g["k"], **numbers(g)} for g in groups],
+            "items": [{
+                "id": r["id"], "title": r["title"], "topic": r["topic"], "agent": r["agent"],
+                "status": r["status"], "outcome": r["outcome"], "started_at": r["started_at"],
+                "ended_at": r["ended_at"], "active_seconds": int(r["live_secs"] or 0),
+                "summary": r["summary"], "highlights": _load_list(r["highlights_json"]),
+            } for r in items[:REPORT_ITEMS]],
+            "items_truncated": len(items) > REPORT_ITEMS,
+        }
+
+    def report_markdown(self, report: dict, language: str = "en") -> str:
+        """Plain readable Markdown for a report() result (English in v1)."""
+        report = report if isinstance(report, dict) else {}
+        period = report.get("period") if isinstance(report.get("period"), dict) else {}
+        totals = report.get("totals") if isinstance(report.get("totals"), dict) else {}
+        group_by = report.get("group_by") if report.get("group_by") in GROUP_BY else "day"
+        lines = ["# AI work report", ""]
+        start = _md(str(period.get("from", ""))[:10])
+        end = _md(str(period.get("to", ""))[:10])
+        lines.append(f"Period: {start} to {end} ({_clamp_int(period.get('days'), 0, 36500, 0)} days)")
+        lines.append("")
+        lines.append(f"- Works: {_clamp_int(totals.get('works'), 0, 10**9, 0)}")
+        lines.append(f"- Active time: {_fmt_seconds(_clamp_int(totals.get('active_seconds'), 0, 10**12, 0))}")
+        itok, otok = totals.get("input_tokens"), totals.get("output_tokens")
+        if itok is not None or otok is not None:
+            lines.append(f"- Tokens: {_clamp_int(itok, 0, 10**15, 0):,} in, "
+                         f"{_clamp_int(otok, 0, 10**15, 0):,} out")
+        cost = totals.get("cost_usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost):
+            lines.append(f"- Cost: ${cost:,.2f}")
+        groups = report.get("groups") if isinstance(report.get("groups"), list) else []
+        if groups:
+            title = {"day": "By day", "topic": "By topic", "agent": "By agent"}[group_by]
+            column = {"day": "Day", "topic": "Topic", "agent": "Agent"}[group_by]
+            lines += ["", f"## {title}", "", f"| {column} | Works | Active time |",
+                      "| --- | ---: | ---: |"]
+            for group in groups[:REPORT_GROUPS]:
+                if not isinstance(group, dict):
+                    continue
+                lines.append(f"| {_md(group.get('key'))} | "
+                             f"{_clamp_int(group.get('works'), 0, 10**9, 0)} | "
+                             f"{_fmt_seconds(_clamp_int(group.get('active_seconds'), 0, 10**12, 0))} |")
+        items = report.get("items") if isinstance(report.get("items"), list) else []
+        lines += ["", "## Works", ""]
+        if not items:
+            lines.append("No work was logged in this period.")
+        for item in items[:REPORT_ITEMS]:
+            if not isinstance(item, dict):
+                continue
+            meta = [x for x in (_md(item.get("topic")), _md(item.get("agent"))) if x]
+            state = item.get("outcome") or item.get("status") or ""
+            head = f"- **{_md(item.get('title'))}**"
+            if meta:
+                head += f" ({', '.join(meta)})"
+            head += f": {_fmt_seconds(_clamp_int(item.get('active_seconds'), 0, 10**12, 0))}"
+            if state:
+                head += f", {_md(str(state).replace('_', ' '))}"
+            lines.append(head)
+            if item.get("summary"):
+                lines.append(f"  {_md(item.get('summary'))}")
+            highlights = item.get("highlights") if isinstance(item.get("highlights"), list) else []
+            for highlight in highlights[:MAX_HIGHLIGHTS]:
+                lines.append(f"  - {_md(highlight)}")
+        if report.get("items_truncated"):
+            lines += ["", f"Only the latest {REPORT_ITEMS} works are listed."]
+        return "\n".join(lines) + "\n"
+
+    # -- closing and pruning -------------------------------------------------
+
+    def _auto_close(self, conn, row, now: int, fold_to_now: bool) -> None:
+        ts = _iso(now)
+        # Owned (EOF): the connection ended now. Orphan: time of death unknown, so
+        # active time counts only up to the last recorded activity (updated_at).
+        seconds = (self._live_seconds(row, now) if fold_to_now
+                   else int(row["active_seconds"] or 0))
+        highlights = _load_list(row["highlights_json"])
+        summary = row["title"] or ""
+        if highlights:
+            summary += ". Highlights: " + "; ".join(highlights)
+        summary = sanitize_text(summary, CAPS["summary"], multiline=True)
+        conn.execute(
+            "UPDATE works SET status = 'done', outcome = 'auto_closed', summary = ?, "
+            "ended_at = ?, updated_at = ?, paused_at = NULL, active_seconds = ? WHERE id = ?",
+            (summary, ts, ts, seconds, row["id"]))
+        self._add_note(conn, row["id"], ts, "auto_closed",
+                       "Closed automatically because the agent's connection ended.")
+
+    @_guard
+    def auto_close_owned(self, owner_pid, owner_starttime) -> int:
+        """Close open works opened by this server process (on stdin EOF)."""
+        owner_pid = _owner_pid(owner_pid)
+        owner_starttime = _owner_starttime(owner_starttime)
+        if owner_pid is None:
+            return 0
+        with self._tx() as conn:
+            now = self._now()
+            rows = conn.execute(
+                "SELECT * FROM works WHERE status IN ('active','paused') AND owner_pid = ? "
+                "AND owner_starttime IS ? LIMIT ?",
+                (owner_pid, owner_starttime, AUTO_CLOSE_LIMIT)).fetchall()
+            for row in rows:
+                self._auto_close(conn, row, now, fold_to_now=True)
+        return len(rows)
+
+    def _owner_alive(self, pid, starttime) -> bool:
+        info = _read_proc_stat(pid, self._proc_root)
+        if info is None:
+            return False
+        state, proc_start, uid = info
+        if uid != _euid() or state in ("Z", "X", "x"):
+            return False
+        return starttime is None or proc_start == starttime
+
+    @_guard
+    def auto_close_orphans(self) -> int:
+        """Close open works whose owner process is gone. Reads /proc only; never signals."""
+        rows = self._read(
+            "SELECT id, owner_pid, owner_starttime FROM works WHERE status IN "
+            "('active','paused') AND owner_pid IS NOT NULL LIMIT ?", (ORPHAN_SCAN_LIMIT,))
+        alive = {}
+        dead = []
+        for row in rows:
+            owner = (row["owner_pid"], row["owner_starttime"])
+            if owner not in alive:
+                alive[owner] = self._owner_alive(*owner)
+            if not alive[owner]:
+                dead.append(row["id"])
+        closed = 0
+        if not dead:
+            return 0
+        with self._tx() as conn:
+            now = self._now()
+            for work_id in dead:
+                row = self._row(conn, work_id)
+                if row is None or row["status"] == "done":
+                    continue  # finished meanwhile
+                self._auto_close(conn, row, now, fold_to_now=False)
+                closed += 1
+        return closed
+
+    def _retention_days(self):
+        """Configured retention in days; None = keep forever."""
+        config = _read_config()
+        if "retention_days" not in config:
+            return DEFAULT_RETENTION_DAYS
+        value = config["retention_days"]
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            return DEFAULT_RETENTION_DAYS
+        return min(value, MAX_RETENTION_DAYS)
+
+    @_guard
+    def prune(self) -> int:
+        """Delete finished works older than the retention. Bounded batches."""
+        days = self._retention_days()
+        if days is None:
+            return 0
+        now = self._now()
+        cutoff = _iso(now - days * 86400)
+        total = 0
+        for _batch in range(PRUNE_MAX_BATCHES):
+            with self._tx() as conn:
+                deleted = conn.execute(
+                    "DELETE FROM works WHERE id IN (SELECT id FROM works WHERE status = 'done' "
+                    "AND COALESCE(ended_at, updated_at) < ? ORDER BY ended_at LIMIT ?)",
+                    (cutoff, PRUNE_BATCH)).rowcount
+            total += max(deleted, 0)
+            if deleted < PRUNE_BATCH:
+                break
+        with self._tx() as conn:
+            conn.execute("INSERT INTO meta (key, value) VALUES ('last_prune', ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (_iso(now),))
+        return total
+
+
+def _read_config() -> dict:
+    """config.json: bounded read, O_NOFOLLOW, own regular file. {} when absent or broken."""
+    path = config_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != _euid():
+            return {}
+        if st.st_size > CONFIG_MAX_BYTES:
+            return {}
+        chunks, size = [], 0
+        while size <= CONFIG_MAX_BYTES:
+            chunk = os.read(fd, CONFIG_MAX_BYTES + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > CONFIG_MAX_BYTES:
+            return {}
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    finally:
+        os.close(fd)
+
+
+def open_store(data_dir: str | None = None, *, clock=None, proc_root: str = "/proc") -> Store:
+    """Open (and create) the work log.
+
+    data_dir None -> $XDG_DATA_HOME/ai-monitor.  clock (returns epoch seconds) and
+    proc_root are test hooks.
+    """
+    directory = _prepare_data_dir(data_dir if data_dir is not None else default_data_dir())
+    db_path = _prepare_db_files(directory)
+    old = os.umask(0o077)
+    conn = None
+    try:
+        uri = Path(db_path).as_uri() + "?mode=rw"
+        conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000,
+                               isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if str(mode).lower() != "wal":
+            raise StoreError("The work log database cannot use write-ahead logging.")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        _migrate(conn)
+    except sqlite3.DatabaseError as exc:
+        if conn is not None:
+            conn.close()
+        text = str(exc).lower()
+        if "locked" in text or "busy" in text:
+            raise StoreError("The work log is busy right now; please try again.") from None
+        raise StoreError("The work log database is damaged or not a database.") from None
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
+    finally:
+        os.umask(old)
+    store = Store(conn, directory, db_path, clock=clock, proc_root=proc_root)
+    store._fix_wal_modes()
+    return store

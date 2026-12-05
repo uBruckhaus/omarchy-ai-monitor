@@ -1,0 +1,894 @@
+"""Tests for scripts/store.py (milestone 1). Run: python3 -m unittest tests.test_store -v"""
+
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "scripts"))
+
+import store  # noqa: E402
+from store import StoreError, open_store  # noqa: E402
+
+T0 = 1_796_000_000  # 2026-11-30, a fixed "now" for the fake clock
+DAY = 86400
+
+
+class Clock:
+    def __init__(self, t=T0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def tick(self, seconds):
+        self.t += seconds
+
+
+def fake_stat_line(pid, comm, state="S", starttime=12345):
+    # Fields 4..21 as zeros, then field 22 = starttime, then a few more.
+    rest = ["0"] * 18 + [str(starttime)] + ["0"] * 10
+    return f"{pid} ({comm}) {state} " + " ".join(rest) + "\n"
+
+
+class StoreTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = self.tmp.name
+        self.env = mock.patch.dict(os.environ, {
+            "HOME": os.path.join(root, "home"),
+            "XDG_DATA_HOME": os.path.join(root, "data"),
+            "XDG_CONFIG_HOME": os.path.join(root, "config"),
+        })
+        self.env.start()
+        self.clock = Clock()
+        self.proc = os.path.join(root, "proc")
+        os.makedirs(self.proc)
+        self.stores = []
+
+    def tearDown(self):
+        for s in self.stores:
+            s.close()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def open(self, data_dir=None):
+        s = open_store(data_dir, clock=self.clock, proc_root=self.proc)
+        self.stores.append(s)
+        return s
+
+    def write_config(self, content):
+        path = store.config_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content if isinstance(content, str) else json.dumps(content))
+        os.chmod(path, 0o600)
+        return path
+
+    def fake_proc(self, pid, comm="python3", state="S", starttime=12345):
+        os.makedirs(os.path.join(self.proc, str(pid)), exist_ok=True)
+        with open(os.path.join(self.proc, str(pid), "stat"), "w") as fh:
+            fh.write(fake_stat_line(pid, comm, state, starttime))
+
+
+# --------------------------------------------------------------------------
+
+class PathsAndModesTest(StoreTestCase):
+    def test_default_location_and_modes(self):
+        s = self.open()
+        expected = os.path.join(os.environ["XDG_DATA_HOME"], "ai-monitor")
+        self.assertEqual(s.data_dir, expected)
+        self.assertEqual(stat.S_IMODE(os.stat(expected).st_mode), 0o700)
+        s.start("Write a letter")
+        db = os.path.join(expected, "ai-monitor.sqlite3")
+        for path in (db, db + "-wal", db + "-shm"):
+            self.assertTrue(os.path.exists(path), path)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600, path)
+
+    def test_wal_busy_timeout_user_version(self):
+        s = self.open()
+        conn = sqlite3.connect(s.db_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertTrue({"works", "notes", "meta"} <= tables)
+        finally:
+            conn.close()
+        self.assertEqual(s._conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+        self.assertEqual(s._conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+
+    def test_existing_readable_dir_is_tightened(self):
+        d = os.path.join(self.tmp.name, "mine")
+        os.makedirs(d, mode=0o755)
+        os.chmod(d, 0o755)
+        self.open(d)
+        self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+
+    def test_existing_db_with_loose_mode_is_tightened(self):
+        d = os.path.join(self.tmp.name, "loose")
+        self.open(d).close()
+        db = os.path.join(d, "ai-monitor.sqlite3")
+        os.chmod(db, 0o644)
+        self.open(d)
+        self.assertEqual(stat.S_IMODE(os.stat(db).st_mode), 0o600)
+
+    def test_refuses_symlinked_data_dir(self):
+        real = os.path.join(self.tmp.name, "real")
+        os.makedirs(real, mode=0o700)
+        link = os.path.join(self.tmp.name, "link")
+        os.symlink(real, link)
+        with self.assertRaisesRegex(StoreError, "symbolic link"):
+            self.open(link)
+
+    def test_refuses_group_or_other_writable_dir(self):
+        for mode in (0o770, 0o707):
+            d = os.path.join(self.tmp.name, f"w{mode:o}")
+            os.makedirs(d)
+            os.chmod(d, mode)
+            with self.assertRaisesRegex(StoreError, "other users can write"):
+                self.open(d)
+
+    def test_refuses_dir_of_another_user(self):
+        d = os.path.join(self.tmp.name, "other")
+        os.makedirs(d, mode=0o700)
+        with mock.patch.object(store, "_euid", return_value=os.geteuid() + 1):
+            with self.assertRaisesRegex(StoreError, "another user"):
+                self.open(d)
+
+    def test_refuses_data_dir_that_is_a_file(self):
+        f = os.path.join(self.tmp.name, "file")
+        open(f, "w").close()
+        with self.assertRaisesRegex(StoreError, "not a folder"):
+            self.open(f)
+
+    def test_refuses_symlinked_database(self):
+        d = os.path.join(self.tmp.name, "d")
+        os.makedirs(d, mode=0o700)
+        target = os.path.join(self.tmp.name, "elsewhere.sqlite3")
+        open(target, "w").close()
+        os.symlink(target, os.path.join(d, "ai-monitor.sqlite3"))
+        with self.assertRaisesRegex(StoreError, "symbolic link"):
+            self.open(d)
+
+    def test_refuses_database_that_is_not_a_regular_file(self):
+        d = os.path.join(self.tmp.name, "d")
+        os.makedirs(os.path.join(d, "ai-monitor.sqlite3"), mode=0o700)
+        os.chmod(d, 0o700)
+        with self.assertRaisesRegex(StoreError, "not a regular file"):
+            self.open(d)
+
+    def test_refuses_database_of_another_user(self):
+        d = os.path.join(self.tmp.name, "d")
+        self.open(d).close()
+        real = os.geteuid()
+        calls = {"n": 0}
+
+        def euid():  # the folder check passes, the file check sees a stranger
+            calls["n"] += 1
+            return real if calls["n"] == 1 else real + 1
+        with mock.patch.object(store, "_euid", side_effect=euid):
+            with self.assertRaisesRegex(StoreError, "another user"):
+                self.open(d)
+
+    def test_refuses_symlinked_wal(self):
+        d = os.path.join(self.tmp.name, "d")
+        self.open(d).close()
+        target = os.path.join(self.tmp.name, "x-wal")
+        open(target, "w").close()
+        os.symlink(target, os.path.join(d, "ai-monitor.sqlite3-wal"))
+        with self.assertRaisesRegex(StoreError, "symbolic link"):
+            self.open(d)
+
+    def test_not_a_database(self):
+        d = os.path.join(self.tmp.name, "d")
+        os.makedirs(d, mode=0o700)
+        db = os.path.join(d, "ai-monitor.sqlite3")
+        with open(db, "wb") as fh:
+            fh.write(b"this is not sqlite" * 100)
+        os.chmod(db, 0o600)
+        with self.assertRaisesRegex(StoreError, "damaged or not a database"):
+            self.open(d)
+
+    def test_reopen_keeps_data(self):
+        s = self.open()
+        work = s.start("Plan the garden")
+        s.close()
+        s2 = self.open()
+        self.assertEqual(s2.get(work["id"])["title"], "Plan the garden")
+
+    def test_closed_store_raises(self):
+        s = self.open()
+        s.close()
+        with self.assertRaisesRegex(StoreError, "closed"):
+            s.active()
+
+
+class MigrationTest(StoreTestCase):
+    def test_migrates_empty_db_from_version_0(self):
+        d = os.path.join(self.tmp.name, "d")
+        os.makedirs(d, mode=0o700)
+        db = os.path.join(d, "ai-monitor.sqlite3")
+        sqlite3.connect(db).close()
+        os.chmod(db, 0o600)
+        s = self.open(d)
+        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        s.start("Works after migration")
+
+    def test_migration_hook_runs_additive_steps_in_order(self):
+        d = os.path.join(self.tmp.name, "d")
+        self.open(d).close()
+        seen = []
+
+        def to_2(conn):
+            seen.append(2)
+            conn.execute("ALTER TABLE works ADD COLUMN extra TEXT")
+
+        with mock.patch.dict(store.MIGRATIONS, {2: to_2}):
+            conn = sqlite3.connect(os.path.join(d, "ai-monitor.sqlite3"), isolation_level=None)
+            try:
+                store._migrate(conn, target=2)
+                store._migrate(conn, target=2)  # second run is a no-op
+                self.assertEqual(seen, [2])
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            finally:
+                conn.close()
+        # Code for version 1 keeps working on the newer, additive schema.
+        s = self.open(d)
+        self.assertEqual(s.start("Still fine")["title"], "Still fine")
+
+
+# --------------------------------------------------------------------------
+
+class SanitizeTest(unittest.TestCase):
+    # (pattern name, input, secret text that must disappear)
+    SECRET_CASES = [
+        ("pem_private_key",
+         "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234\nabcd\n-----END RSA PRIVATE KEY----- done",
+         "MIIEpAIBAAKCAQEA1234"),
+        ("pem_private_key", "x -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE unterminated",
+         "b3BlbnNzaC1rZXktdjE"),
+        ("url_credentials", "cloned https://alice:s3cretPass@example.com/repo.git",
+         "s3cretPass"),
+        ("url_credentials", "db at postgres://admin:hunter2@db.local:5432/app", "hunter2"),
+        ("bearer", "sent Authorization: Bearer abcDEF123456ghijkl789 to the API",
+         "abcDEF123456ghijkl789"),
+        ("sk_key", "used sk-proj-Abc123Def456Ghi789Jkl0 for it", "sk-proj-Abc123Def456Ghi789Jkl0"),
+        ("sk_key", "anthropic sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA", "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"),
+        ("github_token", "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 set",
+         "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
+        ("github_token", "github_pat_11ABCDEFG0123456789_abcdefghijklmnop here",
+         "github_pat_11ABCDEFG0123456789_abcdefghijklmnop"),
+        ("google_api_key", "maps AIzaSyA1234567890abcdefghijklmnopqrstu ok",
+         "AIzaSyA1234567890abcdefghijklmnopqrstu"),
+        ("slack_token", "slack xoxb-1234567890-abcdefghij posted", "xoxb-1234567890-abcdefghij"),
+        ("aws_access_key", "aws AKIAIOSFODNN7EXAMPLE key", "AKIAIOSFODNN7EXAMPLE"),
+        ("huggingface_token", "hf_abcdefghijklmnopqrstuvwxyzABCDEF used", "hf_abcdefghijklmnopqrstuvwxyzABCDEF"),
+        ("jwt", "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N",
+         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N"),
+        ("keyword_token", "api_key=0123456789abcdef0123456789abcdef01 in env",
+         "0123456789abcdef0123456789abcdef01"),
+        ("keyword_token", 'secret: "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODk="',
+         "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODk"),
+        ("keyword_token", "the access token is 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+         "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"),
+        ("password_assignment", "login with password=hunter2 worked", "hunter2"),
+        ("password_assignment", "PWD: correct-horse", "correct-horse"),
+    ]
+
+    def test_every_secret_pattern_is_covered(self):
+        covered = {name for name, _text, _secret in self.SECRET_CASES}
+        declared = {name for name, _p, _r in store.SECRET_PATTERNS}
+        self.assertEqual(covered, declared)
+
+    def test_secret_redaction_table(self):
+        for name, text, secret in self.SECRET_CASES:
+            for multiline in (False, True):
+                with self.subTest(name=name, text=text, multiline=multiline):
+                    out = store.sanitize_text(text, 2000, multiline=multiline)
+                    self.assertNotIn(secret, out)
+                    self.assertIn("[REDACTED]", out)
+
+    def test_plain_prose_is_kept(self):
+        for text in ("Fixed the password reset page", "Bearer tokens are now checked",
+                     "Added a keyboard shortcut", "Asked the task-runner to retry",
+                     "Updated the monkey business plan"):
+            with self.subTest(text=text):
+                self.assertEqual(store.sanitize_text(text, 200), text)
+
+    def test_secret_straddling_the_cap_is_still_redacted(self):
+        text = "a" * 150 + " sk-" + "B" * 40
+        out = store.sanitize_text(text, 160)
+        self.assertNotIn("BBBBBBB", out)
+        self.assertLessEqual(len(out), 160)
+
+    def test_control_characters(self):
+        raw = "Hello\x00\x07 wo\x1brld\x7f\x85‮evil​﻿\tend\r\nnext"
+        self.assertEqual(store.sanitize_text(raw, 200), "Hello world evil end next")
+        self.assertEqual(store.sanitize_text("line one\r\nline two\n\n\n\nthree", 200,
+                                             multiline=True),
+                         "line one\nline two\n\nthree")
+
+    def test_length_caps(self):
+        out = store.sanitize_text("x" * 500, 160)
+        self.assertEqual(len(out), 160)
+        self.assertTrue(out.endswith("…"))
+
+    def test_odd_input_never_raises(self):
+        class Evil(str):
+            def __getitem__(self, item):
+                raise RuntimeError("boom")
+
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        class Weird:
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        odd = [None, 42, 3.5, True, ["a"], {"a": 1}, Weird(), Evil("x"), b"bytes \xff",
+               bytearray(b"ba"), "\ud800lone\udfffsurrogates", "x" * 5_000_000,
+               "\x00" * 10000, 10 ** 5000, float("nan"), object()]
+        for value in odd:
+            for cap in (0, 1, 160, 2000):
+                with self.subTest(value=type(value).__name__, cap=cap):
+                    out = store.sanitize_text(value, cap, multiline=True)
+                    self.assertIsInstance(out, str)
+                    out.encode("utf-8")  # no lone surrogates left
+        self.assertEqual(store.sanitize_text("\ud800lone", 50), "lone")
+        self.assertEqual(store.sanitize_text(b"bytes \xff", 50), "bytes �")
+        self.assertEqual(store.sanitize_list({"not": "a list"}, 40, 12), [])
+        self.assertEqual(store.sanitize_list("single", 40, 12), ["single"])
+        self.assertEqual(store.sanitize_list(["a", "A", None, "", "a", 5], 40, 12,
+                                             casefold_dedupe=True), ["a", "5"])
+
+    def test_huge_string_is_fast(self):
+        start = time.perf_counter()
+        store.sanitize_text("key " * 3_000_000, 2000, multiline=True)
+        self.assertLess(time.perf_counter() - start, 2.0)
+
+
+class WriteBoundaryTest(StoreTestCase):
+    def test_all_fields_sanitized_and_capped(self):
+        s = self.open()
+        w = s.start("T" * 300 + "\x00", topic="P" * 100, description="d\x07" * 600,
+                    agent="Claude\x1b[31m", model="m" * 300, language="en-US",
+                    tags=["t" * 80] + [f"tag{i}" for i in range(30)])
+        self.assertEqual(len(w["title"]), 160)
+        self.assertEqual(len(w["topic"]), 60)
+        self.assertEqual(len(w["description"]), 500)
+        self.assertNotIn("\x07", w["description"])
+        self.assertEqual(w["agent"], "Claude[31m")
+        self.assertEqual(len(w["model"]), 120)
+        self.assertEqual(len(w["tags"]), 12)
+        self.assertEqual(len(w["tags"][0]), 40)
+        w = s.update(note="n" * 400, add_highlights=[f"h{i} " + "x" * 300 for i in range(20)])
+        self.assertEqual(len(w["highlights"]), 12)
+        self.assertTrue(all(len(h) == 200 for h in w["highlights"]))
+        self.assertEqual(len(s.get(w["id"])["notes"][-1]["text"]), 240)
+        w = s.finish(summary="ok sk-ABCDEFGHIJKLMNOPQRSTUV\nsecond line " + "s" * 3000)
+        self.assertEqual(len(w["summary"]), 2000)
+        self.assertIn("[REDACTED]", w["summary"])
+        self.assertIn("\n", w["summary"])
+        json.dumps(w)
+
+    def test_title_and_summary_required(self):
+        s = self.open()
+        with self.assertRaisesRegex(StoreError, "title is required"):
+            s.start("\x00 \x07")
+        s.start("Real work")
+        with self.assertRaisesRegex(StoreError, "summary is required"):
+            s.finish(summary="   ")
+        with self.assertRaisesRegex(StoreError, "title is required"):
+            s.log(None, "summary")
+
+    def test_default_topic_and_invalid_numbers(self):
+        s = self.open()
+        w = s.start("x")
+        self.assertEqual(w["topic"], "General")
+        for kwargs in ({"input_tokens": -1}, {"output_tokens": "lots"}, {"cost_usd": float("inf")},
+                       {"input_tokens": True}, {"cost_usd": [1]}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(StoreError):
+                s.update(**kwargs)
+        w = s.update(input_tokens=1200, output_tokens=300.0, cost_usd="0.12")
+        self.assertEqual((w["input_tokens"], w["output_tokens"], w["cost_usd"]), (1200, 300, 0.12))
+        with self.assertRaisesRegex(StoreError, "owner_pid"):
+            s.start("y", owner_pid=-3)
+        with self.assertRaisesRegex(StoreError, "status"):
+            s.update(status="done")
+        with self.assertRaisesRegex(StoreError, "outcome"):
+            s.finish(summary="ok", outcome="auto_closed")
+
+
+# --------------------------------------------------------------------------
+
+class ResolutionTest(StoreTestCase):
+    def test_no_open_work(self):
+        s = self.open()
+        with self.assertRaisesRegex(StoreError, "no open work"):
+            s.update(note="x")
+        with self.assertRaisesRegex(StoreError, "no open work"):
+            s.finish(summary="x")
+
+    def test_single_open_work_resolves(self):
+        s = self.open()
+        w = s.start("Only one")
+        self.assertEqual(s.update(note="hi")["id"], w["id"])
+        self.assertEqual(s.finish(summary="done")["id"], w["id"])
+
+    def test_two_open_works_name_the_choices(self):
+        s = self.open()
+        a = s.start("First task")
+        b = s.start("Second task")
+        with self.assertRaises(StoreError) as ctx:
+            s.update(note="x")
+        msg = str(ctx.exception)
+        for w in (a, b):
+            self.assertIn(w["id"], msg)
+            self.assertIn(w["title"], msg)
+
+    def test_owner_scoping(self):
+        s = self.open()
+        a = s.start("Agent A work", owner_pid=100)
+        b = s.start("Agent B work", owner_pid=200)
+        self.assertEqual(s.update(note="a", owner_pid=100)["id"], a["id"])
+        self.assertEqual(s.finish(summary="b done", owner_pid=200)["id"], b["id"])
+        # Agent B has nothing open now: never falls back to A's work.
+        with self.assertRaises(StoreError) as ctx:
+            s.update(note="x", owner_pid=200)
+        self.assertIn("This connection has no open work", str(ctx.exception))
+        self.assertIn(a["id"], str(ctx.exception))
+        s.start("Agent A second", owner_pid=100)
+        with self.assertRaisesRegex(StoreError, "more than one open work"):
+            s.finish(summary="?", owner_pid=100)
+
+    def test_explicit_ids(self):
+        s = self.open()
+        a = s.start("A", owner_pid=100)
+        s.start("B", owner_pid=200)
+        self.assertEqual(s.update(a["id"], note="by id", owner_pid=200)["id"], a["id"])
+        with self.assertRaisesRegex(StoreError, "No work with id w-nope"):
+            s.update("w-nope")
+        with self.assertRaisesRegex(StoreError, "Unknown work id"):
+            s.update("'; DROP TABLE works; --")
+        with self.assertRaisesRegex(StoreError, "Unknown work id"):
+            s.update(12345)
+        s.finish(a["id"], summary="fine")
+        with self.assertRaisesRegex(StoreError, "already finished"):
+            s.update(a["id"], note="late")
+        with self.assertRaisesRegex(StoreError, "already finished"):
+            s.finish(a["id"], summary="again")
+        self.assertIsNone(s.get("w-missing"))
+        self.assertIsNone(s.get(None))
+
+    def test_id_format_and_json(self):
+        s = self.open()
+        w = s.start("Format")
+        self.assertRegex(w["id"], r"^w-\d{8}-\d{6}-[0-9a-f]{6}$")
+        self.assertNotIn("owner_pid", w)
+        json.dumps(s.get(w["id"]))
+
+
+# --------------------------------------------------------------------------
+
+class TimeTest(StoreTestCase):
+    def test_active_seconds_minus_paused(self):
+        s = self.open()
+        w = s.start("Timed")
+        self.clock.tick(100)
+        self.assertEqual(s.active()[0]["active_seconds"], 100)
+        s.update(status="paused")
+        self.clock.tick(50)
+        s.update(note="while paused")
+        self.clock.tick(25)
+        self.assertEqual(s.get(w["id"])["active_seconds"], 100)
+        s.update(status="paused")  # already paused: no change
+        s.update(status="active")
+        self.clock.tick(30)
+        s.update(note="folds time")
+        self.clock.tick(10)
+        done = s.finish(summary="ok")
+        self.assertEqual(done["active_seconds"], 140)
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["outcome"], "done")
+        kinds = [n["kind"] for n in s.get(w["id"])["notes"]]
+        self.assertEqual(kinds, ["start", "pause", "note", "resume", "note", "finish"])
+
+    def test_finish_while_paused(self):
+        s = self.open()
+        s.start("Paused end")
+        self.clock.tick(60)
+        s.update(status="paused")
+        self.clock.tick(600)
+        w = s.finish(summary="ok", outcome="partial")
+        self.assertEqual((w["active_seconds"], w["outcome"], w["paused_at"]), (60, "partial", None))
+
+    def test_duration_override_clamped(self):
+        s = self.open()
+        for minutes, expected in ((30, 1800), (2000, 86400), (-5, 0), (1.6, 120)):
+            with self.subTest(minutes=minutes):
+                s.start("x")
+                self.assertEqual(s.finish(summary="ok", duration_minutes=minutes)["active_seconds"],
+                                 expected)
+        s.start("x")
+        with self.assertRaisesRegex(StoreError, "duration_minutes"):
+            s.finish(summary="ok", duration_minutes="long")
+
+    def test_log(self):
+        s = self.open()
+        w = s.log("Quick fix", "Fixed a typo on the welcome page.", topic="Website",
+                  highlights=["typo"], agent="codex")
+        self.assertEqual(w["active_seconds"], 300)
+        self.assertEqual(w["status"], "done")
+        self.assertEqual(w["ended_at"], store._iso(T0))
+        self.assertEqual(w["started_at"], store._iso(T0 - 300))
+        w = s.log("Retro", "Earlier work.", started_at="2026-11-28T10:00:00Z", duration_minutes=5000)
+        self.assertEqual(w["active_seconds"], 86400)
+        self.assertEqual(w["started_at"], "2026-11-28T10:00:00Z")
+        self.assertEqual(w["ended_at"], "2026-11-29T10:00:00Z")
+        # A duration reaching past "now" ends now.
+        w = s.log("Late", "x", started_at=store._iso(T0 - 600), duration_minutes=60)
+        self.assertEqual((w["ended_at"], w["active_seconds"]), (store._iso(T0), 3600))
+        with self.assertRaisesRegex(StoreError, "future"):
+            s.log("x", "y", started_at="2030-01-01T00:00:00Z")
+        with self.assertRaisesRegex(StoreError, "ISO-8601"):
+            s.log("x", "y", started_at="yesterday")
+        self.assertEqual(s.active(), [])
+
+
+class NotesCapTest(StoreTestCase):
+    def test_notes_capped_at_50_keeping_start_and_newest(self):
+        s = self.open()
+        w = s.start("Chatty")
+        for i in range(70):
+            s.update(note=f"note {i}")
+        s.finish(summary="ok")
+        notes = s.get(w["id"])["notes"]
+        self.assertEqual(len(notes), 50)
+        self.assertEqual(notes[0]["kind"], "start")
+        self.assertEqual(notes[-1]["kind"], "finish")
+        self.assertEqual(notes[-2]["text"], "note 69")
+        count = s._conn.execute("SELECT COUNT(*) FROM notes WHERE work_id=?", (w["id"],)).fetchone()[0]
+        self.assertEqual(count, 50)
+
+    def test_highlights_keep_newest_and_tags_keep_first(self):
+        s = self.open()
+        s.start("x", tags=["a", "b"])
+        for i in range(15):
+            s.update(add_highlights=[f"h{i}"], add_tags=[f"t{i}", "A"])
+        w = s.active()[0]
+        self.assertEqual(w["highlights"], [f"h{i}" for i in range(3, 15)])
+        self.assertEqual(w["tags"], ["a", "b"] + [f"t{i}" for i in range(10)])
+        w = s.finish(summary="ok", highlights=["final one"])
+        self.assertEqual(w["highlights"], ["final one"])
+
+
+# --------------------------------------------------------------------------
+
+class ListTest(StoreTestCase):
+    def test_filters_and_days_clamp(self):
+        s = self.open()
+        s.log("Very old", "x", started_at=store._iso(T0 - 400 * DAY))
+        s.log("Old", "x", started_at=store._iso(T0 - 300 * DAY), topic="Garden")
+        s.log("Recent", "x", topic="Garden", agent="claude-code")
+        s.start("Open one", topic="Kitchen", agent="codex")
+        titles = lambda rows: sorted(r["title"] for r in rows)  # noqa: E731
+        self.assertEqual(titles(s.list()), ["Open one", "Recent"])
+        self.assertEqual(titles(s.list(days=1000, limit=50)), ["Old", "Open one", "Recent"])
+        self.assertEqual(titles(s.list(days=0)), ["Open one", "Recent"])
+        self.assertEqual(titles(s.list(days="junk")), ["Open one", "Recent"])
+        self.assertEqual(titles(s.list(days=365, topic="garden")), ["Old", "Recent"])
+        self.assertEqual(titles(s.list(agent="CODEX")), ["Open one"])
+        self.assertEqual(titles(s.list(status="active")), ["Open one"])
+        self.assertEqual(titles(s.list(status="completed")), ["Recent"])
+        self.assertEqual(titles(s.list(status="done")), ["Recent"])
+        with self.assertRaisesRegex(StoreError, "status"):
+            s.list(status="bogus")
+
+    def test_limit_clamped_to_100(self):
+        s = self.open()
+        for i in range(105):
+            s.log(f"w{i}", "x")
+        self.assertEqual(len(s.list(limit=500)), 100)
+        self.assertEqual(len(s.list(limit=0)), 1)
+        self.assertEqual(len(s.list()), 20)
+
+    def test_query_like_escaping_and_fields(self):
+        s = self.open()
+        s.log("Raised price by 50% today", "x")
+        s.log("Raised price by 50 percent", "x")
+        s.log("snake_case names", "x")
+        s.log("snakeXcase names", "x")
+        s.log("Back\\slash", "x")
+        s.log("Plain", "Summary mentions Zebra")
+        s.log("Other", "x", highlights=["Moved the giraffe"], topic="Zoo")
+        q = lambda text: sorted(r["title"] for r in s.list(query=text))  # noqa: E731
+        self.assertEqual(q("50%"), ["Raised price by 50% today"])
+        self.assertEqual(q("e_c"), ["snake_case names"])
+        self.assertEqual(q("%"), ["Raised price by 50% today"])
+        self.assertEqual(q("\\"), ["Back\\slash"])
+        self.assertEqual(q("zebra"), ["Plain"])
+        self.assertEqual(q("giraffe"), ["Other"])
+        self.assertEqual(q("zoo"), ["Other"])
+        self.assertEqual(q("'; DROP TABLE works; --"), [])
+        self.assertEqual(len(s.list(limit=100)), 7)
+
+
+# --------------------------------------------------------------------------
+
+class ReportTest(StoreTestCase):
+    def test_report_groups_and_null_tokens(self):
+        s = self.open()
+        s.log("A", "a", topic="Garden", agent="claude-code", duration_minutes=10)
+        s.log("B", "b", topic="Garden", agent="codex", duration_minutes=20)
+        s.log("C", "c", topic="Kitchen", agent="codex", duration_minutes=30)
+        s.start("D", topic="Kitchen", agent="codex")
+        self.clock.tick(60)
+        r = s.report(group_by="topic")
+        self.assertEqual(r["totals"]["works"], 4)
+        self.assertEqual(r["totals"]["active_seconds"], 3660)
+        self.assertIsNone(r["totals"]["input_tokens"])
+        self.assertIsNone(r["totals"]["output_tokens"])
+        self.assertIsNone(r["totals"]["cost_usd"])
+        groups = {g["key"]: g for g in r["groups"]}
+        self.assertEqual(groups["Garden"]["works"], 2)
+        self.assertEqual(groups["Garden"]["active_seconds"], 1800)
+        self.assertEqual(groups["Kitchen"]["active_seconds"], 1860)
+        self.assertEqual([g["key"] for g in r["groups"]], ["Kitchen", "Garden"])
+        r = s.report(group_by="agent")
+        self.assertEqual({g["key"]: g["works"] for g in r["groups"]},
+                         {"codex": 3, "claude-code": 1})
+        r = s.report(group_by="day", agent="codex")
+        self.assertEqual(sum(g["works"] for g in r["groups"]), 3)
+        self.assertEqual(r["period"]["days"], 7)
+        self.assertEqual(r["period"]["to"], store._iso(T0 + 60))
+        json.dumps(r)
+        with self.assertRaisesRegex(StoreError, "group_by"):
+            s.report(group_by="month")
+
+    def test_report_token_totals_when_reported(self):
+        s = self.open()
+        s.log("A", "a", input_tokens=100, output_tokens=40, cost_usd=0.25)
+        s.log("B", "b")
+        s.log("C", "c", input_tokens=50, cost_usd=0.5)
+        r = s.report(days=900)
+        self.assertEqual(r["period"]["days"], 365)
+        self.assertEqual(r["totals"]["input_tokens"], 150)
+        self.assertEqual(r["totals"]["output_tokens"], 40)
+        self.assertAlmostEqual(r["totals"]["cost_usd"], 0.75)
+
+    def test_report_markdown(self):
+        s = self.open()
+        s.log("Fix | the *menu*", "Line one.\nLine <b>two</b>.", topic="Web",
+              highlights=["first"], duration_minutes=75)
+        r = s.report(group_by="topic")
+        md = s.report_markdown(r)
+        self.assertIn("# AI work report", md)
+        self.assertIn("1 h 15 min", md)
+        self.assertIn("Fix \\| the \\*menu\\*", md)
+        self.assertIn("\\<b\\>two\\</b\\>", md)
+        self.assertIn("  - first", md)
+        self.assertNotIn("Tokens", md)
+        self.assertNotIn("Cost", md)
+        s.log("Paid", "p", input_tokens=1000, output_tokens=10, cost_usd=1.5)
+        md = s.report_markdown(s.report())
+        self.assertIn("Tokens: 1,000 in, 10 out", md)
+        self.assertIn("Cost: $1.50", md)
+        empty = self.open(os.path.join(self.tmp.name, "empty"))
+        self.assertIn("No work was logged", empty.report_markdown(empty.report()))
+        for junk in (None, {}, {"groups": [1, None], "items": ["x"], "totals": {"works": "?"}}):
+            self.assertIsInstance(s.report_markdown(junk), str)
+
+
+# --------------------------------------------------------------------------
+
+class AutoCloseTest(StoreTestCase):
+    def test_auto_close_owned(self):
+        s = self.open()
+        mine = s.start("My work", owner_pid=500, owner_starttime=777)
+        s.update(mine["id"], add_highlights=["step one", "step two"])
+        paused = s.start("Paused work", owner_pid=500, owner_starttime=777)
+        s.update(paused["id"], status="paused")
+        other_start = s.start("Same pid, older process", owner_pid=500, owner_starttime=1)
+        other = s.start("Another server", owner_pid=600, owner_starttime=777)
+        self.clock.tick(120)
+        self.assertEqual(s.auto_close_owned(500, 777), 2)
+        w = s.get(mine["id"])
+        self.assertEqual((w["status"], w["outcome"]), ("done", "auto_closed"))
+        self.assertEqual(w["summary"], "My work. Highlights: step one; step two")
+        self.assertEqual(w["active_seconds"], 120)
+        self.assertEqual(w["notes"][-1]["kind"], "auto_closed")
+        self.assertEqual(s.get(paused["id"])["active_seconds"], 0)
+        self.assertEqual(s.get(other_start["id"])["status"], "active")
+        self.assertEqual(s.get(other["id"])["status"], "active")
+        self.assertEqual(s.auto_close_owned(500, 777), 0)
+        self.assertEqual(s.auto_close_owned(None, None), 0)
+
+    def test_auto_close_orphans_with_fake_proc(self):
+        s = self.open()
+        uid = os.geteuid()
+        self.fake_proc(101, comm="my server) S 1 (odd", starttime=1000)  # alive, same start
+        self.fake_proc(102, starttime=9999)                                # pid reused
+        self.fake_proc(103, state="Z", starttime=1000)                     # zombie
+        # 104 has no /proc entry: gone.
+        alive = s.start("Alive", owner_pid=101, owner_starttime=1000)
+        reused = s.start("Reused", owner_pid=102, owner_starttime=1000)
+        zombie = s.start("Zombie", owner_pid=103, owner_starttime=1000)
+        gone = s.start("Gone", owner_pid=104, owner_starttime=1000)
+        unowned = s.start("No owner")
+        self.clock.tick(30)
+        s.update(gone["id"], note="last sign of life")
+        self.clock.tick(3600)
+        with mock.patch.object(os, "kill", side_effect=AssertionError("never signal")):
+            self.assertEqual(s.auto_close_orphans(), 3)
+        self.assertEqual(s.get(alive["id"])["status"], "active")
+        self.assertEqual(s.get(unowned["id"])["status"], "active")
+        for w in (reused, zombie, gone):
+            got = s.get(w["id"])
+            self.assertEqual((got["status"], got["outcome"]), ("done", "auto_closed"), w["title"])
+        # Orphans count active time only up to their last recorded activity.
+        self.assertEqual(s.get(gone["id"])["active_seconds"], 30)
+        with mock.patch.object(store, "_euid", return_value=uid + 1):
+            # The process now looks foreign (another uid): treated as gone.
+            self.assertEqual(s.auto_close_orphans(), 1)
+        self.assertEqual(s.get(alive["id"])["outcome"], "auto_closed")
+
+    def test_read_starttime(self):
+        self.fake_proc(4242, comm="a (b) c) d", starttime=55555)
+        self.assertEqual(store.read_starttime(4242, self.proc), 55555)
+        self.assertIsNone(store.read_starttime(4243, self.proc))
+        for bad in (0, -1, True, "12", 10**9, None):
+            self.assertIsNone(store.read_starttime(bad, self.proc))
+        with open(os.path.join(self.proc, "4242", "stat"), "w") as fh:
+            fh.write("4242 (broken")
+        self.assertIsNone(store.read_starttime(4242, self.proc))
+        # The real /proc: our own start time matches field 22.
+        with open(f"/proc/{os.getpid()}/stat", "rb") as fh:
+            data = fh.read()
+        expected = int(data[data.rfind(b")") + 2:].split()[19])
+        self.assertEqual(store.read_starttime(os.getpid()), expected)
+
+
+# --------------------------------------------------------------------------
+
+class PruneTest(StoreTestCase):
+    def make_works(self, s):
+        old = s.log("Old", "x", started_at=store._iso(T0 - 400 * DAY))
+        mid = s.log("Mid", "x", started_at=store._iso(T0 - 100 * DAY))
+        new = s.log("New", "x")
+        self.clock.t = T0 - 500 * DAY
+        ancient_open = s.start("Ancient but open")
+        self.clock.t = T0
+        return old, mid, new, ancient_open
+
+    def remaining(self, s):
+        return sorted(r[0] for r in s._conn.execute("SELECT title FROM works"))
+
+    def test_missing_config_defaults_to_365_days(self):
+        s = self.open()
+        old, *_ = self.make_works(s)
+        self.assertEqual(s.prune(), 1)
+        self.assertEqual(self.remaining(s), ["Ancient but open", "Mid", "New"])
+        notes = s._conn.execute("SELECT COUNT(*) FROM notes WHERE work_id=?", (old["id"],)).fetchone()[0]
+        self.assertEqual(notes, 0)  # cascade
+        self.assertIsNotNone(s._conn.execute("SELECT value FROM meta WHERE key='last_prune'").fetchone())
+
+    def test_retention_values(self):
+        cases = [
+            ({"retention_days": 30}, ["Ancient but open", "New"]),
+            ({"retention_days": None}, ["Ancient but open", "Mid", "New", "Old"]),
+            ({}, ["Ancient but open", "Mid", "New"]),
+            ({"retention_days": 0}, ["Ancient but open", "Mid", "New"]),
+            ({"retention_days": "30"}, ["Ancient but open", "Mid", "New"]),
+            ({"retention_days": True}, ["Ancient but open", "Mid", "New"]),
+            ("{broken json", ["Ancient but open", "Mid", "New"]),
+            ("[1, 2]", ["Ancient but open", "Mid", "New"]),
+            ('{"retention_days": null}' + " " * (70 * 1024), ["Ancient but open", "Mid", "New"]),
+        ]
+        for i, (config, expected) in enumerate(cases):
+            with self.subTest(config=str(config)[:60]):
+                self.write_config(config)
+                s = self.open(os.path.join(self.tmp.name, f"p{i}"))
+                self.make_works(s)
+                s.prune()
+                self.assertEqual(self.remaining(s), expected)
+
+    def test_symlinked_or_foreign_config_is_ignored(self):
+        real = os.path.join(self.tmp.name, "real.json")
+        with open(real, "w") as fh:
+            json.dump({"retention_days": None}, fh)
+        path = store.config_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(real, path)
+        s = self.open(os.path.join(self.tmp.name, "a"))
+        self.make_works(s)
+        self.assertEqual(s.prune(), 1)  # default 365, not "forever" through the link
+        os.unlink(path)
+        self.write_config({"retention_days": None})
+        s2 = self.open(os.path.join(self.tmp.name, "b"))
+        self.make_works(s2)
+        real_uid = os.geteuid()
+        with mock.patch.object(store, "_euid", return_value=real_uid + 1):
+            self.assertEqual(store._read_config(), {})
+        self.assertEqual(s2.prune(), 0)  # own file again: forever
+
+    def test_bounded_batches(self):
+        s = self.open()
+        for i in range(25):
+            s.log(f"old {i}", "x", started_at=store._iso(T0 - 400 * DAY))
+        with mock.patch.object(store, "PRUNE_BATCH", 4), \
+                mock.patch.object(store, "PRUNE_MAX_BATCHES", 3):
+            self.assertEqual(s.prune(), 12)
+            self.assertEqual(s.prune(), 12)
+            self.assertEqual(s.prune(), 1)
+            self.assertEqual(s.prune(), 0)
+
+
+# --------------------------------------------------------------------------
+
+class ConcurrencyTest(StoreTestCase):
+    def test_two_stores_writing_at_once_lose_nothing(self):
+        d = os.path.join(self.tmp.name, "shared")
+        a = open_store(d)
+        b = open_store(d)
+        self.stores += [a, b]
+        shared = a.start("Shared work")
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def agent(s, name):
+            try:
+                barrier.wait()
+                for i in range(25):
+                    s.start(f"{name} work {i}", agent=name, owner_pid=1 + (name == "b"))
+                    s.update(shared["id"], note=f"{name} note {i}", input_tokens=i)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=agent, args=(a, "a")),
+                   threading.Thread(target=agent, args=(b, "b"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(errors, [])
+        c = open_store(d)
+        self.stores.append(c)
+        self.assertEqual(c._conn.execute("SELECT COUNT(*) FROM works").fetchone()[0], 51)
+        notes = c.get(shared["id"])["notes"]
+        self.assertEqual(len(notes), 50)
+        texts = {n["text"] for n in notes if n["kind"] == "note"}
+        self.assertEqual(len(texts), 49)  # 50 notes written + start, cap drops the oldest one
+        self.assertEqual(len(c.active()), 51)
+
+    def test_concurrent_highlight_merges_are_atomic(self):
+        d = os.path.join(self.tmp.name, "shared2")
+        a = open_store(d)
+        b = open_store(d)
+        self.stores += [a, b]
+        w = a.start("Merge")
+        barrier = threading.Barrier(2)
+
+        def add(s, name):
+            barrier.wait()
+            for i in range(6):
+                s.update(w["id"], add_highlights=[f"{name}{i}"])
+
+        threads = [threading.Thread(target=add, args=(a, "a")),
+                   threading.Thread(target=add, args=(b, "b"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(len(a.get(w["id"])["highlights"]), 12)
+
+
+if __name__ == "__main__":
+    unittest.main()
