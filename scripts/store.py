@@ -127,11 +127,40 @@ CLIENT_LABELS = {
 }
 
 
+# Names an agent may write itself ("Antigravity (agy)", "OpenAI Codex") -> one
+# readable name per known agent. Claude needs "code": Claude Desktop is another app.
+LABEL_PATTERNS = (
+    ("Antigravity", re.compile(r"antigravity|(^|[^a-z])agy([^a-z]|$)", re.I)),
+    ("Claude Code", re.compile(r"claude[\s_-]*code", re.I)),
+    ("Gemini CLI", re.compile(r"gemini[\s_-]*cli", re.I)),
+    ("OpenCode", re.compile(r"^open[\s_-]?code\b", re.I)),
+    ("Copilot CLI", re.compile(r"copilot[\s_-]*cli", re.I)),
+    ("LM Studio", re.compile(r"lm[\s_-]?studio", re.I)),
+    ("Codex", re.compile(r"codex", re.I)),
+    ("Goose", re.compile(r"^goose\b", re.I)),
+)
+
+
 def agent_label(name):
-    """The readable agent name for a known MCP client name; other names unchanged."""
-    if not isinstance(name, str):
+    """The readable agent name for a known agent or MCP client name; others unchanged."""
+    if not isinstance(name, str) or not name.strip():
         return name
-    return CLIENT_LABELS.get(name.strip().lower(), name)
+    exact = CLIENT_LABELS.get(name.strip().lower())
+    if exact:
+        return exact
+    for label, pattern in LABEL_PATTERNS:
+        if pattern.search(name):
+            return label
+    return name
+
+
+def _normalize_agents(conn) -> None:
+    """Older entries (or agents running older code) may carry raw names: unify them."""
+    rows = conn.execute("SELECT DISTINCT agent FROM works WHERE agent IS NOT NULL LIMIT 500").fetchall()
+    for (raw,) in rows:
+        label = agent_label(raw)
+        if label != raw:
+            conn.execute("UPDATE works SET agent = ? WHERE agent = ?", (label, raw))
 
 
 _PUBLIC_COLUMNS = (
@@ -1483,6 +1512,7 @@ def open_store(data_dir: str | None = None, *, clock=None, proc_root: str = "/pr
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
         _migrate(conn)
+        _normalize_agents(conn)
     except sqlite3.DatabaseError as exc:
         if conn is not None:
             conn.close()

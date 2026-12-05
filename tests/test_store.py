@@ -644,7 +644,7 @@ class ReportTest(StoreTestCase):
         self.assertEqual([g["key"] for g in r["groups"]], ["Kitchen", "Garden"])
         r = s.report(group_by="agent")
         self.assertEqual({g["key"]: g["works"] for g in r["groups"]},
-                         {"codex": 3, "Claude Code": 1})
+                         {"Codex": 3, "Claude Code": 1})
         r = s.report(group_by="day", agent="codex")
         self.assertEqual(sum(g["works"] for g in r["groups"]), 3)
         self.assertEqual(r["period"]["days"], 7)
@@ -1182,6 +1182,22 @@ class AgentLabelTest(unittest.TestCase):
         self.assertEqual(store.agent_label("antigravity-client"), "Antigravity")
         self.assertEqual(store.agent_label("My own agent"), "My own agent")
         self.assertEqual(store.agent_label("claude-desktop"), "claude-desktop")
+        self.assertEqual(store.agent_label("Antigravity (agy)"), "Antigravity")
+        self.assertEqual(store.agent_label("OpenAI Codex"), "Codex")
+        self.assertEqual(store.agent_label("Claude Code CLI"), "Claude Code")
+
+    def test_open_unifies_raw_names_written_by_older_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "d")
+            s = store.open_store(d)
+            s.start("A", agent="x")
+            s._conn.execute("UPDATE works SET agent = 'Antigravity (agy)'")
+            s.close()
+            s = store.open_store(d)
+            try:
+                self.assertEqual(s.list(status="all")[0]["agent"], "Antigravity")
+            finally:
+                s.close()
 
     def test_start_and_log_store_the_readable_name(self):
         with tempfile.TemporaryDirectory() as tmp:
