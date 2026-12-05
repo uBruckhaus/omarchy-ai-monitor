@@ -948,8 +948,10 @@ class TestMonitorTopics(MonitorTestBase):
             self.assertFalse(emit)
             self.assertEqual(res["muted_topics"], [])
             self.assertEqual(res["topics"], [
-                {"topic": "Newsletter", "key": "newsletter", "works": 1, "muted": False},
-                {"topic": "website", "key": "website", "works": 2, "muted": False},
+                {"id": "newsletter".encode().hex(), "topic": "Newsletter", "key": "newsletter",
+                 "works": 1, "muted": False},
+                {"id": "website".encode().hex(), "topic": "website", "key": "website",
+                 "works": 2, "muted": False},
             ])
         finally:
             mon.close()
@@ -979,8 +981,8 @@ class TestMonitorTopics(MonitorTestBase):
             res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "m3",
                                               "topic": "Holiday trip", "mute": True})
             self.assertEqual(res["muted_topics"], ["website", "holiday trip"])
-            self.assertIn({"topic": "holiday trip", "key": "holiday trip", "works": 0,
-                           "muted": True}, res["topics"])
+            self.assertIn({"id": "holiday trip".encode().hex(), "topic": "holiday trip",
+                           "key": "holiday trip", "works": 0, "muted": True}, res["topics"])
             st = store_module.open_store(self.data_dir)
             try:
                 with self.assertRaises(store_module.TopicMuted):
@@ -991,6 +993,32 @@ class TestMonitorTopics(MonitorTestBase):
                                               "topic": "website", "mute": False})
             self.assertTrue(res["ok"])
             self.assertEqual(self._config()["muted_topics"], ["holiday trip"])
+        finally:
+            mon.close()
+
+    def test_topic_ids_keep_markup_characters(self):
+        mon = self._mon()
+        try:
+            st = store_module.open_store(self.data_dir)
+            try:
+                st.log("Taxes", "Done.", topic="Tax & Finance")
+                st.log("Quiz", "Done.", topic="QA")
+            finally:
+                st.close()
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "s"})
+            row = [t for t in res["topics"] if t["topic"] == "Tax Finance"][0]
+            self.assertEqual(bytes.fromhex(row["id"]).decode(), "tax & finance")
+            res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "m", "topic_id": row["id"],
+                                              "mute": True})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(self._config()["muted_topics"], ["tax & finance"])
+            res, _e, _q = mon.handle_command({"cmd": "topic_delete", "id": "d", "confirm": True,
+                                              "topic_id": row["id"]})
+            self.assertEqual(res["deleted"], 1)
+            for bad in ("zz", "abc", "", 5, "41" * 300):
+                res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "b", "topic_id": bad,
+                                                  "mute": True})
+                self.assertFalse(res["ok"], bad)
         finally:
             mon.close()
 

@@ -591,14 +591,14 @@ PanelKeyCatcher {
   function setTopicRecorded(row, recorded) {
     root.topicConfirmKey = ""
     root.settingsMessage = ""
-    root.topicBusyKey = row.key
-    if (root.send({ cmd: "topic_mute", topic: row.key, mute: !recorded }, { cmd: "topic_mute", topic: row.topic }) === "")
+    root.topicBusyKey = row.id
+    if (root.send({ cmd: "topic_mute", topic_id: row.id, mute: !recorded }, { cmd: "topic_mute", topic: row.topic }) === "")
       root.topicBusyKey = ""
   }
   function deleteTopicTasks(row) {
-    if (root.topicConfirmKey !== row.key) { root.topicConfirmKey = row.key; root.settingsMessage = ""; return }
+    if (root.topicConfirmKey !== row.id) { root.topicConfirmKey = row.id; root.settingsMessage = ""; return }
     root.topicConfirmKey = ""
-    root.send({ cmd: "topic_delete", topic: row.key, confirm: true }, { cmd: "topic_delete", key: row.key })
+    root.send({ cmd: "topic_delete", topic_id: row.id, confirm: true }, { cmd: "topic_delete", key: row.key })
   }
   function clearHistory() {
     if (!root.confirmClear) { root.confirmClear = true; root.settingsMessage = ""; return }
@@ -1943,7 +1943,7 @@ PanelKeyCatcher {
                 Column {
                   id: topicRow
                   required property var modelData
-                  readonly property bool confirming: root.topicConfirmKey === topicRow.modelData.key
+                  readonly property bool confirming: root.topicConfirmKey === topicRow.modelData.id
                   x: root.settingsLabelWidth + Style.space(10)
                   width: topicsSection.width - root.settingsLabelWidth - Style.space(10)
                   spacing: Style.space(4)

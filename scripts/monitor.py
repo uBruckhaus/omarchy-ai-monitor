@@ -1223,7 +1223,7 @@ class Monitor:
     def _topics_payload(self) -> dict:
         """Settings → Topics: the topics of the works kept plus the muted ones,
         [{topic, key, works, muted}] ordered by key, and the muted keys."""
-        muted = [clean_text(t, STR_CAPS["key"]) for t in store_module.muted_topics()]
+        muted = store_module.muted_topics()
         counts = []
         st = self._ensure_store()
         if st is not None:
@@ -1231,21 +1231,39 @@ class Monitor:
                 counts = st.topic_counts()
             except Exception as exc:  # noqa: BLE001
                 log_diag(f"topic list failed: {exc}", self._err)
+        # Rows by the exact key; the panel gets the key as hex ("id") to send back,
+        # and only cleaned text to show ("topic", "key").
+        def row(key, topic, works):
+            shown = clean_text(topic, STR_CAPS["topic"]) or clean_text(key, STR_CAPS["topic"]) or "…"
+            return {"id": key.encode("utf-8").hex(), "topic": shown,
+                    "key": clean_text(key, STR_CAPS["key"]), "works": works,
+                    "muted": key in muted}
         rows = {}
         for entry in counts:
-            key = clean_text(entry.get("key"), STR_CAPS["key"])
-            if key:
-                rows[key] = {"topic": clean_text(entry.get("topic"), STR_CAPS["topic"]) or key,
-                             "key": key, "works": _clean_int(entry.get("works")),
-                             "muted": key in muted}
+            key = entry.get("key")
+            if isinstance(key, str) and key:
+                rows[key] = row(key, entry.get("topic"), _clean_int(entry.get("works")))
         for key in muted:
-            rows.setdefault(key, {"topic": clean_text(key, STR_CAPS["topic"]), "key": key,
-                                  "works": 0, "muted": True})
-        return {"topics": [rows[k] for k in sorted(rows)], "muted_topics": muted}
+            if key not in rows:
+                rows[key] = row(key, key, 0)
+        return {"topics": [rows[k] for k in sorted(rows)],
+                "muted_topics": [clean_text(t, STR_CAPS["key"]) for t in muted]}
 
     @staticmethod
     def _clean_topic_param(params: dict):
-        topic = params.get("topic")
+        """The topic of topic_mute / topic_delete: "topic_id" (the hex of a key from
+        Settings → Topics, so < > & survive the way through the panel) or "topic"."""
+        topic_id = params.get("topic_id")
+        if topic_id is not None:
+            if (not isinstance(topic_id, str) or not topic_id or len(topic_id) > 4 * 2 * 60
+                    or len(topic_id) % 2 or not re.fullmatch(r"[0-9a-f]+", topic_id)):
+                return None
+            try:
+                topic = bytes.fromhex(topic_id).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                return None
+        else:
+            topic = params.get("topic")
         if not isinstance(topic, str) or not store_module.sanitize_text(topic, STR_CAPS["topic"]):
             return None
         return topic

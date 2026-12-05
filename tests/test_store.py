@@ -1270,17 +1270,34 @@ class MutedTopicTest(StoreTestCase):
             s.update(owner_pid=500, topic="Garden")
         self.assertEqual(self.counts(s), (0, 0))
 
-    def test_topics_with_markup_characters_match_what_the_panel_sends(self):
+    def test_topics_with_markup_characters_are_exact_topics(self):
         s = self.open()
         s.log("Taxes", "Done.", topic="Tax & Finance")
-        # The panel shows (and sends back) topics without < > &.
-        self.mute("Tax Finance")
+        s.log("Quiz", "Done.", topic="QA")
+        self.mute("Q&A")
         with self.assertRaises(store.TopicMuted):
-            s.log("More taxes", "Done.", topic="Tax & Finance")
-        self.assertEqual(s.delete_topic("tax finance", confirm=True), 1)
-        self.assertEqual(store.topic_key("<>"), "general")
+            s.log("Questions", "Done.", topic="q&a")
+        s.log("More quiz", "Done.", topic="QA")  # a different topic: still recorded
+        self.assertEqual(s.delete_topic("Q&A", confirm=True), 0)
+        self.assertEqual(s.delete_topic("tax & finance", confirm=True), 1)
+        self.assertEqual([w["title"] for w in s.list(topic="QA", days=7)], ["More quiz", "Quiz"])
+        # Markup-only topics are their own topic, not the default one.
+        self.assertNotEqual(store.topic_key("<>"), store.topic_key(""))
+        self.mute("&")
+        s.log("Plain", "Done.")  # default topic still recorded
+
+    def test_history_filter_ignores_markup_the_panel_cannot_show(self):
+        s = self.open()
         s.log("A", "Done.", topic="R&D")
         self.assertEqual([w["title"] for w in s.list(topic="RD", days=7)], ["A"])
+        self.assertEqual(s.report(days=7, topic="R&D")["filters"]["topic"], "R&D")
+
+    def test_older_overlong_muted_keys_still_match(self):
+        s = self.open()
+        topic = "ß" * 60
+        self.mute(topic.casefold())  # 120 characters, as an older version stored it
+        with self.assertRaises(store.TopicMuted):
+            s.log("Long", "Done.", topic=topic)
 
     def test_topic_key_is_idempotent_and_capped(self):
         long_topic = "ß" * 60

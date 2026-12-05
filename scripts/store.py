@@ -440,14 +440,22 @@ def agent_key(name) -> str | None:
 _TOPIC_MARKUP = str.maketrans("", "", "<>&")
 
 
+def _key_norm(text) -> str:
+    """Spaces collapsed, casefolded, capped at 60 (casefold can make text longer)."""
+    return " ".join(str(text).split()).casefold()[: CAPS["topic"]].rstrip()
+
+
 def topic_key(topic) -> str:
-    """The form topics are compared in: cleaned like a stored topic (capped at 60),
-    without < > & (the panel shows topics without them, and sends that text back),
-    spaces collapsed, casefolded and capped again (casefold can make text longer).
-    Idempotent: topic_key(topic_key(t)) == topic_key(t).  Empty is the default topic."""
-    text = (sanitize_text(topic, CAPS["topic"]) or "").translate(_TOPIC_MARKUP)
-    text = " ".join(text.split()) or DEFAULT_TOPIC
-    return text.casefold()[: CAPS["topic"]].rstrip()
+    """The exact form topics are switched off and deleted by: cleaned like a stored
+    topic, spaces collapsed, casefolded, capped.  "Q&A" and "QA" stay different
+    topics.  Idempotent on its own output.  Empty is the default topic."""
+    return _key_norm(sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC)
+
+
+def topic_loose(topic) -> str:
+    """For filters only (History, work_list, work_report): like topic_key without
+    < > &, because the panel shows topics without them.  Never used to delete."""
+    return " ".join(topic_key(topic).translate(_TOPIC_MARKUP).split())
 
 
 def muted_topics(config=None) -> list:
@@ -463,8 +471,10 @@ def muted_topics(config=None) -> list:
     for item in itertools.islice(raw, MAX_MUTED_TOPICS * 4):
         if not isinstance(item, str) or not sanitize_text(item, CAPS["topic"]):
             continue
-        key = topic_key(item)
-        if key in seen:
+        # A stored entry is already a key: normalize it without cleaning it again
+        # (older versions could store keys longer than 60 after casefold).
+        key = _key_norm(item)
+        if not key or key in seen:
             continue
         seen.add(key)
         out.append(key)
@@ -1223,8 +1233,8 @@ class Store:
             params["cutoff"] = _iso(cutoff)
         clean_topic = sanitize_text(topic, CAPS["topic"]) if topic is not None else ""
         if clean_topic:
-            where.append("aim_topic_key(topic) = :topic_key")
-            params["topic_key"] = topic_key(clean_topic)
+            where.append("aim_topic_loose(topic) = :topic_loose")
+            params.update(topic=clean_topic, topic_loose=topic_loose(clean_topic))
         clean_agent = sanitize_text(agent, CAPS["agent"]) if agent is not None else ""
         if clean_agent:
             where.append("agent = :agent COLLATE NOCASE")
@@ -1639,6 +1649,7 @@ def open_store(data_dir: str | None = None, *, clock=None, proc_root: str = "/pr
                                isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.create_function("aim_topic_key", 1, topic_key, deterministic=True)
+        conn.create_function("aim_topic_loose", 1, topic_loose, deterministic=True)
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         if str(mode).lower() != "wal":
