@@ -2080,18 +2080,18 @@ PanelKeyCatcher {
             spacing: Style.space(6)
             opacity: summaryChips.fits ? 1 : 0
             enabled: summaryChips.fits
+            // Only what the header above does not already say: while something
+            // runs the header shows the running work, so today's total and the
+            // connected agents move here; otherwise the header shows both.
+            // (The running count is always in the header.)
             SummaryChip {
               visible: root.activeWorks.length > 0
-              dotColor: root.green
-              label: root.tn("heroActiveN", root.activeWorks.length)
-              onActivated: root.setPage("today")
-            }
-            SummaryChip {
               label: root.tn("heroToday", root.doneToday.length)
                 + (root.todaySeconds > 0 ? " · " + root.durationText(root.todaySeconds) : "")
               onActivated: root.setPage("today")
             }
             SummaryChip {
+              visible: root.activeWorks.length > 0
               label: root.connectedCount > 0 ? root.tn("heroConnectedN", root.connectedCount) : root.t("heroNoneConnected")
               onActivated: root.setPage("map")
             }
