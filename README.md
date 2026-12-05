@@ -90,6 +90,7 @@ The ⓘ button in the panel opens the full help in your language.
 Keys in the panel: **1** to **4** switch between Map, Today, History and Stats,
 **?** opens the help, **Esc** goes back or closes.
 Drag the corner to make the panel bigger; **Settings → Panel size** to reset.
+Drag the top of the panel (or ⠿) to move it; **Reset position** puts it back under the icon.
 
 - **An agent writes no notes**: close the agent and start it again after
   connecting, and check on the Map that it has a line to AI Monitor.
@@ -123,7 +124,8 @@ Settings:
   older finished tasks right away.
 - **Corners**: the shape of cards and controls.
 - **Panel size**: width 380 to 900 px (450 by default) and height (Auto, or
-  360 to 1000 px), also set by dragging the panel's corner; **Reset size**.
+  360 to 1000 px), also set by dragging the panel's corner; **Reset size**, and
+  **Reset position** for a panel you moved.
   From 680 px wide the pages use two columns: the Map beside the agent card
   (or what runs now and what finished today), cards side by side, taller
   timelines with titles, and on Stats summary cards and, for 30 days or All,
@@ -135,7 +137,7 @@ Settings:
 - **Clear all history…**: asks twice, then deletes every finished task.
   Tasks still running stay until they finish.
 
-Language, corners and panel size are kept in the widget's entry in the shell settings;
+Language, corners, panel size and position are kept in the widget's entry in the shell settings;
 the rest in `~/.config/ai-monitor/config.json`.
 
 ## Install & remove

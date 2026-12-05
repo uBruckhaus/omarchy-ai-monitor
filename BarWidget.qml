@@ -100,6 +100,28 @@ Ui.BarWidget {
   function setPanelHeight(h) { root.setPanelGeometry(root.panelWidthSetting, h) }
   function resetPanelGeometry() { root.setPanelGeometry(root.panelWidthDefault, 0) }
 
+  // Saved panel position, the same way: panelOffsetX / panelOffsetY, screen
+  // pixels away from where the shell puts the panel (under the bar icon); 0/0 is
+  // stored as no key. Dragging the panel's header writes them (Panel.qml), which
+  // also keeps the panel fully on its screen whatever these numbers say.
+  readonly property int panelOffsetLimit: 10000
+  function clampPanelOffset(value) {
+    var n = value === null || value === undefined || value === "" ? NaN : Math.round(Number(value))
+    return isFinite(n) ? Math.max(-root.panelOffsetLimit, Math.min(root.panelOffsetLimit, n)) : 0
+  }
+  readonly property int panelOffsetXSetting: root.clampPanelOffset(root.setting("panelOffsetX", 0))
+  readonly property int panelOffsetYSetting: root.clampPanelOffset(root.setting("panelOffsetY", 0))
+  function setPanelOffset(x, y) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var ox = root.clampPanelOffset(x)
+    var oy = root.clampPanelOffset(y)
+    var next = Object.assign({}, root.settings || {})
+    if (ox === 0) delete next.panelOffsetX; else next.panelOffsetX = ox
+    if (oy === 0) delete next.panelOffsetY; else next.panelOffsetY = oy
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+  function resetPanelPosition() { root.setPanelOffset(0, 0) }
+
   // ------------------------------------------------------------------ window
   // AI Monitor can also open as a normal window (MonitorWindow.qml, the panel's
   // "Open in window" button). Its size is saved in this widget's shell.json entry

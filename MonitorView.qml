@@ -31,15 +31,25 @@ PanelKeyCatcher {
   // pulses and page data run only then). fixedHeight: the view has a set height
   // and the page scrolls inside it (a panel with a set height, the window);
   // otherwise the host grows with the page (pageHeight). popOutAvailable: show
-  // the "Open in window" button (the panel only).
+  // the "Open in window" button (the panel only). movable: the header moves the
+  // host (the panel only; the window is moved by the window manager), moving:
+  // the host says a move is under way.
   property bool active: false
   property bool fixedHeight: false
   property bool popOutAvailable: false
+  property bool movable: false
+  property bool moving: false
   readonly property real pageHeight: column.implicitHeight
   // Esc on the main page (the panel closes), a "More plugins" card opened, and
   // the "Open in window" button: the host decides what they do.
   signal dismissRequested()
   signal popOutRequested()
+  // A drag on the header (empty parts and the ⠿ grip), in window coordinates:
+  // the host moves itself and saves the place when the button is let go.
+  signal moveStarted(real x, real y)
+  signal moveUpdated(real x, real y)
+  signal moveFinished()
+  signal moveCanceled()
 
   readonly property color fg: Commons.Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.45)
@@ -60,6 +70,7 @@ PanelKeyCatcher {
   readonly property int panelHeightMax: hostWidget ? hostWidget.panelHeightMax : 1000
   readonly property int panelWidthSetting: hostWidget ? hostWidget.panelWidthSetting : 450
   readonly property int panelHeightSetting: hostWidget ? hostWidget.panelHeightSetting : 0
+  readonly property bool panelMoved: hostWidget ? (hostWidget.panelOffsetXSetting !== 0 || hostWidget.panelOffsetYSetting !== 0) : false
 
   // ------------------------------------------------------------------ wide layout
   // From 680 px on, pages use two columns (at most two: at 900 px each column is
@@ -636,6 +647,29 @@ PanelKeyCatcher {
   }
 
   // ------------------------------------------------------------------ small parts
+  // Moves the host while dragged (only where the host is movable, the panel).
+  // Positions are in window coordinates: the panel's card moves under the
+  // mouse, its full-screen window does not.
+  component MoveArea: MouseArea {
+    id: moveArea
+    enabled: root.movable
+    acceptedButtons: Qt.LeftButton
+    hoverEnabled: root.movable
+    preventStealing: true
+    cursorShape: root.movable ? Qt.SizeAllCursor : Qt.ArrowCursor
+    onPressed: function(mouse) {
+      var p = moveArea.mapToItem(null, mouse.x, mouse.y)
+      root.moveStarted(p.x, p.y)
+    }
+    onPositionChanged: function(mouse) {
+      if (!moveArea.pressed) return
+      var p = moveArea.mapToItem(null, mouse.x, mouse.y)
+      root.moveUpdated(p.x, p.y)
+    }
+    onReleased: root.moveFinished()
+    onCanceled: root.moveCanceled()
+  }
+
   component Caption: Text {
     textFormat: Text.PlainText
     color: root.dim
@@ -1439,11 +1473,35 @@ PanelKeyCatcher {
             Text { id: heroTitle; visible: false; textFormat: Text.PlainText; text: "W"; font.family: root.font; font.pixelSize: Style.font.title; font.bold: true }
             Text { id: heroBody; visible: false; textFormat: Text.PlainText; text: "W"; font.family: root.font; font.pixelSize: Style.font.body; font.bold: true }
             Text { id: heroMeta; visible: false; textFormat: Text.PlainText; text: "W"; font.family: root.font; font.pixelSize: Style.font.caption; font.bold: true }
+            // The move grip (the panel only): drag it, or the header's empty
+            // parts, to move the panel; the place is saved when it is let go.
+            Item {
+              id: moveGrip
+              visible: root.movable
+              x: 0
+              y: gearButton.y
+              height: gearButton.height
+              width: Math.round(gearButton.height * 0.75)
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "\u283F"
+                color: gripMove.containsMouse || root.moving ? Commons.Color.accent : root.dim
+                font.family: root.font
+                font.pixelSize: Style.font.body
+              }
+              MoveArea { id: gripMove; anchors.fill: parent }
+              PanelToolTip {
+                visible: gripMove.containsMouse && !root.moving
+                text: root.t("moveTip")
+                fontFamily: root.font
+              }
+            }
             // Open in window (the panel only): the panel closes, the window opens.
             Button {
               id: popOutButton
               visible: root.popOutAvailable
-              x: 0
+              x: moveGrip.visible ? moveGrip.width + Style.space(6) : 0
               y: gearButton.y
               height: gearButton.height
               width: height
@@ -1460,7 +1518,8 @@ PanelKeyCatcher {
             }
             Button {
               id: helpButton
-              x: popOutButton.visible ? popOutButton.x + popOutButton.width + Style.space(6) : 0
+              x: popOutButton.visible ? popOutButton.x + popOutButton.width + Style.space(6)
+                : (moveGrip.visible ? moveGrip.width + Style.space(6) : 0)
               y: gearButton.y
               height: gearButton.height
               width: height
@@ -1503,6 +1562,9 @@ PanelKeyCatcher {
             font.pixelSize: Style.font.display
           }
         }
+        // The header's empty parts move the panel (below the hero's buttons,
+        // which take their own clicks).
+        MoveArea { anchors.fill: parent; z: -1 }
       }
 
       // ================================================================ help
@@ -1544,7 +1606,7 @@ PanelKeyCatcher {
             HelpSection {
               title: root.t("helpReadTitle")
               lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats"), root.t("helpKeys"),
-                      root.t("helpResize"), root.t("helpWindow")]
+                      root.t("helpResize"), root.t("helpMove"), root.t("helpWindow")]
             }
             HelpSection {
               title: root.t("helpOffTitle")
@@ -1807,6 +1869,19 @@ PanelKeyCatcher {
                     iconSize: Style.font.caption
                     enabled: root.panelWidthSetting !== root.panelWidthDefault || root.panelHeightSetting !== 0
                     onClicked: if (root.hostWidget) root.hostWidget.resetPanelGeometry()
+                  }
+                  // Back under the bar icon (the panel's header drag moves it).
+                  Button {
+                    text: root.t("resetPosition")
+                    iconText: "\u{F0450}"
+                    bordered: true
+                    radius: root.corners.control
+                    foreground: root.fg
+                    fontFamily: root.font
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.caption
+                    enabled: root.panelMoved
+                    onClicked: if (root.hostWidget && typeof root.hostWidget.resetPanelPosition === "function") root.hostWidget.resetPanelPosition()
                   }
                 }
               }
