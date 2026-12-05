@@ -12,7 +12,7 @@ Protocol:
   stdin (one JSON object per line, <= 64 KiB):
     {"cmd":"refresh", "id":...}
     {"cmd":"history", "id":..., "days":30, "topic":null, "agent":null}
-    {"cmd":"work", "id":..., "work_id":"w-..."}   (also accepts {"cmd":"work","id":"w-..."})
+    {"cmd":"work", "id":..., "work_id":"w-..."}   ("id" is always the request id)
     {"cmd":"stats", "id":..., "period":"7d"|"30d"|"all"}
     {"cmd":"connect", "id":..., "agent":"claude"}
     {"cmd":"disconnect", "id":..., "agent":"claude"}
@@ -20,6 +20,10 @@ Protocol:
     {"cmd":"guide", "id":..., "agent":"codex"}
     {"cmd":"export", "id":..., "days":30, "fmt":"markdown"|"json"}
     {"cmd":"quit", "id":...}
+
+Every text is plain and length-capped; the guide's config_snippet and rule_text
+keep their indentation and characters such as < > & (they are copied into
+config files), so QML must show them with textFormat: Text.PlainText.
 
 Python 3 standard library only.  No network, no subprocesses.
 """
@@ -146,6 +150,22 @@ def clean_text(value, cap: int = 300, *, multiline: bool = False) -> str:
         text = _SPACES.sub(" ", text).strip()
     if len(text) > cap:
         text = text[: max(1, cap - 1)].rstrip() + "…"
+    return text
+
+
+def clean_code(value, cap: int) -> str:
+    """Plain text that is copied verbatim (config snippets, rule text).
+
+    Control characters are removed, but indentation and < > & are kept, so the
+    text still works when pasted.  QML must display it as Text.PlainText.
+    """
+    if value is None:
+        return ""
+    text = str(value)[: cap + 1024]
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    text = _CONTROL_MULTI.sub("", text)
+    if len(text) > cap:
+        text = text[: max(1, cap - 1)] + "…"
     return text
 
 
@@ -393,12 +413,8 @@ def _sanitize_guide(raw_guide: dict) -> dict:
     return {
         "title": clean_text(raw_guide.get("title"), STR_CAPS["title"]),
         "steps": steps,
-        "config_snippet": clean_text(
-            raw_guide.get("config_snippet"), STR_CAPS["snippet"], multiline=True
-        ),
-        "rule_text": clean_text(
-            raw_guide.get("rule_text"), STR_CAPS["snippet"], multiline=True
-        ),
+        "config_snippet": clean_code(raw_guide.get("config_snippet"), STR_CAPS["snippet"]),
+        "rule_text": clean_code(raw_guide.get("rule_text"), STR_CAPS["snippet"]),
     }
 
 
@@ -590,6 +606,10 @@ def db_fingerprint(db_path: str | None):
     return (_file_sig(db_path), _file_sig(db_path + "-wal"))
 
 
+def _ino(sig):
+    return sig[2] if sig else None
+
+
 # --------------------------------------------------------------------------
 # Monitor helper
 # --------------------------------------------------------------------------
@@ -617,6 +637,7 @@ class Monitor:
         self._clock = clock
         self.store = None
         self.store_error: str | None = None
+        self._store_ino = None
         self._last_fp = None
 
     def close(self) -> None:
@@ -645,10 +666,13 @@ class Monitor:
                 kwargs["clock"] = self._clock
             self.store = self._open_store_fn(self.data_dir, **kwargs)
             self.store_error = None
+            self._store_ino = _ino(_file_sig(self._db_path()))
         except Exception as exc:  # noqa: BLE001
             self.store = None
-            self.store_error = clean_text(exc, STR_CAPS["error"]) or "Could not open the work log."
-            log_diag(f"store open failed: {self.store_error}", self._err)
+            error = clean_text(exc, STR_CAPS["error"]) or "Could not open the work log."
+            if error != self.store_error:  # retried every poll: log each new reason once
+                log_diag(f"store open failed: {error}", self._err)
+            self.store_error = error
         return self.store
 
     def _db_path(self) -> str | None:
@@ -668,10 +692,18 @@ class Monitor:
             return [], False
         return _sanitize_agents(raw)
 
+    def _fingerprint(self):
+        """Database + WAL signature and the local day (a new day changes "today")."""
+        now = self._clock() if self._clock is not None else time.time()
+        day = _dt.datetime.fromtimestamp(int(now)).date()
+        return db_fingerprint(self._db_path()), day
+
     def build_snapshot(self) -> dict:
         truncated = False
         error_text = None
         st = self._ensure_store()
+        # Taken before reading, so a write during the read is seen at the next poll.
+        self._last_fp = self._fingerprint()
         if st is None:
             today_data = _empty_today()
             stats7_data = _empty_stats("7d")
@@ -702,19 +734,19 @@ class Monitor:
         }
         if truncated:
             snapshot["truncated"] = True
-        self._last_fp = db_fingerprint(self._db_path())
         return enforce_snapshot_cap(snapshot, self.max_snapshot_bytes)
 
     def _db_changed(self) -> bool:
         if self.store is None:
-            self._ensure_store()
-            if self.store is not None:
-                return True
-        fp = db_fingerprint(self._db_path())
-        if fp != self._last_fp:
-            self._last_fp = fp
-            return True
-        return False
+            return self._ensure_store() is not None
+        fp = self._fingerprint()
+        if fp == self._last_fp:
+            return False
+        if _ino(fp[0][0]) != self._store_ino:
+            # Database removed or replaced: the open connection still reads the
+            # old file, so drop it; build_snapshot() opens the current one.
+            self.close()
+        return True
 
     def _result(self, req_id, cmd: str | None, ok: bool, message: str, **extra) -> dict:
         res = {
@@ -734,8 +766,8 @@ class Monitor:
 
         Returns ``(result_dict, emit_snapshot, should_quit)``.
         """
-        req_id = _clean_req_id(obj.get("req_id") if "req_id" in obj else obj.get("id"))
-        raw_cmd = obj.get("cmd") if "cmd" in obj else obj.get("command")
+        req_id = _clean_req_id(obj.get("id"))
+        raw_cmd = obj.get("cmd")
         if not isinstance(raw_cmd, str) or not raw_cmd.strip():
             return (
                 self._result(req_id, None, False, 'Missing "cmd" field.'),
@@ -743,9 +775,7 @@ class Monitor:
                 False,
             )
         cmd = raw_cmd.strip().lower()
-        params = dict(obj)
-        if isinstance(obj.get("params"), dict):
-            params.update(obj["params"])
+        params = obj
 
         if cmd == "quit":
             return self._result(req_id, "quit", True, "Stopping."), False, True
@@ -767,7 +797,7 @@ class Monitor:
             return self._cmd_history(req_id, params), True, False
 
         if cmd == "work":
-            return self._cmd_work(req_id, obj, params), True, False
+            return self._cmd_work(req_id, params), True, False
 
         if cmd == "stats":
             return self._cmd_stats(req_id, params), True, False
@@ -808,17 +838,11 @@ class Monitor:
         label = "1 work" if count == 1 else f"{count} works"
         return self._result(req_id, "history", True, f"Loaded {label}.", **extra)
 
-    def _cmd_work(self, req_id, raw_obj: dict, params: dict) -> dict:
+    def _cmd_work(self, req_id, params: dict) -> dict:
         st = self._ensure_store()
         if st is None:
             return self._result(req_id, "work", False, self.store_error or "Work log unavailable.")
-        work_id = None
-        if isinstance(raw_obj.get("params"), dict):
-            work_id = raw_obj["params"].get("work_id") or raw_obj["params"].get("id")
-        if work_id is None:
-            work_id = params.get("work_id")
-        if work_id is None:
-            work_id = raw_obj.get("id")
+        work_id = params.get("work_id")
         if not isinstance(work_id, str) or not work_id.strip():
             return self._result(req_id, "work", False, "A work id is required.")
         try:
@@ -945,7 +969,7 @@ class Monitor:
             return self.handle_command(obj)
         except Exception as exc:  # noqa: BLE001
             log_diag(f"unexpected error: {type(exc).__name__}: {exc}", self._err)
-            req_id = _clean_req_id(obj.get("req_id") if "req_id" in obj else obj.get("id"))
+            req_id = _clean_req_id(obj.get("id"))
             return self._result(req_id, None, False, "Internal error handling command."), False, False
 
     def _write(self, out_stream, obj: dict) -> bool:

@@ -264,8 +264,8 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
             self.assertEqual(len(res["days"][0]["works"]), 1)
             _ = harness.next_msg()  # trailing snapshot
 
-            # 5. work (using {"cmd": "work", "id": work_id} form AND work_id form)
-            harness.send({"cmd": "work", "id": w["id"]})
+            # 5. work ("id" is the request id, "work_id" the work)
+            harness.send({"cmd": "work", "id": "r-work", "work_id": w["id"]})
             res = harness.next_msg()
             self.assertTrue(res["ok"])
             self.assertEqual(res["work"]["id"], w["id"])
@@ -401,7 +401,8 @@ class TestMonitorCommandsAndErrors(MonitorTestBase):
             res = harness.next_msg()
             self.assertTrue(res["ok"])
             self.assertNotIn("<", res["guide"]["title"])
-            self.assertNotIn("&", res["guide"]["rule_text"])
+            # rule_text/config_snippet are copied verbatim (shown as Text.PlainText).
+            self.assertEqual(res["guide"]["rule_text"], "Use work_start & work_finish <plain>.")
             self.assertNotIn("\x07", res["guide"]["steps"][1])
             _ = harness.next_msg()
 
@@ -573,6 +574,152 @@ class TestMonitorDbChangeAndCaps(MonitorTestBase):
         self.assertLessEqual(len(monitor._encode_line(capped)), 3000)
         self.assertTrue(capped.get("truncated"))
         self.assertEqual(capped["days"][0]["works"][0]["id"], "w-new")
+
+
+class TestMonitorReviewFixes(MonitorTestBase):
+    """Behaviour fixes from the M4 review (each test failed before its fix)."""
+
+    def _wait_for(self, harness, predicate, timeout: float = 2.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail("expected snapshot did not arrive")
+            try:
+                msg = harness.next_msg(timeout=remaining)
+            except queue.Empty:
+                self.fail("expected snapshot did not arrive")
+            if msg.get("type") == "snapshot" and predicate(msg):
+                return msg
+
+    def _seed(self, title: str) -> dict:
+        with store_module.open_store(self.data_dir, clock=lambda: T0) as writer:
+            return writer.log(title, "Done.", started_at=_iso(T0 - 600),
+                              duration_minutes=5)
+
+    def test_replaced_database_is_reopened(self):
+        self._seed("Old work")
+        mon = monitor.Monitor(data_dir=self.data_dir, poll_interval=0.1,
+                              err_stream=self.err_buf, clock=lambda: T0)
+        harness = PipeHarness(mon)
+        try:
+            snap0 = harness.next_msg()
+            self.assertEqual([w["title"] for w in snap0["today"]["done"]], ["Old work"])
+            db_path = os.path.join(self.data_dir, store_module.DB_NAME)
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.unlink(db_path + suffix)
+                except FileNotFoundError:
+                    pass
+            self._seed("New work")
+            snap = self._wait_for(
+                harness,
+                lambda s: [w["title"] for w in s["today"]["done"]] == ["New work"],
+            )
+            self.assertIsNone(snap["error"])
+        finally:
+            harness.stop()
+
+    def test_local_day_change_pushes_snapshot_without_db_change(self):
+        now = [T0]
+        mon = monitor.Monitor(data_dir=self.data_dir, poll_interval=0.1,
+                              err_stream=self.err_buf, clock=lambda: now[0])
+        harness = PipeHarness(mon)
+        try:
+            day0 = harness.next_msg()["today"]["day"]
+            now[0] = T0 + 86400
+            snap = self._wait_for(harness, lambda s: s["today"]["day"] != day0)
+            self.assertGreater(snap["today"]["day"], day0)
+        finally:
+            harness.stop()
+
+    def test_write_during_snapshot_read_is_not_missed(self):
+        data_dir = self.data_dir
+        wrote = []
+
+        def open_with_late_write(path, **kwargs):
+            real = store_module.open_store(path, **kwargs)
+            original_active = real.active
+
+            def active():
+                result = original_active()
+                if not wrote:
+                    wrote.append(True)
+                    with store_module.open_store(data_dir, clock=lambda: T0) as writer:
+                        writer.start("Late work", agent="Claude Code")
+                return result
+
+            real.active = active
+            return real
+
+        mon = monitor.Monitor(data_dir=data_dir, poll_interval=0.1,
+                              open_store_fn=open_with_late_write,
+                              err_stream=self.err_buf, clock=lambda: T0)
+        harness = PipeHarness(mon)
+        try:
+            snap0 = harness.next_msg()
+            self.assertEqual(snap0["today"]["live"], [])
+            snap = self._wait_for(
+                harness,
+                lambda s: [w["title"] for w in s["today"]["live"]] == ["Late work"],
+            )
+            self.assertEqual(snap["type"], "snapshot")
+        finally:
+            harness.stop()
+
+    def test_store_open_failure_is_logged_once(self):
+        real_dir = os.path.join(self.root, "real-data")
+        os.makedirs(real_dir, mode=0o700)
+        bad_link = os.path.join(self.root, "bad-data-link")
+        os.symlink(real_dir, bad_link)
+        mon = monitor.Monitor(data_dir=bad_link, poll_interval=0.05,
+                              err_stream=self.err_buf, clock=lambda: T0)
+        harness = PipeHarness(mon)
+        try:
+            snap = harness.next_msg()
+            self.assertIsNotNone(snap["error"])
+            time.sleep(0.5)  # about ten polls with the store still failing
+        finally:
+            harness.stop()
+        self.assertEqual(self.err_buf.getvalue().count("store open failed"), 1)
+
+    def test_guide_snippets_keep_indentation_and_markers(self):
+        fake = FakeConnectModule()
+        yaml_snippet = "extensions:\n  ai-monitor:\n    enabled: true\n    cmd: \"/a&b/x\"\n"
+        rule = "<!-- ai-monitor:start -->\n## AI Monitor\nUse work_start.\n<!-- ai-monitor:end -->"
+        fake.guide = lambda agent_id, *, home=None: {
+            "title": "Connect Goose",
+            "steps": ["Paste it."],
+            "config_snippet": yaml_snippet + "\x07",
+            "rule_text": rule,
+        }
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=fake,
+                              err_stream=self.err_buf, clock=lambda: T0)
+        try:
+            res, _snap, _quit = mon.handle_command({"cmd": "guide", "id": "g", "agent": "goose"})
+        finally:
+            mon.close()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["guide"]["config_snippet"], yaml_snippet)
+        self.assertEqual(res["guide"]["rule_text"], rule)
+
+    def test_work_command_uses_work_id_only(self):
+        w = self._seed("Detail work")
+        mon = monitor.Monitor(data_dir=self.data_dir, err_stream=self.err_buf,
+                              clock=lambda: T0)
+        try:
+            res, _s, _q = mon.handle_command({"cmd": "work", "id": "r1", "work_id": w["id"]})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["id"], "r1")
+            self.assertEqual(res["work"]["id"], w["id"])
+            # "id" is only the request id; it is never read as the work id.
+            res, _s, _q = mon.handle_command({"cmd": "work", "id": w["id"]})
+            self.assertFalse(res["ok"])
+            # No alias fields.
+            res, _s, _q = mon.handle_command({"command": "refresh", "id": "r2"})
+            self.assertFalse(res["ok"])
+        finally:
+            mon.close()
 
 
 class TestMonitorSubprocessRoundTrip(MonitorTestBase):
