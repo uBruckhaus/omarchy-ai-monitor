@@ -4,6 +4,25 @@ An Omarchy bar widget that keeps a simple diary of the work your AI assistants
 do for you: writing and editing texts, research, planning, learning,
 translating, emails, spreadsheets, home automation, pictures, websites and more.
 
+![AI Monitor: the bar panel, the window and the topic switches](preview.png)
+
+**Made for everyone, not only for developers.** You don't need to know what
+an MCP server is or edit any settings file:
+
+- **Connect by dragging.** Drag an agent onto AI Monitor in the middle of the
+  map. AI Monitor makes the change for you, and **Undo** puts it back.
+- **Plain words.** Every finished task comes back as a short note: what was
+  done, a summary and how long it took. No code, no diffs.
+- **Private topics stay private.** In Settings → Topics you switch a topic
+  off, and AI Monitor stores nothing about it from then on.
+- **Where you want it.** A quick look from the bar, or the same pages as a
+  normal window that you move, tile or maximize.
+- **Built-in help in 8 languages**, with a 3-step start.
+
+| The window | Statistics | Choose what is recorded |
+|---|---|---|
+| ![Map in the window](docs/screenshots/window-map.png) | ![Stats](docs/screenshots/window-stats.png) | ![Settings with topics](docs/screenshots/window-settings.png) |
+
 ## For everyone
 
 ### What it is
