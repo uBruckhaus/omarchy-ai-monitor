@@ -142,7 +142,7 @@ class _Ctx:
         if home is None:
             self.home = os.path.abspath(os.path.expanduser("~"))
             xdg = os.environ.get("XDG_CONFIG_HOME", "")
-            self.xdg = xdg if os.path.isabs(xdg) else os.path.join(self.home, ".config")
+            self.xdg = os.path.abspath(xdg) if os.path.isabs(xdg) else os.path.join(self.home, ".config")
             self.data_dir = store.default_data_dir()
         else:
             # An explicit home pins every path below it (tests, previews).

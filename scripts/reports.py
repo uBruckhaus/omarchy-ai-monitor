@@ -457,7 +457,12 @@ def _prepare_export_dir(path: str) -> str:
                 f"Refusing export folder {abs_path}: other users can write to it."
             )
         if stat.S_IMODE(st.st_mode) != 0o700:
-            os.fchmod(fd, 0o700)
+            try:
+                os.fchmod(fd, 0o700)
+            except OSError as exc:
+                raise ReportError(
+                    f"Could not set the export folder {abs_path} to owner-only: {exc.strerror}"
+                ) from None
     finally:
         os.close(fd)
     return abs_path

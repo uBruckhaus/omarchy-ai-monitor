@@ -483,5 +483,16 @@ class TestExport(ReportsTestBase):
             reports.export(self.st, fmt="html")
 
 
+class ExportDirChmodFailureTest(unittest.TestCase):
+    def test_chmod_failure_becomes_report_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "exports")
+            os.mkdir(target, 0o755)
+            os.chmod(target, 0o755)
+            with mock.patch.object(reports.os, "fchmod", side_effect=PermissionError(1, "Operation not permitted")):
+                with self.assertRaises(reports.ReportError):
+                    reports._prepare_export_dir(target)
+
+
 if __name__ == "__main__":
     unittest.main()

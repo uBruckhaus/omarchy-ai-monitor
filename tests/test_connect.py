@@ -894,5 +894,13 @@ class GuardTest(ConnectTestCase):
         self.violations.clear()
 
 
+class XdgTrailingSlashTest(unittest.TestCase):
+    def test_xdg_config_home_is_normalized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp + "/xdg/"}):
+                ctx = connect._Ctx(None)
+            self.assertEqual(ctx.xdg, os.path.abspath(tmp + "/xdg"))
+
+
 if __name__ == "__main__":
     unittest.main()
