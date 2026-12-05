@@ -915,6 +915,168 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
             mon.close()
 
 
+class TestMonitorTopics(MonitorTestBase):
+    """Settings → Topics: topic_mute / topic_delete and the topics in the settings result."""
+
+    def _mon(self):
+        return monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                               err_stream=self.err_buf)
+
+    def _path(self):
+        return os.path.join(self.config_home, "ai-monitor", "config.json")
+
+    def _config(self):
+        with open(self._path(), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _seed(self):
+        st = store_module.open_store(self.data_dir)
+        try:
+            st.log("Fix the header", "Done.", topic="Website")
+            st.log("New photos", "Done.", topic="website")
+            st.log("Write the newsletter", "Done.", topic="Newsletter")
+            st.start("Still running", topic="Website")
+        finally:
+            st.close()
+
+    def test_settings_result_lists_topics_and_muted_ones(self):
+        self._seed()
+        mon = self._mon()
+        try:
+            res, emit, _q = mon.handle_command({"cmd": "settings", "id": "s"})
+            self.assertTrue(res["ok"])
+            self.assertFalse(emit)
+            self.assertEqual(res["muted_topics"], [])
+            self.assertEqual(res["topics"], [
+                {"topic": "Newsletter", "key": "newsletter", "works": 1, "muted": False},
+                {"topic": "website", "key": "website", "works": 2, "muted": False},
+            ])
+        finally:
+            mon.close()
+
+    def test_topic_mute_writes_config_and_stops_recording(self):
+        self._seed()
+        folder = os.path.dirname(self._path())
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        with open(self._path(), "w", encoding="utf-8") as fh:
+            json.dump({"retention_days": 90, "future_key": "kept"}, fh)
+        os.chmod(self._path(), 0o600)
+        mon = self._mon()
+        try:
+            res, emit, _q = mon.handle_command({"cmd": "topic_mute", "id": "m1",
+                                               "topic": "  WEBSITE ", "mute": True})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            self.assertEqual(res["muted_topics"], ["website"])
+            self.assertEqual(self._config(), {"retention_days": 90, "future_key": "kept",
+                                              "muted_topics": ["website"]})
+            self.assertEqual(stat.S_IMODE(os.stat(self._path()).st_mode), 0o600)
+            self.assertEqual([n for n in os.listdir(folder) if n.endswith(".tmp")], [])
+            website = [t for t in res["topics"] if t["key"] == "website"][0]
+            self.assertEqual((website["muted"], website["works"]), (True, 2))
+            # Twice is fine; a muted topic that has no works is listed too.
+            mon.handle_command({"cmd": "topic_mute", "id": "m2", "topic": "Website", "mute": True})
+            res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "m3",
+                                              "topic": "Holiday trip", "mute": True})
+            self.assertEqual(res["muted_topics"], ["website", "holiday trip"])
+            self.assertIn({"topic": "holiday trip", "key": "holiday trip", "works": 0,
+                           "muted": True}, res["topics"])
+            st = store_module.open_store(self.data_dir)
+            try:
+                with self.assertRaises(store_module.TopicMuted):
+                    st.log("Another", "Done.", topic="Website")
+            finally:
+                st.close()
+            res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "m4",
+                                              "topic": "website", "mute": False})
+            self.assertTrue(res["ok"])
+            self.assertEqual(self._config()["muted_topics"], ["holiday trip"])
+        finally:
+            mon.close()
+
+    def test_bad_topic_mute_values_are_refused(self):
+        mon = self._mon()
+        try:
+            for cmd in ({"topic": "Website"}, {"topic": "Website", "mute": "yes"},
+                        {"topic": "", "mute": True}, {"topic": "   ", "mute": True},
+                        {"topic": 5, "mute": True}, {"mute": True}):
+                with self.subTest(cmd=cmd):
+                    res, emit, _q = mon.handle_command(dict(cmd, cmd="topic_mute", id="x"))
+                    self.assertFalse(res["ok"])
+                    self.assertFalse(emit)
+        finally:
+            mon.close()
+        self.assertFalse(os.path.exists(self._path()))
+
+    def test_at_most_100_muted_topics(self):
+        folder = os.path.dirname(self._path())
+        os.makedirs(folder, mode=0o700)
+        with open(self._path(), "w", encoding="utf-8") as fh:
+            json.dump({"muted_topics": [f"topic {i}" for i in range(100)]}, fh)
+        os.chmod(self._path(), 0o600)
+        mon = self._mon()
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "x",
+                                              "topic": "One more", "mute": True})
+            self.assertFalse(res["ok"])
+            res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "y",
+                                              "topic": "topic 5", "mute": False})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(self._config()["muted_topics"]), 99)
+        finally:
+            mon.close()
+
+    def test_unsafe_config_is_refused(self):
+        folder = os.path.dirname(self._path())
+        os.makedirs(folder, mode=0o700)
+        with open(self._path(), "w", encoding="utf-8") as fh:
+            json.dump({"retention_days": 30}, fh)
+        os.chmod(self._path(), 0o666)
+        mon = self._mon()
+        try:
+            res, emit, _q = mon.handle_command({"cmd": "topic_mute", "id": "u",
+                                               "topic": "Website", "mute": True})
+            self.assertFalse(res["ok"])
+            self.assertFalse(emit)
+            self.assertIn("Other accounts", res["message"])
+            os.chmod(self._path(), 0o600)
+            with open(self._path(), "w", encoding="utf-8") as fh:
+                fh.write("{broken")
+            res, _e, _q = mon.handle_command({"cmd": "topic_mute", "id": "u2",
+                                              "topic": "Website", "mute": True})
+            self.assertFalse(res["ok"])
+            with open(self._path(), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "{broken")
+        finally:
+            mon.close()
+
+    def test_topic_delete_needs_confirm(self):
+        self._seed()
+        mon = self._mon()
+        try:
+            for extra in ({}, {"confirm": "yes"}, {"confirm": 1}):
+                with self.subTest(extra=extra):
+                    res, emit, _q = mon.handle_command(dict(extra, cmd="topic_delete", id="d",
+                                                            topic="Website"))
+                    self.assertFalse(res["ok"])
+                    self.assertFalse(emit)
+            res, _e, _q = mon.handle_command({"cmd": "topic_delete", "id": "d0", "topic": "",
+                                              "confirm": True})
+            self.assertFalse(res["ok"])
+            res, emit, _q = mon.handle_command({"cmd": "topic_delete", "id": "d1",
+                                               "topic": "WEBSITE", "confirm": True})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            self.assertEqual(res["deleted"], 2)
+            self.assertEqual([t["key"] for t in res["topics"]], ["newsletter"])
+            snap = mon.build_snapshot()
+            self.assertEqual([w["title"] for w in snap["today"]["live"]], ["Still running"])
+            self.assertEqual([w["title"] for w in snap["today"]["done"]], ["Write the newsletter"])
+        finally:
+            mon.close()
+        self.assertFalse(os.path.exists(self._path()))  # deleting writes no config
+
+
 class TestMonitorBilling(MonitorTestBase):
     def _mon(self):
         return monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),

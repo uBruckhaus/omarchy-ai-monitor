@@ -329,7 +329,25 @@ var STRINGS = {
       "resetSize": "Reset size",
       "resizeTip": "Drag to resize",
       "panelSizeHint": "Drag the small corner mark of the panel, or use − and +. Auto makes the panel as tall as the page.",
-      "helpResize": "Size: drag the corner to make the panel bigger; Settings → Panel size to reset."
+      "helpResize": "Size: drag the corner to make the panel bigger; Settings → Panel size to reset.",
+      "topicsTitle": "Topics",
+      "topicsHint": "Choose what is recorded. Switch a topic off and AI Monitor stores nothing for it; the agent is told the topic is not recorded. Tasks already kept stay until you delete them.",
+      "topicsEmpty": "No topics yet. They appear here once agents have recorded tasks.",
+      "topicRecorded": "Recorded",
+      "topicNotRecorded": "Not recorded",
+      "topicSwitchTip": "Record tasks of this topic or not",
+      "topicDeleteN": [
+          "Also delete its 1 task…",
+          "Also delete its {0} tasks…"
+      ],
+      "topicDeleteReally": [
+          "Really delete 1 task?",
+          "Really delete {0} tasks?"
+      ],
+      "topicDeleteHint": "Click again to delete the finished tasks of this topic. This cannot be undone.",
+      "topicOffMsg": "“{0}” is no longer recorded.",
+      "topicOnMsg": "“{0}” is recorded again.",
+      "helpTopics": "Choose what is recorded: in Settings → Topics you can switch a topic off. AI Monitor then stores nothing for it; the agent is told the topic is not recorded. Tasks already kept stay until you delete them."
   },
   de: {
       "settings": "Einstellungen",
@@ -583,7 +601,25 @@ var STRINGS = {
       "resetSize": "Größe zurücksetzen",
       "resizeTip": "Ziehen, um die Größe zu ändern",
       "panelSizeHint": "Die kleine Eckmarke des Panels ziehen oder − und + nutzen. Auto macht das Panel so hoch wie die Seite.",
-      "helpResize": "Größe: die Ecke ziehen, um das Panel größer zu machen; Einstellungen → Panelgröße setzt sie zurück."
+      "helpResize": "Größe: die Ecke ziehen, um das Panel größer zu machen; Einstellungen → Panelgröße setzt sie zurück.",
+      "topicsTitle": "Themen",
+      "topicsHint": "Wähle, was aufgezeichnet wird. Schaltest du ein Thema aus, speichert AI Monitor dazu nichts; der Agent erfährt, dass das Thema nicht aufgezeichnet wird. Bereits gespeicherte Aufgaben bleiben, bis du sie löschst.",
+      "topicsEmpty": "Noch keine Themen. Sie erscheinen hier, sobald Agenten Aufgaben aufgezeichnet haben.",
+      "topicRecorded": "Aufgezeichnet",
+      "topicNotRecorded": "Nicht aufgezeichnet",
+      "topicSwitchTip": "Aufgaben zu diesem Thema aufzeichnen oder nicht",
+      "topicDeleteN": [
+          "Auch die 1 Aufgabe dazu löschen …",
+          "Auch die {0} Aufgaben dazu löschen …"
+      ],
+      "topicDeleteReally": [
+          "Wirklich 1 Aufgabe löschen?",
+          "Wirklich {0} Aufgaben löschen?"
+      ],
+      "topicDeleteHint": "Klick noch einmal, um die erledigten Aufgaben dieses Themas zu löschen. Das lässt sich nicht rückgängig machen.",
+      "topicOffMsg": "„{0}“ wird nicht mehr aufgezeichnet.",
+      "topicOnMsg": "„{0}“ wird wieder aufgezeichnet.",
+      "helpTopics": "Wähle, was aufgezeichnet wird: Unter Einstellungen → Themen kannst du ein Thema ausschalten. AI Monitor speichert dann nichts dazu; der Agent erfährt, dass das Thema nicht aufgezeichnet wird. Bereits gespeicherte Aufgaben bleiben, bis du sie löschst."
   },
   fr: {
       "settings": "Réglages",
@@ -837,7 +873,25 @@ var STRINGS = {
       "resetSize": "Réinitialiser la taille",
       "resizeTip": "Glisser pour redimensionner",
       "panelSizeHint": "Faites glisser la petite marque d'angle du panneau, ou utilisez − et +. Auto rend le panneau aussi haut que la page.",
-      "helpResize": "Taille : faites glisser l'angle pour agrandir le panneau ; Réglages → Taille du panneau pour réinitialiser."
+      "helpResize": "Taille : faites glisser l'angle pour agrandir le panneau ; Réglages → Taille du panneau pour réinitialiser.",
+      "topicsTitle": "Sujets",
+      "topicsHint": "Choisissez ce qui est enregistré. Si vous désactivez un sujet, AI Monitor n'enregistre rien pour lui ; l'agent est informé que ce sujet n'est pas enregistré. Les tâches déjà gardées restent jusqu'à ce que vous les supprimiez.",
+      "topicsEmpty": "Pas encore de sujets. Ils apparaissent ici dès que des agents ont enregistré des tâches.",
+      "topicRecorded": "Enregistré",
+      "topicNotRecorded": "Non enregistré",
+      "topicSwitchTip": "Enregistrer ou non les tâches de ce sujet",
+      "topicDeleteN": [
+          "Supprimer aussi sa tâche…",
+          "Supprimer aussi ses {0} tâches…"
+      ],
+      "topicDeleteReally": [
+          "Vraiment supprimer {0} tâche ?",
+          "Vraiment supprimer {0} tâches ?"
+      ],
+      "topicDeleteHint": "Cliquez encore pour supprimer les tâches terminées de ce sujet. C'est irréversible.",
+      "topicOffMsg": "« {0} » n'est plus enregistré.",
+      "topicOnMsg": "« {0} » est de nouveau enregistré.",
+      "helpTopics": "Choisir ce qui est enregistré : dans Réglages → Sujets, vous pouvez désactiver un sujet. AI Monitor n'enregistre alors rien pour lui ; l'agent est informé que ce sujet n'est pas enregistré. Les tâches déjà gardées restent jusqu'à ce que vous les supprimiez."
   },
   es: {
       "settings": "Ajustes",
@@ -1091,7 +1145,25 @@ var STRINGS = {
       "resetSize": "Restablecer tamaño",
       "resizeTip": "Arrastra para cambiar el tamaño",
       "panelSizeHint": "Arrastra la pequeña marca de la esquina del panel o usa − y +. Auto hace el panel tan alto como la página.",
-      "helpResize": "Tamaño: arrastra la esquina para agrandar el panel; Ajustes → Tamaño del panel para restablecerlo."
+      "helpResize": "Tamaño: arrastra la esquina para agrandar el panel; Ajustes → Tamaño del panel para restablecerlo.",
+      "topicsTitle": "Temas",
+      "topicsHint": "Elige qué se registra. Si desactivas un tema, AI Monitor no guarda nada de él; al agente se le dice que ese tema no se registra. Las tareas ya guardadas se quedan hasta que las borres.",
+      "topicsEmpty": "Aún no hay temas. Aparecen aquí en cuanto los agentes hayan registrado tareas.",
+      "topicRecorded": "Se registra",
+      "topicNotRecorded": "No se registra",
+      "topicSwitchTip": "Registrar o no las tareas de este tema",
+      "topicDeleteN": [
+          "Borrar también su tarea…",
+          "Borrar también sus {0} tareas…"
+      ],
+      "topicDeleteReally": [
+          "¿Borrar de verdad 1 tarea?",
+          "¿Borrar de verdad {0} tareas?"
+      ],
+      "topicDeleteHint": "Haz clic otra vez para borrar las tareas terminadas de este tema. No se puede deshacer.",
+      "topicOffMsg": "«{0}» ya no se registra.",
+      "topicOnMsg": "«{0}» se vuelve a registrar.",
+      "helpTopics": "Elige qué se registra: en Ajustes → Temas puedes desactivar un tema. AI Monitor no guarda entonces nada de él; al agente se le dice que ese tema no se registra. Las tareas ya guardadas se quedan hasta que las borres."
   },
   it: {
       "settings": "Impostazioni",
@@ -1345,7 +1417,25 @@ var STRINGS = {
       "resetSize": "Ripristina dimensione",
       "resizeTip": "Trascina per ridimensionare",
       "panelSizeHint": "Trascina il piccolo segno d'angolo del pannello, oppure usa − e +. Auto rende il pannello alto quanto la pagina.",
-      "helpResize": "Dimensione: trascina l'angolo per ingrandire il pannello; Impostazioni → Dimensione pannello per ripristinarla."
+      "helpResize": "Dimensione: trascina l'angolo per ingrandire il pannello; Impostazioni → Dimensione pannello per ripristinarla.",
+      "topicsTitle": "Argomenti",
+      "topicsHint": "Scegli cosa viene registrato. Se disattivi un argomento, AI Monitor non salva nulla per esso; all'agente viene detto che l'argomento non è registrato. Le attività già conservate restano finché non le elimini.",
+      "topicsEmpty": "Ancora nessun argomento. Compaiono qui appena gli agenti hanno registrato delle attività.",
+      "topicRecorded": "Registrato",
+      "topicNotRecorded": "Non registrato",
+      "topicSwitchTip": "Registrare o no le attività di questo argomento",
+      "topicDeleteN": [
+          "Elimina anche la sua attività…",
+          "Elimina anche le sue {0} attività…"
+      ],
+      "topicDeleteReally": [
+          "Eliminare davvero 1 attività?",
+          "Eliminare davvero {0} attività?"
+      ],
+      "topicDeleteHint": "Fai clic di nuovo per eliminare le attività finite di questo argomento. Non si può annullare.",
+      "topicOffMsg": "«{0}» non viene più registrato.",
+      "topicOnMsg": "«{0}» viene di nuovo registrato.",
+      "helpTopics": "Scegli cosa viene registrato: in Impostazioni → Argomenti puoi disattivare un argomento. AI Monitor allora non salva nulla per esso; all'agente viene detto che l'argomento non è registrato. Le attività già conservate restano finché non le elimini."
   },
   pt: {
       "settings": "Configurações",
@@ -1599,7 +1689,25 @@ var STRINGS = {
       "resetSize": "Repor tamanho",
       "resizeTip": "Arraste para redimensionar",
       "panelSizeHint": "Arraste a pequena marca do canto do painel ou use − e +. Auto deixa o painel tão alto quanto a página.",
-      "helpResize": "Tamanho: arraste o canto para aumentar o painel; Configurações → Tamanho do painel para repor."
+      "helpResize": "Tamanho: arraste o canto para aumentar o painel; Configurações → Tamanho do painel para repor.",
+      "topicsTitle": "Temas",
+      "topicsHint": "Escolhe o que é registado. Se desligares um tema, o AI Monitor não guarda nada dele; o agente fica a saber que esse tema não é registado. As tarefas já guardadas ficam até as apagares.",
+      "topicsEmpty": "Ainda não há temas. Aparecem aqui assim que os agentes tiverem registado tarefas.",
+      "topicRecorded": "Registado",
+      "topicNotRecorded": "Não registado",
+      "topicSwitchTip": "Registar ou não as tarefas deste tema",
+      "topicDeleteN": [
+          "Apagar também a sua tarefa…",
+          "Apagar também as suas {0} tarefas…"
+      ],
+      "topicDeleteReally": [
+          "Apagar mesmo {0} tarefa?",
+          "Apagar mesmo {0} tarefas?"
+      ],
+      "topicDeleteHint": "Clica outra vez para apagar as tarefas concluídas deste tema. Não pode ser anulado.",
+      "topicOffMsg": "«{0}» já não é registado.",
+      "topicOnMsg": "«{0}» volta a ser registado.",
+      "helpTopics": "Escolhe o que é registado: em Configurações → Temas podes desligar um tema. O AI Monitor não guarda então nada dele; o agente fica a saber que esse tema não é registado. As tarefas já guardadas ficam até as apagares."
   },
   nl: {
       "settings": "Instellingen",
@@ -1853,7 +1961,25 @@ var STRINGS = {
       "resetSize": "Grootte herstellen",
       "resizeTip": "Slepen om de grootte te wijzigen",
       "panelSizeHint": "Sleep het kleine hoekje van het paneel, of gebruik − en +. Auto maakt het paneel zo hoog als de pagina.",
-      "helpResize": "Grootte: sleep de hoek om het paneel groter te maken; Instellingen → Paneelgrootte om te herstellen."
+      "helpResize": "Grootte: sleep de hoek om het paneel groter te maken; Instellingen → Paneelgrootte om te herstellen.",
+      "topicsTitle": "Onderwerpen",
+      "topicsHint": "Kies wat er wordt vastgelegd. Zet je een onderwerp uit, dan slaat AI Monitor er niets van op; de agent hoort dat dit onderwerp niet wordt vastgelegd. Taken die al bewaard zijn blijven tot je ze verwijdert.",
+      "topicsEmpty": "Nog geen onderwerpen. Ze verschijnen hier zodra agents taken hebben vastgelegd.",
+      "topicRecorded": "Vastgelegd",
+      "topicNotRecorded": "Niet vastgelegd",
+      "topicSwitchTip": "Taken van dit onderwerp wel of niet vastleggen",
+      "topicDeleteN": [
+          "Ook de bijbehorende taak verwijderen…",
+          "Ook de {0} bijbehorende taken verwijderen…"
+      ],
+      "topicDeleteReally": [
+          "Echt 1 taak verwijderen?",
+          "Echt {0} taken verwijderen?"
+      ],
+      "topicDeleteHint": "Klik nog eens om de afgeronde taken van dit onderwerp te verwijderen. Dit kan niet ongedaan worden gemaakt.",
+      "topicOffMsg": "‘{0}’ wordt niet meer vastgelegd.",
+      "topicOnMsg": "‘{0}’ wordt weer vastgelegd.",
+      "helpTopics": "Kies wat er wordt vastgelegd: bij Instellingen → Onderwerpen kun je een onderwerp uitzetten. AI Monitor slaat er dan niets van op; de agent hoort dat dit onderwerp niet wordt vastgelegd. Taken die al bewaard zijn blijven tot je ze verwijdert."
   },
   pl: {
       "settings": "Ustawienia",
@@ -2118,7 +2244,27 @@ var STRINGS = {
       "resetSize": "Resetuj rozmiar",
       "resizeTip": "Przeciągnij, aby zmienić rozmiar",
       "panelSizeHint": "Przeciągnij mały znacznik w rogu panelu albo użyj − i +. Auto dopasowuje wysokość panelu do strony.",
-      "helpResize": "Rozmiar: przeciągnij róg, aby powiększyć panel; Ustawienia → Rozmiar panelu przywraca domyślny."
+      "helpResize": "Rozmiar: przeciągnij róg, aby powiększyć panel; Ustawienia → Rozmiar panelu przywraca domyślny.",
+      "topicsTitle": "Tematy",
+      "topicsHint": "Wybierz, co jest zapisywane. Gdy wyłączysz temat, AI Monitor nic dla niego nie zapisuje; agent dowiaduje się, że ten temat nie jest zapisywany. Zadania już zachowane zostają, dopóki ich nie usuniesz.",
+      "topicsEmpty": "Jeszcze nie ma tematów. Pojawią się tutaj, gdy agenci zapiszą zadania.",
+      "topicRecorded": "Zapisywany",
+      "topicNotRecorded": "Niezapisywany",
+      "topicSwitchTip": "Zapisywać zadania z tego tematu albo nie",
+      "topicDeleteN": [
+          "Usuń też jego 1 zadanie…",
+          "Usuń też jego {0} zadania…",
+          "Usuń też jego {0} zadań…"
+      ],
+      "topicDeleteReally": [
+          "Naprawdę usunąć 1 zadanie?",
+          "Naprawdę usunąć {0} zadania?",
+          "Naprawdę usunąć {0} zadań?"
+      ],
+      "topicDeleteHint": "Kliknij jeszcze raz, aby usunąć ukończone zadania z tego tematu. Tego nie da się cofnąć.",
+      "topicOffMsg": "„{0}” nie jest już zapisywany.",
+      "topicOnMsg": "„{0}” znów jest zapisywany.",
+      "helpTopics": "Wybierz, co jest zapisywane: w Ustawienia → Tematy możesz wyłączyć temat. AI Monitor nic wtedy dla niego nie zapisuje; agent dowiaduje się, że ten temat nie jest zapisywany. Zadania już zachowane zostają, dopóki ich nie usuniesz."
   }
 }
 

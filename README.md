@@ -61,6 +61,10 @@ buttons and where to paste them.
   history** (365 days unless you change it). **Clear all history…** deletes
   every finished task at once.
 
+**Choose what is recorded**: in **Settings → Topics** you can switch a topic
+off. AI Monitor then stores nothing for it; the agent is told the topic is not
+recorded. Tasks already kept stay until you delete them.
+
 ### Time, tokens and costs: what the numbers mean
 
 - **Time** is measured by AI Monitor itself: from the start of a task to its
@@ -116,6 +120,10 @@ Settings:
 - **Corners**: the shape of cards and controls.
 - **Panel size**: width 380 to 900 px (450 by default) and height (Auto, or
   360 to 1000 px), also set by dragging the panel's corner; **Reset size**.
+- **Topics**: every topic of the tasks kept, each with a **Recorded** switch.
+  Switched off, a topic gets no new entries (also not a task that started
+  before you switched it off). A topic that is off and still has kept tasks
+  offers **Also delete its N tasks…**, which asks twice.
 - **Clear all history…**: asks twice, then deletes every finished task.
   Tasks still running stay until they finish.
 
@@ -157,7 +165,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | File | When | Why |
 | --- | --- | --- |
 | `~/.local/share/ai-monitor/ai-monitor.sqlite3` (+ `-wal`, `-shm`) | while the bar runs (checked every 2 s) | the work log for the bar, its tooltip and the panel |
-| `~/.config/ai-monitor/config.json` | whenever the work log changes or a setting is saved, and when an agent starts or logs a task | Keep history and the payment type per agent |
+| `~/.config/ai-monitor/config.json` | whenever the work log changes or a setting is saved, and when an agent starts, updates, finishes or logs a task | Keep history, the payment type per agent and the topics switched off (`muted_topics`) |
 | `~/.local/state/omarchy/current/theme/colors.toml` | while the bar runs | the theme's green |
 | `/proc/<pid>/stat` of the process that opened a task | when the bar starts, then every 60 s while a task is open; also when an agent's AI Monitor server starts | is that agent still running? (only processes of your own account; it never sends them signals) |
 | `/proc/self/stat` | when an agent starts its AI Monitor server | the server's own start time, to tell its tasks apart |
@@ -170,8 +178,8 @@ the clipboard (text is passed on stdin, never on a command line).
 
 | File | When | What |
 | --- | --- | --- |
-| the work log (above) | when a connected agent starts, updates or finishes a task; on Settings → Keep history (deletes older finished tasks) and Clear all history | folder 0700, files 0600 |
-| `~/.config/ai-monitor/config.json` | only when you change Keep history or an agent's payment type | written atomically, 0600; a damaged file, or one other accounts can change, is never overwritten |
+| the work log (above) | when a connected agent starts, updates or finishes a task (a task whose topic is switched off is deleted instead); on Settings → Keep history (deletes older finished tasks), Clear all history and a topic's Also delete its tasks… | folder 0700, files 0600 |
+| `~/.config/ai-monitor/config.json` | only when you change Keep history or an agent's payment type, or switch a topic on or off | written atomically, 0600; a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | only on Connect, Disconnect and Undo | the last 20 changes, and what Connect created (0600) |
 | `~/Documents/AI Monitor/ai-monitor-<date>.md` | only when you press Save | the folder is created (or set to) 0700, the file 0600 |
 | the agent settings and rule files below, and `<file>.ai-monitor.bak` next to each | **only on Connect, Disconnect and Undo**, for that one agent | see below |

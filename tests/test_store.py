@@ -1175,6 +1175,147 @@ class WalVanishesTest(unittest.TestCase):
 
 
 
+class MutedTopicTest(StoreTestCase):
+    """config.json "muted_topics": nothing is stored for a topic the user switched off."""
+
+    def mute(self, *topics):
+        return self.write_config({"muted_topics": list(topics)})
+
+    def counts(self, s):
+        return (s._conn.execute("SELECT COUNT(*) FROM works").fetchone()[0],
+                s._conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
+
+    def test_muted_topic_stores_nothing(self):
+        s = self.open()
+        self.mute("website")
+        for call in (lambda: s.start("Fix the header", topic="Website"),
+                     lambda: s.log("Fix the header", "Done.", topic="Website")):
+            with self.assertRaises(store.TopicMuted) as ctx:
+                call()
+            self.assertIsInstance(ctx.exception, StoreError)
+            self.assertEqual(str(ctx.exception), "This topic is not recorded: the user "
+                                                 "switched it off in AI Monitor.")
+            self.assertNotIn("website", str(ctx.exception).lower())
+        self.assertEqual(self.counts(s), (0, 0))
+        # Other topics are recorded as before.
+        s.start("Plan the route", topic="Holiday trip")
+        s.log("Write the newsletter", "Done.", topic="Newsletter")
+        self.assertEqual(self.counts(s)[0], 2)
+
+    def test_case_and_space_variants_match(self):
+        self.mute("  Holiday   TRIP ")
+        s = self.open()
+        for topic in ("holiday trip", "HOLIDAY TRIP", " Holiday\ttrip ", "Holiday \n Trip"):
+            with self.subTest(topic=topic), self.assertRaises(store.TopicMuted):
+                s.start("Book the hotel", topic=topic)
+        self.assertEqual(s.muted_topics(), ["holiday trip"])
+        self.assertEqual(store.topic_key("  Holiday   TRIP "), "holiday trip")
+        self.assertEqual(store.topic_key("STRASSE"), store.topic_key("straße"))
+        self.assertEqual(self.counts(s), (0, 0))
+        self.assertEqual(s.start("Book the hotel", topic="Holiday trips")["topic"],
+                         "Holiday trips")
+
+    def test_the_default_topic_can_be_muted(self):
+        self.mute("General")
+        s = self.open()
+        with self.assertRaises(store.TopicMuted):
+            s.start("No topic given")
+        with self.assertRaises(store.TopicMuted):
+            s.log("No topic given", "Done.", topic="   ")
+        self.assertEqual(self.counts(s), (0, 0))
+
+    def test_missing_or_broken_value_mutes_nothing(self):
+        s = self.open()
+        for i, config in enumerate(({}, {"muted_topics": "website"}, {"muted_topics": None},
+                                    {"muted_topics": [1, None, "", ["website"]]},
+                                    {"muted_topics": {"website": True}}, "{broken")):
+            with self.subTest(config=config):
+                self.write_config(config)
+                self.assertEqual(s.muted_topics(), [])
+                s.start(f"Work {i}", topic="Website")
+        self.assertEqual(self.counts(s)[0], 6)
+
+    def test_muted_topics_are_capped(self):
+        topics = [f"Topic {i}" for i in range(150)] + ["x" * 200, "topic 3"]
+        self.write_config({"muted_topics": topics})
+        s = self.open()
+        muted = s.muted_topics()
+        self.assertEqual(len(muted), store.MAX_MUTED_TOPICS)
+        self.assertEqual(muted[:2], ["topic 0", "topic 1"])
+        self.assertTrue(all(len(t) <= store.CAPS["topic"] for t in muted))
+
+    def test_update_to_a_muted_topic_deletes_the_work(self):
+        s = self.open()
+        work = s.start("Fix the header", topic="Design", owner_pid=500)
+        s.update(work["id"], note="half way", add_highlights=["new logo"])
+        self.mute("website")
+        with self.assertRaises(store.TopicMuted):
+            s.update(work["id"], topic="WEBSITE")
+        self.assertIsNone(s.get(work["id"]))
+        self.assertEqual(self.counts(s), (0, 0))
+
+    def test_update_of_a_work_whose_topic_was_muted_later_deletes_it(self):
+        s = self.open()
+        work = s.start("Fix the header", topic="Website", owner_pid=500)
+        self.mute("website")
+        with self.assertRaises(store.TopicMuted):
+            s.update(owner_pid=500, note="still going")
+        self.assertEqual(self.counts(s), (0, 0))
+
+    def test_finish_of_a_work_whose_topic_was_muted_later_deletes_it(self):
+        s = self.open()
+        work = s.start("Plan the route", topic="Holiday trip")
+        s.update(work["id"], note="looked at trains")
+        kept = s.start("Write the newsletter", topic="Newsletter")
+        self.mute("holiday trip")
+        with self.assertRaises(store.TopicMuted):
+            s.finish(work["id"], summary="Booked the train.")
+        self.assertIsNone(s.get(work["id"]))
+        self.assertEqual(s.finish(kept["id"], summary="Sent.")["status"], "done")
+        self.assertEqual(self.counts(s), (1, 2))  # the kept work: start + finish note
+
+    def test_auto_close_deletes_works_of_a_muted_topic(self):
+        s = self.open()
+        muted = s.start("Plan the route", topic="Holiday trip", owner_pid=500, owner_starttime=7)
+        kept = s.start("Write the newsletter", topic="Newsletter", owner_pid=500,
+                       owner_starttime=7)
+        self.mute("holiday trip")
+        self.assertEqual(s.auto_close_owned(500, 7), 2)
+        self.assertIsNone(s.get(muted["id"]))
+        self.assertEqual(s.get(kept["id"])["outcome"], "auto_closed")
+
+    def test_delete_topic_needs_confirm_and_matches_variants(self):
+        s = self.open()
+        s.log("One", "Done.", topic="Website")
+        s.log("Two", "Done.", topic="website ")
+        s.log("Three", "Done.", topic="WEBSITE")
+        s.log("Four", "Done.", topic="Newsletter")
+        running = s.start("Five", topic="Website")
+        for kwargs in ({}, {"confirm": "yes"}, {"confirm": 1}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(StoreError):
+                s.delete_topic("website", **kwargs)
+        with self.assertRaises(StoreError):
+            s.delete_topic("   ", confirm=True)
+        self.assertEqual(self.counts(s)[0], 5)
+        self.assertEqual(s.delete_topic(" WebSite ", confirm=True), 3)
+        titles = sorted(r[0] for r in s._conn.execute("SELECT title FROM works"))
+        self.assertEqual(titles, ["Five", "Four"])  # the running work stays
+        self.assertEqual(s.get(running["id"])["status"], "active")
+        self.assertEqual(s.delete_topic("website", confirm=True), 0)
+
+    def test_topic_counts_lists_kept_topics(self):
+        s = self.open()
+        s.log("One", "Done.", topic="website")
+        self.clock.tick(60)
+        s.log("Two", "Done.", topic="Website")
+        s.log("Three", "Done.", topic="Newsletter")
+        s.start("Running", topic="Garden")
+        self.assertEqual(s.topic_counts(), [
+            {"topic": "Newsletter", "key": "newsletter", "works": 1},
+            {"topic": "Website", "key": "website", "works": 2},
+        ])
+
+
 class AgentLabelTest(unittest.TestCase):
     def test_known_client_names_become_readable(self):
         self.assertEqual(store.agent_label("claude-code"), "Claude Code")

@@ -191,6 +191,13 @@ function collect(days, field, known) {
   return out.sort(function(a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0 })
 }
 
+// The form topics are compared in (store.topic_key: spaces collapsed, case ignored;
+// an empty topic is "General"). Lower case stands in for Python's casefold here.
+function topicKey(topic) {
+  var text = String(topic || "").replace(/\s+/g, " ").trim()
+  return (text === "" ? "General" : text).toLowerCase()
+}
+
 // Changes only when works start, finish or vanish (not when a clock runs on), so
 // a snapshot that answers one of our own commands does not trigger a new request.
 function signature(snapshot) {

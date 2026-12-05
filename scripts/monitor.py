@@ -32,6 +32,10 @@ Protocol:
     {"cmd":"clear_all", "id":..., "confirm":true}      (delete all finished works)
     {"cmd":"billing", "id":..., "agent":"claude", "type":"subscription"|"per_use"|"local"|"free"|null,
      "plan":"Claude Max"|null}                         (how the user pays for an agent)
+    {"cmd":"topic_mute", "id":..., "topic":"Website", "mute":true|false}
+                                                       (Settings → Topics: record a topic or not)
+    {"cmd":"topic_delete", "id":..., "topic":"Website", "confirm":true}
+                                                       (delete the finished works of a topic)
     {"cmd":"quit", "id":...}
 
 Every text is plain and length-capped; the guide's config_snippet and rule_text
@@ -691,6 +695,28 @@ def read_billing() -> dict:
     return out
 
 
+def write_muted_topic(topic: str, mute: bool) -> list:
+    """Add (mute) or remove a topic in config.json "muted_topics" (normalized,
+    at most store.MAX_MUTED_TOPICS); returns the new list."""
+    key = store_module.topic_key(topic)
+    result = []
+
+    def change(data):
+        current = store_module.muted_topics(data)
+        if mute and key not in current:
+            if len(current) >= store_module.MAX_MUTED_TOPICS:
+                raise SettingsError(f"At most {store_module.MAX_MUTED_TOPICS} topics can be "
+                                    "switched off. Switch another one on first.")
+            current.append(key)
+        elif not mute:
+            current = [t for t in current if t != key]
+        data["muted_topics"] = current
+        result[:] = current
+
+    write_config(change)
+    return result
+
+
 def write_config(change) -> str:
     """Apply change(data) to config.json and write it atomically (mkstemp, 0600,
     fsync, replace).  Returns the file's path.
@@ -1059,6 +1085,11 @@ class Monitor:
             result = self._cmd_billing(req_id, params)
             return result, bool(result.get("ok")), False
 
+        if cmd in ("topic_mute", "topic_delete"):
+            result = (self._cmd_topic_mute(req_id, params) if cmd == "topic_mute"
+                      else self._cmd_topic_delete(req_id, params))
+            return result, bool(result.get("ok")), False
+
         return (
             self._result(req_id, cmd, False, f"Unknown command: {clean_text(cmd, 32)}."),
             False,
@@ -1185,8 +1216,77 @@ class Monitor:
         info = read_settings()
         return {
             "settings": {"retention_days": info["retention_days"]},
+            **self._topics_payload(),
             **({"problem": clean_text(info["problem"], STR_CAPS["problem"])} if info["problem"] else {}),
         }
+
+    def _topics_payload(self) -> dict:
+        """Settings → Topics: the topics of the works kept plus the muted ones,
+        [{topic, key, works, muted}] ordered by key, and the muted keys."""
+        muted = [clean_text(t, STR_CAPS["key"]) for t in store_module.muted_topics()]
+        counts = []
+        st = self._ensure_store()
+        if st is not None:
+            try:
+                counts = st.topic_counts()
+            except Exception as exc:  # noqa: BLE001
+                log_diag(f"topic list failed: {exc}", self._err)
+        rows = {}
+        for entry in counts:
+            key = clean_text(entry.get("key"), STR_CAPS["key"])
+            if key:
+                rows[key] = {"topic": clean_text(entry.get("topic"), STR_CAPS["topic"]) or key,
+                             "key": key, "works": _clean_int(entry.get("works")),
+                             "muted": key in muted}
+        for key in muted:
+            rows.setdefault(key, {"topic": clean_text(key, STR_CAPS["topic"]), "key": key,
+                                  "works": 0, "muted": True})
+        return {"topics": [rows[k] for k in sorted(rows)], "muted_topics": muted}
+
+    @staticmethod
+    def _clean_topic_param(params: dict):
+        topic = params.get("topic")
+        if not isinstance(topic, str) or not store_module.sanitize_text(topic, STR_CAPS["topic"]):
+            return None
+        return topic
+
+    def _cmd_topic_mute(self, req_id, params: dict) -> dict:
+        topic = self._clean_topic_param(params)
+        if topic is None:
+            return self._result(req_id, "topic_mute", False, "Which topic? The topic is empty.")
+        mute = params.get("mute")
+        if not isinstance(mute, bool):
+            return self._result(req_id, "topic_mute", False, "mute must be true or false.")
+        try:
+            write_muted_topic(topic, mute)
+        except SettingsError as exc:
+            log_diag(f"topic_mute write failed: {exc}", self._err)
+            return self._result(req_id, "topic_mute", False, str(exc))
+        return self._result(req_id, "topic_mute", True,
+                            "This topic is no longer recorded." if mute
+                            else "This topic is recorded again.",
+                            key=clean_text(store_module.topic_key(topic), STR_CAPS["key"]),
+                            mute=mute, **self._settings_payload())
+
+    def _cmd_topic_delete(self, req_id, params: dict) -> dict:
+        if params.get("confirm") is not True:
+            return self._result(req_id, "topic_delete", False, "Deleting needs confirm: true.")
+        topic = self._clean_topic_param(params)
+        if topic is None:
+            return self._result(req_id, "topic_delete", False, "Which topic? The topic is empty.")
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "topic_delete", False,
+                                self.store_error or "Work log unavailable.")
+        try:
+            deleted = st.delete_topic(topic, confirm=True)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"topic_delete failed: {exc}", self._err)
+            return self._result(req_id, "topic_delete", False,
+                                str(exc) or "Could not delete the tasks.")
+        label = "1 work" if deleted == 1 else f"{deleted} works"
+        return self._result(req_id, "topic_delete", True, f"Deleted {label}.",
+                            deleted=_clean_int(deleted), **self._settings_payload())
 
     def _cmd_settings(self, req_id, params: dict) -> tuple[dict, bool]:
         """Read the settings, or write retention_days and prune right away."""

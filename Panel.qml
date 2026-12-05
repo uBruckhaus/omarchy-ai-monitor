@@ -111,6 +111,7 @@ Panel {
     if (root.opened) root.refreshPageData()
   }
   function refreshPageData() {
+    if (root.settingsOpen) root.requestTopics()
     if (root.page === "history") root.requestHistory()
     else if (root.page === "stats" && root.statsPeriod !== "7d") root.requestStats()
   }
@@ -205,7 +206,8 @@ Panel {
       return
     }
     if (cmd === "settings") {
-      if (!meta) return  // the widget's own read at start
+      if (Array.isArray(res.topics)) root.topicsInfo = res.topics
+      if (!meta || meta.read) return  // the widget's own read at start, or the Topics list
       root.settingsUrgent = !res.ok
       root.settingsMessage = !res.ok ? res.message || ""
         : (res.pruned > 0 ? root.tn("prunedN", res.pruned) : root.t("settingsSaved"))
@@ -215,6 +217,23 @@ Panel {
       root.billingMessage = res.ok ? root.t("billSaved") : (res.message || "")
       root.billingUrgent = !res.ok
       if (res.ok) billingTimer.restart(); else billingTimer.stop()
+      return
+    }
+    if (cmd === "topic_mute" || cmd === "topic_delete") {
+      root.topicBusyKey = ""
+      if (Array.isArray(res.topics)) root.topicsInfo = res.topics
+      root.settingsUrgent = !res.ok
+      if (!res.ok) root.settingsMessage = res.message || ""
+      else if (cmd === "topic_mute") root.settingsMessage = root.t(res.mute ? "topicOffMsg" : "topicOnMsg", [meta ? meta.topic : ""])
+      else {
+        root.settingsMessage = root.tn("clearedN", res.deleted || 0)
+        // Forget the deleted topic in the History filter and reload what shows it.
+        var gone = meta ? meta.key : ""
+        root.knownTopics = root.knownTopics.filter(function(t) { return Model.topicKey(t) !== gone })
+        if (Model.topicKey(root.historyTopic) === gone) root.historyTopic = ""
+        root.statsData = null
+        root.refreshPageData()
+      }
       return
     }
     if (cmd === "clear_all") {
@@ -470,6 +489,28 @@ Panel {
     root.settingsMessage = ""
     var days = value === "forever" ? null : Number(value)
     root.send({ cmd: "settings", retention_days: days }, { cmd: "settings" })
+  }
+  // Settings → Topics: [{topic, key, works, muted}] from monitor.py (works = finished
+  // works kept). A topic switched off is stored in config.json muted_topics.
+  property var topicsInfo: []
+  property string topicBusyKey: ""
+  property string topicConfirmKey: ""   // asked once: "Really delete N tasks?"
+  onSettingsOpenChanged: {
+    root.topicConfirmKey = ""
+    if (root.settingsOpen) root.requestTopics()
+  }
+  function requestTopics() { root.send({ cmd: "settings" }, { cmd: "settings", read: true }) }
+  function setTopicRecorded(row, recorded) {
+    root.topicConfirmKey = ""
+    root.settingsMessage = ""
+    root.topicBusyKey = row.key
+    if (root.send({ cmd: "topic_mute", topic: row.topic, mute: !recorded }, { cmd: "topic_mute", topic: row.topic }) === "")
+      root.topicBusyKey = ""
+  }
+  function deleteTopicTasks(row) {
+    if (root.topicConfirmKey !== row.key) { root.topicConfirmKey = row.key; root.settingsMessage = ""; return }
+    root.topicConfirmKey = ""
+    root.send({ cmd: "topic_delete", topic: row.topic, confirm: true }, { cmd: "topic_delete", key: row.key })
   }
   function clearHistory() {
     if (!root.confirmClear) { root.confirmClear = true; root.settingsMessage = ""; return }
@@ -1038,7 +1079,8 @@ Panel {
             HelpSection {
               title: root.t("helpRecordTitle")
               lines: [root.t("helpRecordYes"), root.t("helpRecordNo"), root.t("helpRecordSecrets"),
-                      root.t("helpRecordWhere", [root.dataFolder]), root.t("helpRecordKeep")]
+                      root.t("helpRecordWhere", [root.dataFolder]), root.t("helpRecordKeep"),
+                      root.t("helpTopics")]
             }
             HelpSection {
               title: root.t("helpNumbersTitle")
@@ -1078,6 +1120,7 @@ Panel {
 
           // ================================================================ settings
           Column {
+            id: settingsPage
             visible: root.settingsOpen
             width: parent.width
             spacing: Style.space(12)
@@ -1357,6 +1400,108 @@ Panel {
                 x: root.settingsLabelWidth + Style.space(10)
                 width: parent.width - x
                 text: root.t("panelSizeHint")
+              }
+            }
+
+            // Topics: switch a topic off and AI Monitor stores nothing for it (config.json
+            // muted_topics, written by monitor.py). Rows = the topics of the works kept plus
+            // the muted ones; no free text field. A muted topic with kept tasks offers to
+            // delete them, asking twice like Clear all history.
+            Column {
+              width: parent.width
+              spacing: Style.space(6)
+              Row {
+                spacing: Style.space(10)
+                Text {
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.t("topicsTitle")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                Caption {
+                  width: settingsPage.width - root.settingsLabelWidth - Style.space(10)
+                  text: root.t("topicsHint")
+                }
+              }
+              Caption {
+                visible: root.topicsInfo.length === 0
+                x: root.settingsLabelWidth + Style.space(10)
+                width: settingsPage.width - x
+                text: root.t("topicsEmpty")
+              }
+              Repeater {
+                model: root.topicsInfo
+                Column {
+                  id: topicRow
+                  required property var modelData
+                  readonly property bool confirming: root.topicConfirmKey === topicRow.modelData.key
+                  x: root.settingsLabelWidth + Style.space(10)
+                  width: settingsPage.width - root.settingsLabelWidth - Style.space(10)
+                  spacing: Style.space(4)
+                  Item {
+                    width: topicRow.width
+                    height: Math.max(topicSwitch.implicitHeight, topicName.implicitHeight)
+                    Text {
+                      id: topicName
+                      anchors.left: parent.left
+                      anchors.right: topicState.left
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      elide: Text.ElideRight
+                      text: topicRow.modelData.works > 0
+                        ? topicRow.modelData.topic + " · " + root.tn("worksN", topicRow.modelData.works)
+                        : topicRow.modelData.topic
+                      color: topicRow.modelData.muted ? root.dim : root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Text {
+                      id: topicState
+                      anchors.right: topicSwitch.left
+                      anchors.rightMargin: Style.space(6)
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: topicRow.modelData.muted ? root.t("topicNotRecorded") : root.t("topicRecorded")
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    ToggleSwitch {
+                      id: topicSwitch
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      cursorRing: false
+                      rounded: root.corners.pill > 0
+                      foreground: root.fg
+                      checked: !topicRow.modelData.muted
+                      busy: root.topicBusyKey !== ""
+                      onToggled: root.setTopicRecorded(topicRow.modelData, topicRow.modelData.muted)
+                    }
+                  }
+                  Button {
+                    visible: topicRow.modelData.muted && topicRow.modelData.works > 0
+                    text: topicRow.confirming ? root.tn("topicDeleteReally", topicRow.modelData.works)
+                      : root.tn("topicDeleteN", topicRow.modelData.works)
+                    iconText: "\u{F0A7A}"
+                    bordered: true
+                    radius: root.corners.control
+                    foreground: topicRow.confirming ? Commons.Color.urgent : root.fg
+                    fontFamily: root.font
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.caption
+                    onClicked: root.deleteTopicTasks(topicRow.modelData)
+                  }
+                  Caption {
+                    visible: topicRow.confirming
+                    width: topicRow.width
+                    text: root.t("topicDeleteHint")
+                    color: Commons.Color.urgent
+                  }
+                }
               }
             }
 

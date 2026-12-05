@@ -703,6 +703,11 @@ class MCPServer:
         try:
             return getattr(self, "_tool_" + name)(clean)
         except self._store_error as exc:
+            if getattr(exc, "topic_muted", False) is True:
+                # store.TopicMuted: the user switched this topic off. Not a failure
+                # for the agent, and the muted topics are never named.
+                return {"content": [{"type": "text", "text": NOT_RECORDED_TEXT}],
+                        "isError": False}
             return _tool_error(self._error_text(exc))
         except Exception as exc:  # noqa: BLE001 - a tool must never kill the loop
             log_error("%s failed: %s: %s" % (name, type(exc).__name__, exc))
@@ -852,6 +857,10 @@ class MCPServer:
 
 def _error(msg_id, code, message):
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+NOT_RECORDED_TEXT = ("Not recorded: the user switched this topic off. Carry on with the task; "
+                     "no need to log it.")
 
 
 def _tool_ok(text, structured):

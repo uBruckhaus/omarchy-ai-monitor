@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, collect, signature})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, collect, signature, topicKey})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -123,3 +123,8 @@ assert.notStrictEqual(M.signature(s1), M.signature(s2))
 assert.strictEqual(typeof M.signature(null), "string")
 
 console.log("Model.js: all checks passed")
+
+// Topic keys (Settings → Topics): spaces collapsed, trimmed, lower case; empty = General.
+assert.strictEqual(M.topicKey("  Holiday \t TRIP "), "holiday trip")
+assert.strictEqual(M.topicKey(""), "general")
+assert.strictEqual(M.topicKey(null), "general")

@@ -484,6 +484,77 @@ class ToolTests(ServerTestCase):
         self.assertLessEqual(len(result["content"][0]["text"]), mcp_server.MAX_TEXT_CHARS + 100)
 
 
+class FakeTopicMuted(FakeStoreError):
+    topic_muted = True
+
+
+NOT_RECORDED = ("Not recorded: the user switched this topic off. Carry on with the task; "
+                "no need to log it.")
+
+
+class MutedTopicTests(ServerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.init()
+
+    def test_muted_topic_is_not_an_error_and_lists_nothing(self):
+        for tool, args in (("work_start", {"title": "Fix the header", "topic": "Website"}),
+                           ("work_log", {"title": "Fix the header", "summary": "Done.",
+                                         "topic": "Website"}),
+                           ("work_update", {"topic": "Website"}),
+                           ("work_finish", {"summary": "Done."})):
+            with self.subTest(tool=tool):
+                self.store.fail_next = FakeTopicMuted(
+                    "This topic is not recorded: the user switched it off in AI Monitor.")
+                result = self.call(tool, args)
+                self.assertFalse(result["isError"])
+                self.assertEqual(result["content"], [{"type": "text", "text": NOT_RECORDED}])
+                self.assertNotIn("structuredContent", result)
+
+    def test_other_store_errors_stay_errors(self):
+        self.store.fail_next = FakeStoreError("There is no open work.")
+        self.assertTrue(self.call("work_finish", {"summary": "Done."})["isError"])
+
+
+class MutedTopicRealStoreTests(unittest.TestCase):
+    """The real store.TopicMuted reaches the agent as a plain, non-error result."""
+
+    def test_real_store(self):
+        import store as store_module
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": tmp, "XDG_DATA_HOME": os.path.join(tmp, "data"),
+                   "XDG_CONFIG_HOME": os.path.join(tmp, "config")}
+            with mock.patch.dict(os.environ, env):
+                folder = os.path.join(tmp, "config", "ai-monitor")
+                os.makedirs(folder, mode=0o700)
+                path = os.path.join(folder, "config.json")
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump({"muted_topics": ["website", "holiday trip"]}, fh)
+                os.chmod(path, 0o600)
+                server = mcp_server.MCPServer(store_module.open_store, store_module.StoreError,
+                                              owner_pid=4242, owner_starttime=777)
+                server.startup()
+                try:
+                    server.handle_payload(INIT)
+                    resp = server.handle_payload(rpc("tools/call", {
+                        "name": "work_start",
+                        "arguments": {"title": "Fix the header", "topic": " WEBSITE "}}))
+                    result = resp["result"]
+                    self.assertFalse(result["isError"])
+                    self.assertEqual(result["content"][0]["text"], NOT_RECORDED)
+                    text = json.dumps(result).lower()
+                    self.assertNotIn("holiday", text)
+                    self.assertNotIn("website", text)
+                    self.assertEqual(server.store.list(days=365), [])
+                    resp = server.handle_payload(rpc("tools/call", {
+                        "name": "work_start", "arguments": {"title": "Write", "topic": "News"}}))
+                    self.assertFalse(resp["result"]["isError"])
+                    self.assertEqual(len(server.store.list(days=365)), 1)
+                finally:
+                    server.shutdown()
+
+
 class StoreUnavailableTests(unittest.TestCase):
     def test_tools_report_unavailable_storage(self):
         def broken(_d=None):

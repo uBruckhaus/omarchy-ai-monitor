@@ -40,6 +40,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "agent_key",
     "BILLING_TYPES",
+    "TopicMuted",
+    "topic_key",
 ]
 
 # --------------------------------------------------------------------------
@@ -70,6 +72,9 @@ MAX_COST_USD = 1_000_000.0
 PID_MAX = 4_194_304
 PROC_STAT_READ = 4096
 DEFAULT_TOPIC = "General"
+# config.json "muted_topics": topics the user switched off in Settings → Topics.
+MAX_MUTED_TOPICS = 100
+TOPIC_LIST_LIMIT = 200
 
 CAPS = {
     "title": 160,
@@ -174,6 +179,19 @@ _WORK_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
 
 class StoreError(Exception):
     """A user-readable problem, safe to show to the agent."""
+
+
+class TopicMuted(StoreError):
+    """The work's topic is switched off (config.json "muted_topics"): nothing is stored.
+
+    Not a failure for the agent: the MCP server answers with a plain, non-error
+    text (it checks ``topic_muted``) and never names the muted topics."""
+
+    topic_muted = True
+
+    def __init__(self, message="This topic is not recorded: the user switched it off "
+                               "in AI Monitor."):
+        super().__init__(message)
 
 
 def _euid() -> int:
@@ -417,6 +435,35 @@ def agent_key(name) -> str | None:
         if text.lower() == key or pattern.search(text):
             return key
     return None
+
+
+def topic_key(topic) -> str:
+    """The form topics are compared in: cleaned like a stored topic (spaces collapsed,
+    capped at 60), then casefolded.  An empty topic is the default topic."""
+    return (sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC).casefold()
+
+
+def muted_topics(config=None) -> list:
+    """config.json "muted_topics" as topic keys, in order, without duplicates, at most
+    MAX_MUTED_TOPICS.  A missing, unusable or wrong value (not a list) mutes nothing;
+    entries that are not text are skipped."""
+    if config is None:
+        config = _read_config()
+    raw = config.get("muted_topics") if isinstance(config, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out, seen = [], set()
+    for item in itertools.islice(raw, MAX_MUTED_TOPICS * 4):
+        if not isinstance(item, str) or not sanitize_text(item, CAPS["topic"]):
+            continue
+        key = topic_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+        if len(out) >= MAX_MUTED_TOPICS:
+            break
+    return out
 
 
 def billing_for(agent) -> tuple:
@@ -799,6 +846,10 @@ class Store:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
+            except TopicMuted:
+                # Raised after deleting a work whose topic is switched off: keep that.
+                self._conn.execute("COMMIT")
+                raise
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -864,6 +915,21 @@ class Store:
         raise StoreError("Could not create a new work id; please try again.")
 
     @staticmethod
+    def _delete_works(conn, ids) -> int:
+        """Delete works (their notes cascade), overwriting the freed space."""
+        if not ids:
+            return 0
+        conn.execute("PRAGMA secure_delete = ON")
+        try:
+            deleted = 0
+            for work_id in ids:
+                deleted += max(conn.execute("DELETE FROM works WHERE id = ?",
+                                            (work_id,)).rowcount, 0)
+        finally:
+            conn.execute("PRAGMA secure_delete = OFF")
+        return deleted
+
+    @staticmethod
     def _choices(rows) -> str:
         parts = [f'{r["id"]} "{r["title"]}"' for r in rows[:10]]
         more = f" and {len(rows) - 10} more" if len(rows) > 10 else ""
@@ -911,12 +977,15 @@ class Store:
     def start(self, title, *, topic=None, description=None, agent=None, model=None,
               client=None, language=None, tags=None, owner_pid=None,
               owner_starttime=None) -> dict:
+        clean_topic = sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC
+        if topic_key(clean_topic) in muted_topics():
+            raise TopicMuted()
         clean_title = sanitize_text(title, CAPS["title"])
         if not clean_title:
             raise StoreError("A title is required: say in plain words what the work is about.")
         values = {
             "title": clean_title,
-            "topic": sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC,
+            "topic": clean_topic,
             "description": sanitize_text(description, CAPS["description"], multiline=True) or None,
             "summary": None,
             "highlights_json": "[]",
@@ -956,11 +1025,16 @@ class Store:
         clean_note = sanitize_text(note, CAPS["note"]) if note is not None else ""
         new_highlights = sanitize_list(add_highlights, CAPS["highlight"], MAX_HIGHLIGHTS)
         new_tags = sanitize_list(add_tags, CAPS["tag"], MAX_TAGS, casefold_dedupe=True)
+        muted = muted_topics()
         with self._tx() as conn:
             now = self._now()
             ts = _iso(now)
             row = self._resolve(conn, work_id, owner_pid)
             self._require_open(row)
+            # Switched off (also after the work started): the work and its notes go.
+            if topic_key(clean_topic or row["topic"]) in muted:
+                self._delete_works(conn, [row["id"]])
+                raise TopicMuted()
             active_seconds = self._live_seconds(row, now)  # fold elapsed active time
             sets = {"updated_at": ts, "active_seconds": active_seconds}
             if clean_title:
@@ -1015,11 +1089,15 @@ class Store:
         cost = _cost(cost_usd)
         new_highlights = (sanitize_list(highlights, CAPS["highlight"], MAX_HIGHLIGHTS)
                           if highlights is not None else None)
+        muted = muted_topics()
         with self._tx() as conn:
             now = self._now()
             ts = _iso(now)
             row = self._resolve(conn, work_id, owner_pid)
             self._require_open(row)
+            if topic_key(row["topic"]) in muted:  # switched off after the work started
+                self._delete_works(conn, [row["id"]])
+                raise TopicMuted()
             sets = {
                 "summary": clean_summary,
                 "status": "done",
@@ -1052,6 +1130,9 @@ class Store:
         clean_title = sanitize_text(title, CAPS["title"])
         if not clean_title:
             raise StoreError("A title is required: say in plain words what the work was about.")
+        clean_topic = sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC
+        if topic_key(clean_topic) in muted_topics():
+            raise TopicMuted()
         clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
         if not clean_summary:
             raise StoreError("A summary is required: one to three plain sentences about "
@@ -1072,7 +1153,7 @@ class Store:
             start_ts = now - duration
         values = {
             "title": clean_title,
-            "topic": sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC,
+            "topic": clean_topic,
             "description": None,
             "summary": clean_summary,
             "highlights_json": _dump_list(
@@ -1307,7 +1388,10 @@ class Store:
 
     # -- closing and pruning -------------------------------------------------
 
-    def _auto_close(self, conn, row, now: int, fold_to_now: bool) -> None:
+    def _auto_close(self, conn, row, now: int, fold_to_now: bool, muted=()) -> None:
+        if topic_key(row["topic"]) in muted:  # switched off: nothing is kept
+            self._delete_works(conn, [row["id"]])
+            return
         ts = _iso(now)
         # Owned (EOF): the connection ended now. Orphan: time of death unknown, so
         # active time counts only up to the last recorded activity (updated_at).
@@ -1332,6 +1416,7 @@ class Store:
         owner_starttime = _owner_starttime(owner_starttime)
         if owner_pid is None:
             return 0
+        muted = muted_topics()
         with self._tx() as conn:
             now = self._now()
             rows = conn.execute(
@@ -1339,7 +1424,7 @@ class Store:
                 "AND owner_starttime IS ? LIMIT ?",
                 (owner_pid, owner_starttime, AUTO_CLOSE_LIMIT)).fetchall()
             for row in rows:
-                self._auto_close(conn, row, now, fold_to_now=True)
+                self._auto_close(conn, row, now, fold_to_now=True, muted=muted)
         return len(rows)
 
     def _owner_alive(self, pid, starttime) -> bool:
@@ -1368,13 +1453,14 @@ class Store:
         closed = 0
         if not dead:
             return 0
+        muted = muted_topics()
         with self._tx() as conn:
             now = self._now()
             for work_id in dead:
                 row = self._row(conn, work_id)
                 if row is None or row["status"] == "done":
                     continue  # finished meanwhile
-                self._auto_close(conn, row, now, fold_to_now=False)
+                self._auto_close(conn, row, now, fold_to_now=False, muted=muted)
                 closed += 1
         return closed
 
@@ -1441,6 +1527,46 @@ class Store:
                 pass  # another process is busy with it: a later checkpoint copies it over
         return max(deleted, 0)
 
+    # -- topics (Settings → Topics) ------------------------------------------
+
+    def muted_topics(self) -> list:
+        """The topics switched off in config.json (normalized keys)."""
+        return muted_topics()
+
+    @_guard
+    def topic_counts(self) -> list:
+        """Topics of the finished works kept: [{topic, key, works}] ordered by key.
+
+        Variants of one topic (case, spaces) count together; `topic` is the
+        spelling of its newest work.  At most TOPIC_LIST_LIMIT topics."""
+        rows = self._read(
+            "SELECT aim_topic_key(topic) AS k, topic, MAX(rowid), COUNT(*) AS n FROM works "
+            "WHERE status = 'done' GROUP BY k ORDER BY k LIMIT ?", (TOPIC_LIST_LIMIT,))
+        return [{"topic": sanitize_text(r["topic"], CAPS["topic"]) or DEFAULT_TOPIC,
+                 "key": r["k"], "works": int(r["n"])} for r in rows]
+
+    @_guard
+    def delete_topic(self, topic, *, confirm=False) -> int:
+        """Delete every finished work of a topic (case and spaces ignored) with its
+        notes; works still open stay (an agent writes to them right now).  Needs
+        confirm=True.  Returns the number of works deleted."""
+        if confirm is not True:
+            raise StoreError("Deleting a topic's works needs confirm=True.")
+        if not sanitize_text(topic, CAPS["topic"]):
+            raise StoreError("Which topic? The topic is empty.")
+        key = topic_key(topic)
+        with self._lock:
+            with self._tx() as conn:
+                ids = [r[0] for r in conn.execute(
+                    "SELECT id FROM works WHERE status = 'done' AND aim_topic_key(topic) = ?",
+                    (key,))]
+                deleted = self._delete_works(conn, ids)
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            except sqlite3.OperationalError:
+                pass  # another process is busy with it: a later checkpoint copies it over
+        return deleted
+
 
 def _read_config() -> dict | None:
     """config.json: bounded read, O_NOFOLLOW, own regular file.
@@ -1505,6 +1631,7 @@ def open_store(data_dir: str | None = None, *, clock=None, proc_root: str = "/pr
         conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000,
                                isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.create_function("aim_topic_key", 1, topic_key, deterministic=True)
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         if str(mode).lower() != "wal":
