@@ -79,6 +79,8 @@ buttons and where to paste them.
 ### Help and troubleshooting
 
 The ⓘ button in the panel opens the full help in your language.
+Keys in the panel: **1** to **4** switch between Map, Today, History and Stats,
+**?** opens the help, **Esc** goes back or closes.
 
 - **An agent writes no notes**: close the agent and start it again after
   connecting, and check on the Map that it has a line to AI Monitor.

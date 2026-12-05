@@ -318,6 +318,7 @@ var STRINGS = {
       "helpTrouble3": "“Agent not found”: AI Monitor found no such program on this computer. Install it, then open this panel again.",
       "helpTrouble4": "“Connect is not possible”: the reason is shown next to it, for example a settings file that belongs to another account or is damaged. Fix that file, or set the agent up by hand: click “What does this change?” in the agent's card to copy the entry and the rule text.",
       "helpTrouble5": "Tasks that stayed open because an agent was closed are finished automatically and marked “closed automatically”.",
+      "helpKeys": "Keys: 1 to 4 switch between Map, Today, History and Stats, ? opens this help, Esc goes back or closes.",
       "helpManualTitle": "Agents you set up by hand",
       "helpManual1": "Codex and Goose keep their settings in a format AI Monitor does not change itself. Click the agent on the Map: its card shows two short texts with Copy buttons and where to paste them.",
       "helpManual2": "Paste both, save the files and start the agent again. To disconnect it later, delete the pasted lines."
@@ -563,6 +564,7 @@ var STRINGS = {
       "helpTrouble3": "„Agent nicht gefunden“: AI Monitor hat dieses Programm auf diesem Computer nicht gefunden. Installiere es und öffne dieses Panel dann noch einmal.",
       "helpTrouble4": "„Verbinden ist nicht möglich“: Der Grund steht daneben, zum Beispiel eine Einstellungsdatei, die einem anderen Konto gehört oder beschädigt ist. Repariere diese Datei oder richte den Agenten von Hand ein: Klick im Infofeld des Agenten auf „Was ändert das?“, um den Eintrag und den Regeltext zu kopieren.",
       "helpTrouble5": "Aufgaben, die offen blieben, weil ein Agent geschlossen wurde, werden automatisch beendet und als „automatisch beendet“ markiert.",
+      "helpKeys": "Tasten: 1 bis 4 wechseln zwischen Karte, Heute, Verlauf und Statistik, ? öffnet diese Hilfe, Esc geht zurück oder schließt.",
       "helpManualTitle": "Agenten, die du von Hand einrichtest",
       "helpManual1": "Codex und Goose speichern ihre Einstellungen in einem Format, das AI Monitor nicht selbst ändert. Klick auf der Karte auf den Agenten: Sein Infofeld zeigt zwei kurze Texte mit Kopieren-Knöpfen und wohin sie gehören.",
       "helpManual2": "Füge beide ein, speichere die Dateien und starte den Agenten neu. Zum späteren Trennen lösche die eingefügten Zeilen wieder."
@@ -808,6 +810,7 @@ var STRINGS = {
       "helpTrouble3": "« Agent introuvable » : AI Monitor n'a pas trouvé ce programme sur cet ordinateur. Installez-le, puis rouvrez ce panneau.",
       "helpTrouble4": "« Impossible de connecter » : la raison est indiquée à côté, par exemple un fichier de réglages qui appartient à un autre compte ou qui est abîmé. Réparez ce fichier ou configurez l'agent à la main : cliquez sur « Qu'est-ce que cela change ? » dans la fiche de l'agent pour copier l'entrée et le texte de règle.",
       "helpTrouble5": "Les tâches restées ouvertes parce qu'un agent a été fermé sont terminées automatiquement et marquées « fermé automatiquement ».",
+      "helpKeys": "Touches : 1 à 4 passent entre Carte, Aujourd'hui, Historique et Statistiques, ? ouvre cette aide, Échap revient en arrière ou ferme.",
       "helpManualTitle": "Agents à configurer à la main",
       "helpManual1": "Codex et Goose gardent leurs réglages dans un format qu'AI Monitor ne modifie pas lui-même. Cliquez sur l'agent sur la Carte : sa fiche montre deux courts textes avec des boutons Copier et où les coller.",
       "helpManual2": "Collez les deux, enregistrez les fichiers et relancez l'agent. Pour le déconnecter plus tard, supprimez les lignes collées."
@@ -1053,6 +1056,7 @@ var STRINGS = {
       "helpTrouble3": "«Agente no encontrado»: AI Monitor no encontró ese programa en este ordenador. Instálalo y vuelve a abrir este panel.",
       "helpTrouble4": "«No se puede conectar»: el motivo aparece al lado, por ejemplo un archivo de ajustes que pertenece a otra cuenta o que está dañado. Arregla ese archivo o configura el agente a mano: haz clic en «¿Qué cambia esto?» en la ficha del agente para copiar la entrada y el texto de la regla.",
       "helpTrouble5": "Las tareas que quedaron abiertas porque se cerró un agente se terminan automáticamente y se marcan como «cerrado automáticamente».",
+      "helpKeys": "Teclas: 1 a 4 cambian entre Mapa, Hoy, Historial y Estadísticas, ? abre esta ayuda, Esc vuelve atrás o cierra.",
       "helpManualTitle": "Agentes que configuras a mano",
       "helpManual1": "Codex y Goose guardan sus ajustes en un formato que AI Monitor no cambia por sí mismo. Haz clic en el agente en el Mapa: su ficha muestra dos textos cortos con botones Copiar y dónde pegarlos.",
       "helpManual2": "Pega los dos, guarda los archivos y vuelve a abrir el agente. Para desconectarlo más adelante, borra las líneas pegadas."
@@ -1298,6 +1302,7 @@ var STRINGS = {
       "helpTrouble3": "«Agente non trovato»: AI Monitor non ha trovato quel programma su questo computer. Installalo, poi riapri questo pannello.",
       "helpTrouble4": "«Impossibile collegare»: il motivo è indicato accanto, per esempio un file di impostazioni che appartiene a un altro account o è danneggiato. Ripara quel file o configura l'agente a mano: fai clic su «Che cosa cambia?» nella scheda dell'agente per copiare la voce e il testo della regola.",
       "helpTrouble5": "Le attività rimaste aperte perché un agente è stato chiuso vengono finite automaticamente e segnate come «chiuso automaticamente».",
+      "helpKeys": "Tasti: da 1 a 4 passano tra Mappa, Oggi, Cronologia e Statistiche, ? apre questa guida, Esc torna indietro o chiude.",
       "helpManualTitle": "Agenti da configurare a mano",
       "helpManual1": "Codex e Goose tengono le impostazioni in un formato che AI Monitor non modifica da solo. Fai clic sull'agente sulla Mappa: la sua scheda mostra due brevi testi con i pulsanti Copia e dove incollarli.",
       "helpManual2": "Incollali entrambi, salva i file e riapri l'agente. Per scollegarlo più tardi, elimina le righe incollate."
@@ -1543,6 +1548,7 @@ var STRINGS = {
       "helpTrouble3": "«Agente não encontrado»: o AI Monitor não encontrou esse programa neste computador. Instala-o e volta a abrir este painel.",
       "helpTrouble4": "«Não é possível ligar»: o motivo aparece ao lado, por exemplo um ficheiro de definições que pertence a outra conta ou está danificado. Repara esse ficheiro ou configura o agente à mão: clica em «O que é que isto muda?» no cartão do agente para copiar a entrada e o texto da regra.",
       "helpTrouble5": "Tarefas que ficaram abertas porque um agente foi fechado são concluídas automaticamente e marcadas como «fechado automaticamente».",
+      "helpKeys": "Teclas: 1 a 4 alternam entre Mapa, Hoje, Histórico e Estatísticas, ? abre esta ajuda, Esc volta atrás ou fecha.",
       "helpManualTitle": "Agentes que configuras à mão",
       "helpManual1": "O Codex e o Goose guardam as definições num formato que o AI Monitor não altera sozinho. Clica no agente no Mapa: o seu cartão mostra dois textos curtos com botões Copiar e onde os colar.",
       "helpManual2": "Cola os dois, guarda os ficheiros e abre o agente de novo. Para o desligar mais tarde, apaga as linhas coladas."
@@ -1788,6 +1794,7 @@ var STRINGS = {
       "helpTrouble3": "‘Agent niet gevonden’: AI Monitor heeft dat programma niet op deze computer gevonden. Installeer het en open dit paneel daarna opnieuw.",
       "helpTrouble4": "‘Verbinden lukt niet’: de reden staat ernaast, bijvoorbeeld een instellingenbestand dat van een ander account is of beschadigd is. Herstel dat bestand of stel de agent met de hand in: klik in het kaartje van de agent op ‘Wat verandert dit?’ om de vermelding en de regeltekst te kopiëren.",
       "helpTrouble5": "Taken die open bleven omdat een agent werd gesloten, worden automatisch afgerond en gemarkeerd als ‘automatisch gesloten’.",
+      "helpKeys": "Toetsen: 1 tot 4 wisselen tussen Kaart, Vandaag, Geschiedenis en Statistieken, ? opent deze hulp, Esc gaat terug of sluit.",
       "helpManualTitle": "Agents die je met de hand instelt",
       "helpManual1": "Codex en Goose bewaren hun instellingen in een formaat dat AI Monitor niet zelf wijzigt. Klik op de agent op de Kaart: zijn kaartje toont twee korte teksten met Kopiëren-knoppen en waar ze heen moeten.",
       "helpManual2": "Plak ze allebei, sla de bestanden op en start de agent opnieuw. Verwijder de geplakte regels om hem later los te koppelen."
@@ -2044,6 +2051,7 @@ var STRINGS = {
       "helpTrouble3": "„Nie znaleziono agenta”: AI Monitor nie znalazł tego programu na tym komputerze. Zainstaluj go, a potem otwórz ten panel ponownie.",
       "helpTrouble4": "„Nie można połączyć”: powód jest podany obok, na przykład plik ustawień należący do innego konta albo uszkodzony. Napraw ten plik lub skonfiguruj agenta ręcznie: kliknij „Co to zmienia?” w karcie agenta, aby skopiować wpis i tekst reguły.",
       "helpTrouble5": "Zadania, które zostały otwarte, bo agent został zamknięty, są kończone automatycznie i oznaczane jako „zamknięte automatycznie”.",
+      "helpKeys": "Klawisze: 1–4 przełączają między Mapą, Dzisiaj, Historią i Statystykami, ? otwiera tę pomoc, Esc cofa lub zamyka.",
       "helpManualTitle": "Agenci konfigurowani ręcznie",
       "helpManual1": "Codex i Goose trzymają ustawienia w formacie, którego AI Monitor sam nie zmienia. Kliknij agenta na Mapie: jego karta pokazuje dwa krótkie teksty z przyciskami Kopiuj i miejsce, gdzie je wkleić.",
       "helpManual2": "Wklej oba, zapisz pliki i uruchom agenta ponownie. Aby później go odłączyć, usuń wklejone wiersze."

@@ -912,7 +912,13 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       onCloseRequested: root.goBack(true)
-      onTextKey: function(text) { if (text === "\b") root.goBack(false) }
+      onTextKey: function(text) {
+        if (text === "\b") { root.goBack(false); return }
+        // 1-4 switch pages, ? opens the help (when no settings or help page covers them).
+        var pages = ({ "1": "map", "2": "today", "3": "history", "4": "stats" })
+        if (pages[text] !== undefined && !root.settingsOpen && !root.helpOpen) { root.setPage(pages[text]); return }
+        if (text === "?") root.helpOpen = !root.helpOpen
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
       Flickable {
@@ -1020,7 +1026,7 @@ Panel {
             }
             HelpSection {
               title: root.t("helpReadTitle")
-              lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats")]
+              lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats"), root.t("helpKeys")]
             }
             HelpSection {
               title: root.t("helpOffTitle")
