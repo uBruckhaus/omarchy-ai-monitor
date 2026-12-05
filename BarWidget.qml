@@ -65,6 +65,39 @@ Ui.BarWidget {
   }
   function setCorners(code) { saveSetting("corners", Corners.choice(code), "windows") }
 
+  // Saved panel size, in this widget's shell.json entry like the language (the
+  // default as no key): panelWidth 380..900 (default 450), panelHeight 0 = auto
+  // (fits the page) or 360..1000. The panel's corner grip and Settings → Panel
+  // size write them; values from the file are clamped the same way.
+  readonly property int panelWidthDefault: 450
+  readonly property int panelWidthMin: 380
+  readonly property int panelWidthMax: 900
+  readonly property int panelHeightMin: 360
+  readonly property int panelHeightMax: 1000
+  function clampPanelWidth(value) {
+    var n = value === null || value === undefined || value === "" ? NaN : Math.round(Number(value))
+    return isFinite(n) ? Math.max(root.panelWidthMin, Math.min(root.panelWidthMax, n)) : root.panelWidthDefault
+  }
+  function clampPanelHeight(value) {
+    var n = Math.round(Number(value))
+    if (!isFinite(n) || n <= 0) return 0
+    return Math.max(root.panelHeightMin, Math.min(root.panelHeightMax, n))
+  }
+  readonly property int panelWidthSetting: root.clampPanelWidth(root.setting("panelWidth", root.panelWidthDefault))
+  readonly property int panelHeightSetting: root.clampPanelHeight(root.setting("panelHeight", 0))
+  function setPanelGeometry(width, height) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var next = Object.assign({}, root.settings || {})
+    var w = root.clampPanelWidth(width)
+    var h = root.clampPanelHeight(height)
+    if (w === root.panelWidthDefault) delete next.panelWidth; else next.panelWidth = w
+    if (h === 0) delete next.panelHeight; else next.panelHeight = h
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+  function setPanelWidth(w) { root.setPanelGeometry(w, root.panelHeightSetting) }
+  function setPanelHeight(h) { root.setPanelGeometry(root.panelWidthSetting, h) }
+  function resetPanelGeometry() { root.setPanelGeometry(root.panelWidthDefault, 0) }
+
   // The theme's green for the "an agent is working" icon (colors.toml), as in the
   // other plugins of this author.
   property color green: "#66c98b"

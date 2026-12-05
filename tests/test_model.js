@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, matchAgent, initials, agentColor, worksOf, ring, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, collect, signature})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, collect, signature})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -41,6 +41,36 @@ assert.strictEqual(M.dropAction(105, 100, 100, 100, 30, 110, true), "none")
 assert.strictEqual(M.dropAction(100, 230, 100, 100, 30, 110, true), "disconnect")
 assert.strictEqual(M.dropAction(100, 230, 100, 100, 30, 110, false), "none")
 assert.strictEqual(M.dropAction(100, 170, 100, 100, 30, 110, true), "none")
+// With reach, the pull-away line is capped so a drag can always get there.
+assert.strictEqual(M.dropAction(100, 230, 100, 100, 30, 110, true, 120), "disconnect")
+assert.strictEqual(M.dropAction(100, 218, 100, 100, 30, 110, true, 120), "disconnect")
+assert.strictEqual(M.dropAction(100, 215, 100, 100, 30, 110, true, 120), "none")
+assert.strictEqual(M.dropAction(100, 215, 100, 100, 30, 110, true, 0), "none")
+
+// Map geometry: today's size keeps the old circles; bigger maps grow them up to a
+// maximum; at every size an agent fits, its name fits below the lowest one, and
+// both drops stay reachable inside the map.
+const g0 = M.mapGeometry(410, 300, 1)
+assert.strictEqual(g0.hubR, 36)
+assert.ok(g0.nodeD >= 40 && g0.nodeD < 41)
+assert.ok(Math.abs(g0.cx - 205) < 1e-9 && Math.abs(g0.cy - 150) < 1e-9)
+const gBig = M.mapGeometry(900, 900, 1)
+assert.strictEqual(gBig.hubR, 56)
+assert.strictEqual(gBig.nodeD, 54)
+assert.ok(M.mapGeometry(410, 300, 2).hubR === 72, "minimums follow the shell's scale")
+for (const [w, h] of [[340, 300], [410, 300], [560, 380], [860, 585], [860, 900], [600, 1000], [300, 300]]) {
+  const g = M.mapGeometry(w, h, 1)
+  const label = 16
+  assert.ok(g.ringR > g.hubR + g.nodeD / 2, `ring clear of the hub at ${w}x${h}`)
+  assert.ok(g.cy + g.ringR + g.nodeD / 2 + 2 + label <= h, `name below the lowest agent fits at ${w}x${h}`)
+  assert.ok(g.cy - g.ringR - g.nodeD / 2 >= 0, `top agent inside at ${w}x${h}`)
+  // Straight up from the top agent: the furthest point a drag reaches disconnects.
+  assert.strictEqual(M.dropAction(g.cx, g.cy - g.reach, g.cx, g.cy, g.hubR, g.ringR, true, g.reach), "disconnect", `pull-away reachable at ${w}x${h}`)
+  // Its own place on the ring does nothing; the hub connects.
+  assert.strictEqual(M.dropAction(g.cx, g.cy - g.ringR, g.cx, g.cy, g.hubR, g.ringR, true, g.reach), "none")
+  assert.strictEqual(M.dropAction(g.cx + g.hubR, g.cy, g.cx, g.cy, g.hubR, g.ringR, false, g.reach), "connect")
+}
+assert.deepStrictEqual(M.mapGeometry(0, 0, 1).cx, 0)
 
 // Live seconds count only for active works.
 assert.strictEqual(M.liveSeconds({ status: "active", active_seconds: 60 }, 1000, 31000), 90)

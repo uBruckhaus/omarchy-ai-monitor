@@ -34,6 +34,23 @@ Panel {
   readonly property var corners: Corners.sizes(cornersSetting, Style.cornerRadius)
   readonly property real settingsLabelWidth: Style.space(130)
 
+  // ------------------------------------------------------------------ panel size
+  // Saved in the widget's shell.json entry (BarWidget: panelWidth 380..900, default
+  // 450; panelHeight 0 = auto or 360..1000). While the corner grip is dragged the
+  // drag values apply; they are saved when the mouse button is let go.
+  readonly property int panelWidthDefault: hostWidget ? hostWidget.panelWidthDefault : 450
+  readonly property int panelWidthMin: hostWidget ? hostWidget.panelWidthMin : 380
+  readonly property int panelWidthMax: hostWidget ? hostWidget.panelWidthMax : 900
+  readonly property int panelHeightMin: hostWidget ? hostWidget.panelHeightMin : 360
+  readonly property int panelHeightMax: hostWidget ? hostWidget.panelHeightMax : 1000
+  readonly property int panelWidthSetting: hostWidget ? hostWidget.panelWidthSetting : 450
+  readonly property int panelHeightSetting: hostWidget ? hostWidget.panelHeightSetting : 0
+  property bool resizing: false
+  property int dragWidth: 450
+  property int dragHeight: 0
+  readonly property int effectivePanelWidth: root.resizing ? root.dragWidth : root.panelWidthSetting
+  readonly property int effectivePanelHeight: root.resizing ? root.dragHeight : root.panelHeightSetting
+
   readonly property string lang: hostWidget ? hostWidget.lang : "en"
   readonly property string languageSetting: hostWidget ? hostWidget.languageSetting : "auto"
   readonly property string systemLang: hostWidget ? hostWidget.systemLang : "en"
@@ -905,8 +922,11 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(450))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight)
+    contentWidth: panel.fittedContentWidth(Style.space(root.effectivePanelWidth))
+    // A set height is the whole card (the page scrolls inside); auto fits the page.
+    contentHeight: root.effectivePanelHeight > 0
+      ? panel.cappedContentHeight(Style.space(root.effectivePanelHeight))
+      : panel.fittedContentHeight(column.implicitHeight)
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -1026,7 +1046,8 @@ Panel {
             }
             HelpSection {
               title: root.t("helpReadTitle")
-              lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats"), root.t("helpKeys")]
+              lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats"), root.t("helpKeys"),
+                      root.t("helpResize")]
             }
             HelpSection {
               title: root.t("helpOffTitle")
@@ -1196,6 +1217,149 @@ Panel {
               }
             }
 
+            // Panel size (also set by dragging the panel's corner grip), in the
+            // widget's shell.json entry; Reset size goes back to 450 px and auto height.
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+              Row {
+                id: sizeRow
+                width: parent.width
+                spacing: Style.space(10)
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.t("panelSize")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                Flow {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: sizeRow.width - root.settingsLabelWidth - sizeRow.spacing
+                  spacing: Style.space(10)
+                  Row {
+                    spacing: Style.space(4)
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: root.t("panelWidth")
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Button {
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: "\u2212"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      fontSize: Style.font.caption
+                      horizontalPadding: Style.space(6)
+                      verticalPadding: Style.space(2)
+                      enabled: root.panelWidthSetting > root.panelWidthMin
+                      onClicked: if (root.hostWidget) root.hostWidget.setPanelWidth(root.panelWidthSetting - 30)
+                    }
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: root.panelWidthSetting + " px"
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Button {
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: "+"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      fontSize: Style.font.caption
+                      horizontalPadding: Style.space(6)
+                      verticalPadding: Style.space(2)
+                      enabled: root.panelWidthSetting < root.panelWidthMax
+                      onClicked: if (root.hostWidget) root.hostWidget.setPanelWidth(root.panelWidthSetting + 30)
+                    }
+                  }
+                  Row {
+                    spacing: Style.space(4)
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: root.t("panelHeight")
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    // − steps down to the minimum, then to Auto; + from Auto starts at 600 px.
+                    Button {
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: "\u2212"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      fontSize: Style.font.caption
+                      horizontalPadding: Style.space(6)
+                      verticalPadding: Style.space(2)
+                      enabled: root.panelHeightSetting > 0
+                      onClicked: {
+                        if (!root.hostWidget) return
+                        var h = root.panelHeightSetting
+                        root.hostWidget.setPanelHeight(h <= root.panelHeightMin ? 0 : Math.max(root.panelHeightMin, h - 40))
+                      }
+                    }
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: root.panelHeightSetting > 0 ? root.panelHeightSetting + " px" : root.t("panelHeightAuto")
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Button {
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: "+"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      fontSize: Style.font.caption
+                      horizontalPadding: Style.space(6)
+                      verticalPadding: Style.space(2)
+                      enabled: root.panelHeightSetting < root.panelHeightMax
+                      onClicked: {
+                        if (!root.hostWidget) return
+                        var h = root.panelHeightSetting
+                        root.hostWidget.setPanelHeight(h === 0 ? 600 : h + 40)
+                      }
+                    }
+                  }
+                  Button {
+                    text: root.t("resetSize")
+                    iconText: "\u{F0450}"
+                    bordered: true
+                    radius: root.corners.control
+                    foreground: root.fg
+                    fontFamily: root.font
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.caption
+                    enabled: root.panelWidthSetting !== root.panelWidthDefault || root.panelHeightSetting !== 0
+                    onClicked: if (root.hostWidget) root.hostWidget.resetPanelGeometry()
+                  }
+                }
+              }
+              Caption {
+                x: root.settingsLabelWidth + Style.space(10)
+                width: parent.width - x
+                text: root.t("panelSizeHint")
+              }
+            }
+
             PanelSeparator { width: parent.width; foreground: root.fg }
 
             // Clear all history: asks twice in place (the label turns red).
@@ -1243,6 +1407,7 @@ Panel {
 
           // ================================================================ main view
           Column {
+            id: mainView
             visible: !root.settingsOpen && !root.helpOpen
             width: parent.width
             spacing: Style.space(10)
@@ -1265,19 +1430,31 @@ Panel {
 
             // ------------------------------------------------------------ map
             Column {
+              id: mapPage
               visible: root.page === "map"
               width: parent.width
               spacing: Style.space(10)
 
+              // The map grows with the panel: with the width when the height is
+              // automatic, and into the free height when a height is set (never
+              // below the old 300 px, never much taller than wide).
               Item {
                 id: mapArea
+                readonly property real minHeight: Style.space(300)
+                readonly property real freeHeight: scroller.height - mainView.y - mapPage.y
+                  - mapHint.height - mapPage.spacing - Style.space(4)
                 width: parent.width
-                height: Style.space(300)
-                readonly property real cx: width / 2
-                readonly property real cy: height / 2
-                readonly property real hubR: Style.space(36)
-                readonly property real nodeD: Style.space(40)
-                readonly property real ringR: Math.max(hubR + nodeD, Math.min(width, height) / 2 - nodeD / 2 - Style.space(18))
+                height: root.effectivePanelHeight > 0
+                  ? Math.max(minHeight, Math.min(width * 0.9, freeHeight))
+                  : Math.max(minHeight, Math.min(width * 0.68, Style.space(620)))
+                readonly property var geometry: Model.mapGeometry(width, height, Style.effectiveSpacingScale)
+                readonly property real cx: geometry.cx
+                readonly property real cy: geometry.cy
+                readonly property real hubR: geometry.hubR
+                readonly property real nodeD: geometry.nodeD
+                readonly property real ringR: geometry.ringR
+                readonly property real reach: geometry.reach
+                readonly property real labelWidth: Math.max(Style.space(96), nodeD * 2.4)
                 readonly property var points: Model.ring(root.agents.length, cx, cy, ringR)
                 property bool dragging: false
                 property bool overHub: false
@@ -1441,8 +1618,8 @@ Panel {
                           if (!dragArea.drag.active) return
                           dragArea.moved = true
                           mapArea.dragging = true
-                          mapArea.overHub = !slot.modelData.connected
-                            && Model.distance(slot.nx, slot.ny, mapArea.cx, mapArea.cy) <= mapArea.hubR * 1.25
+                          mapArea.overHub = Model.dropAction(slot.nx, slot.ny, mapArea.cx, mapArea.cy, mapArea.hubR,
+                                                             mapArea.ringR, slot.modelData.connected, mapArea.reach) === "connect"
                         }
                         onReleased: {
                           var wasDragged = dragArea.moved
@@ -1455,7 +1632,7 @@ Panel {
                           knob.y = Qt.binding(function() { return slot.home.y - knob.height / 2 })
                           if (!wasDragged) return
                           var action = Model.dropAction(dropX, dropY, mapArea.cx, mapArea.cy,
-                                                        mapArea.hubR, mapArea.ringR, slot.modelData.connected)
+                                                        mapArea.hubR, mapArea.ringR, slot.modelData.connected, mapArea.reach)
                           if (action === "connect") root.connectAgent(slot.modelData)
                           else if (action === "disconnect") root.disconnectAgent(slot.modelData)
                         }
@@ -1468,9 +1645,10 @@ Panel {
                       }
                     }
 
+                    // The name under the agent, kept inside the map at its edges.
                     Text {
-                      width: Style.space(96)
-                      x: slot.nx - width / 2
+                      width: mapArea.labelWidth
+                      x: Math.max(0, Math.min(mapArea.width - width, slot.nx - width / 2))
                       y: knob.y + knob.height + Style.space(2)
                       horizontalAlignment: Text.AlignHCenter
                       textFormat: Text.PlainText
@@ -1531,6 +1709,7 @@ Panel {
               }
 
               Caption {
+                id: mapHint
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 text: root.foundCount === 0 && root.agents.length > 0 ? root.t("mapNoAgents") : root.t("mapHint")
@@ -1838,6 +2017,7 @@ Panel {
 
             // ------------------------------------------------------------ today
             Column {
+              id: todayPage
               visible: root.page === "today"
               width: parent.width
               spacing: Style.space(8)
@@ -1854,7 +2034,7 @@ Panel {
                   id: liveCard
                   required property var modelData
                   readonly property bool active: modelData.status === "active"
-                  width: parent.width
+                  width: todayPage.width
                   height: liveColumn.implicitHeight + Style.space(12)
                   radius: root.corners.radius
                   color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
@@ -1923,7 +2103,7 @@ Panel {
                 model: root.doneToday
                 WorkCard {
                   required property var modelData
-                  width: parent.width
+                  width: todayPage.width
                   work: modelData
                 }
               }
@@ -1931,6 +2111,7 @@ Panel {
 
             // ------------------------------------------------------------ history
             Column {
+              id: historyPage
               visible: root.page === "history"
               width: parent.width
               spacing: Style.space(8)
@@ -1959,7 +2140,7 @@ Panel {
                 }
                 CompactDropdown {
                   id: topicPicker
-                  width: Math.min(fitWidth, Style.space(150))
+                  width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
                   fontSize: Style.font.caption
                   rowHeight: Style.font.caption + Style.space(12)
                   popupRowHeight: Style.font.caption + Style.space(14)
@@ -1978,7 +2159,7 @@ Panel {
                 }
                 CompactDropdown {
                   id: agentPicker
-                  width: Math.min(fitWidth, Style.space(150))
+                  width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
                   fontSize: Style.font.caption
                   rowHeight: Style.font.caption + Style.space(12)
                   popupRowHeight: Style.font.caption + Style.space(14)
@@ -2021,7 +2202,7 @@ Panel {
                   required property var modelData
                   readonly property var works: modelData.works || []
                   readonly property int seconds: dayBlock.works.reduce(function(sum, w) { return sum + (Number(w.active_seconds) || 0) }, 0)
-                  width: parent.width
+                  width: historyPage.width
                   spacing: Style.space(5)
 
                   Item {
@@ -2209,6 +2390,7 @@ Panel {
                 model: root.statsView.by_agent || []
                 Meter {
                   required property var modelData
+                  width: statsPage.width
                   label: modelData.key
                   value: root.durationText(modelData.active_seconds) + " · " + Math.round((modelData.share || 0) * 100) + "%"
                   fraction: modelData.share || 0
@@ -2224,6 +2406,7 @@ Panel {
                 model: root.statsView.by_topic || []
                 Meter {
                   required property var modelData
+                  width: statsPage.width
                   label: modelData.key
                   value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
                   fraction: modelData.share || 0
@@ -2256,7 +2439,8 @@ Panel {
               Row {
                 id: chart
                 readonly property var week: Model.dailyBars(root.stats7.daily, 7)
-                readonly property real barArea: Style.space(60)
+                // Taller on a wider panel, so the bars keep their shape.
+                readonly property real barArea: Math.max(Style.space(60), Math.min(Style.space(140), width * 0.15))
                 width: parent.width
                 spacing: Style.space(6)
                 Repeater {
@@ -2313,6 +2497,87 @@ Panel {
             }
           }
         }
+      }
+    }
+
+    // The resize grip in the panel's free corner: the bottom corner away from the
+    // screen edge the panel leans on (the top corner when the bar is at the bottom).
+    // Dragging changes width and height live; letting go saves both in shell.json.
+    // A drag that hardly moved up or down keeps the automatic height.
+    Item {
+      id: resizeGrip
+      readonly property bool liveLeft: panel.screenW > 0 && panel.cardOrigin.x + panel.contentWidth / 2 > panel.screenW / 2
+      property bool pressLeft: false
+      readonly property bool onLeft: root.resizing ? resizeGrip.pressLeft : resizeGrip.liveLeft
+      readonly property bool onTop: panel.barPos === "bottom"
+      // Half into the card's padding, so it covers as little of the page as possible.
+      readonly property real inset: Math.round(panel.padding / 2)
+      property point startPt: Qt.point(0, 0)
+      property int startW: 450
+      property int startH: 0
+      property bool heightMoved: false
+      visible: root.opened
+      z: 50
+      width: Style.space(18)
+      height: Style.space(18)
+      x: resizeGrip.onLeft ? -resizeGrip.inset : keyCatcher.width - width + resizeGrip.inset
+      y: resizeGrip.onTop ? -resizeGrip.inset : keyCatcher.height - height + resizeGrip.inset
+
+      Text {
+        anchors.fill: parent
+        horizontalAlignment: resizeGrip.onLeft ? Text.AlignLeft : Text.AlignRight
+        verticalAlignment: resizeGrip.onTop ? Text.AlignTop : Text.AlignBottom
+        textFormat: Text.PlainText
+        text: resizeGrip.onTop ? (resizeGrip.onLeft ? "\u231C" : "\u231D") : (resizeGrip.onLeft ? "\u231E" : "\u231F")
+        color: gripMouse.containsMouse || root.resizing ? Commons.Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.4)
+        font.family: root.font
+        font.pixelSize: Style.font.bodySmall
+      }
+
+      MouseArea {
+        id: gripMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        preventStealing: true
+        cursorShape: resizeGrip.onLeft !== resizeGrip.onTop ? Qt.SizeBDiagCursor : Qt.SizeFDiagCursor
+        onPressed: function(mouse) {
+          var scale = Math.max(0.5, Style.effectiveSpacingScale)
+          resizeGrip.pressLeft = resizeGrip.liveLeft
+          resizeGrip.startPt = resizeGrip.mapToItem(null, mouse.x, mouse.y)
+          resizeGrip.startW = Math.max(root.panelWidthMin, Math.min(root.panelWidthMax, Math.round(panel.contentWidth / scale)))
+          resizeGrip.startH = Math.max(root.panelHeightMin, Math.min(root.panelHeightMax, Math.round(panel.contentHeight / scale)))
+          resizeGrip.heightMoved = root.panelHeightSetting > 0
+          root.dragWidth = resizeGrip.startW
+          root.dragHeight = root.panelHeightSetting > 0 ? resizeGrip.startH : 0
+          root.resizing = true
+        }
+        onPositionChanged: function(mouse) {
+          if (!root.resizing) return
+          var scale = Math.max(0.5, Style.effectiveSpacingScale)
+          // Window coordinates: the card moves while it grows, the window does not.
+          var cur = resizeGrip.mapToItem(null, mouse.x, mouse.y)
+          var dx = (cur.x - resizeGrip.startPt.x) / scale
+          var dy = (cur.y - resizeGrip.startPt.y) / scale
+          if (resizeGrip.onLeft) dx = -dx
+          if (resizeGrip.onTop) dy = -dy
+          if (Math.abs(dy) >= 6) resizeGrip.heightMoved = true
+          root.dragWidth = Math.max(root.panelWidthMin, Math.min(root.panelWidthMax, Math.round(resizeGrip.startW + dx)))
+          root.dragHeight = resizeGrip.heightMoved
+            ? Math.max(root.panelHeightMin, Math.min(root.panelHeightMax, Math.round(resizeGrip.startH + dy))) : 0
+        }
+        onReleased: {
+          if (!root.resizing) return
+          var w = root.dragWidth
+          var h = root.dragHeight
+          root.resizing = false
+          if (root.hostWidget) root.hostWidget.setPanelGeometry(w, h)
+        }
+        onCanceled: root.resizing = false
+      }
+      PanelToolTip {
+        visible: gripMouse.containsMouse && !root.resizing
+        text: root.t("resizeTip")
+        fontFamily: root.font
       }
     }
   }

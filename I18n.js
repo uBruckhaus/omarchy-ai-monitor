@@ -321,7 +321,15 @@ var STRINGS = {
       "helpKeys": "Keys: 1 to 4 switch between Map, Today, History and Stats, ? opens this help, Esc goes back or closes.",
       "helpManualTitle": "Agents you set up by hand",
       "helpManual1": "Codex and Goose keep their settings in a format AI Monitor does not change itself. Click the agent on the Map: its card shows two short texts with Copy buttons and where to paste them.",
-      "helpManual2": "Paste both, save the files and start the agent again. To disconnect it later, delete the pasted lines."
+      "helpManual2": "Paste both, save the files and start the agent again. To disconnect it later, delete the pasted lines.",
+      "panelSize": "Panel size",
+      "panelWidth": "Width",
+      "panelHeight": "Height",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Reset size",
+      "resizeTip": "Drag to resize",
+      "panelSizeHint": "Drag the small corner mark of the panel, or use − and +. Auto makes the panel as tall as the page.",
+      "helpResize": "Size: drag the corner to make the panel bigger; Settings → Panel size to reset."
   },
   de: {
       "settings": "Einstellungen",
@@ -567,7 +575,15 @@ var STRINGS = {
       "helpKeys": "Tasten: 1 bis 4 wechseln zwischen Karte, Heute, Verlauf und Statistik, ? öffnet diese Hilfe, Esc geht zurück oder schließt.",
       "helpManualTitle": "Agenten, die du von Hand einrichtest",
       "helpManual1": "Codex und Goose speichern ihre Einstellungen in einem Format, das AI Monitor nicht selbst ändert. Klick auf der Karte auf den Agenten: Sein Infofeld zeigt zwei kurze Texte mit Kopieren-Knöpfen und wohin sie gehören.",
-      "helpManual2": "Füge beide ein, speichere die Dateien und starte den Agenten neu. Zum späteren Trennen lösche die eingefügten Zeilen wieder."
+      "helpManual2": "Füge beide ein, speichere die Dateien und starte den Agenten neu. Zum späteren Trennen lösche die eingefügten Zeilen wieder.",
+      "panelSize": "Panelgröße",
+      "panelWidth": "Breite",
+      "panelHeight": "Höhe",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Größe zurücksetzen",
+      "resizeTip": "Ziehen, um die Größe zu ändern",
+      "panelSizeHint": "Die kleine Eckmarke des Panels ziehen oder − und + nutzen. Auto macht das Panel so hoch wie die Seite.",
+      "helpResize": "Größe: die Ecke ziehen, um das Panel größer zu machen; Einstellungen → Panelgröße setzt sie zurück."
   },
   fr: {
       "settings": "Réglages",
@@ -813,7 +829,15 @@ var STRINGS = {
       "helpKeys": "Touches : 1 à 4 passent entre Carte, Aujourd'hui, Historique et Statistiques, ? ouvre cette aide, Échap revient en arrière ou ferme.",
       "helpManualTitle": "Agents à configurer à la main",
       "helpManual1": "Codex et Goose gardent leurs réglages dans un format qu'AI Monitor ne modifie pas lui-même. Cliquez sur l'agent sur la Carte : sa fiche montre deux courts textes avec des boutons Copier et où les coller.",
-      "helpManual2": "Collez les deux, enregistrez les fichiers et relancez l'agent. Pour le déconnecter plus tard, supprimez les lignes collées."
+      "helpManual2": "Collez les deux, enregistrez les fichiers et relancez l'agent. Pour le déconnecter plus tard, supprimez les lignes collées.",
+      "panelSize": "Taille du panneau",
+      "panelWidth": "Largeur",
+      "panelHeight": "Hauteur",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Réinitialiser la taille",
+      "resizeTip": "Glisser pour redimensionner",
+      "panelSizeHint": "Faites glisser la petite marque d'angle du panneau, ou utilisez − et +. Auto rend le panneau aussi haut que la page.",
+      "helpResize": "Taille : faites glisser l'angle pour agrandir le panneau ; Réglages → Taille du panneau pour réinitialiser."
   },
   es: {
       "settings": "Ajustes",
@@ -1059,7 +1083,15 @@ var STRINGS = {
       "helpKeys": "Teclas: 1 a 4 cambian entre Mapa, Hoy, Historial y Estadísticas, ? abre esta ayuda, Esc vuelve atrás o cierra.",
       "helpManualTitle": "Agentes que configuras a mano",
       "helpManual1": "Codex y Goose guardan sus ajustes en un formato que AI Monitor no cambia por sí mismo. Haz clic en el agente en el Mapa: su ficha muestra dos textos cortos con botones Copiar y dónde pegarlos.",
-      "helpManual2": "Pega los dos, guarda los archivos y vuelve a abrir el agente. Para desconectarlo más adelante, borra las líneas pegadas."
+      "helpManual2": "Pega los dos, guarda los archivos y vuelve a abrir el agente. Para desconectarlo más adelante, borra las líneas pegadas.",
+      "panelSize": "Tamaño del panel",
+      "panelWidth": "Ancho",
+      "panelHeight": "Alto",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Restablecer tamaño",
+      "resizeTip": "Arrastra para cambiar el tamaño",
+      "panelSizeHint": "Arrastra la pequeña marca de la esquina del panel o usa − y +. Auto hace el panel tan alto como la página.",
+      "helpResize": "Tamaño: arrastra la esquina para agrandar el panel; Ajustes → Tamaño del panel para restablecerlo."
   },
   it: {
       "settings": "Impostazioni",
@@ -1305,7 +1337,15 @@ var STRINGS = {
       "helpKeys": "Tasti: da 1 a 4 passano tra Mappa, Oggi, Cronologia e Statistiche, ? apre questa guida, Esc torna indietro o chiude.",
       "helpManualTitle": "Agenti da configurare a mano",
       "helpManual1": "Codex e Goose tengono le impostazioni in un formato che AI Monitor non modifica da solo. Fai clic sull'agente sulla Mappa: la sua scheda mostra due brevi testi con i pulsanti Copia e dove incollarli.",
-      "helpManual2": "Incollali entrambi, salva i file e riapri l'agente. Per scollegarlo più tardi, elimina le righe incollate."
+      "helpManual2": "Incollali entrambi, salva i file e riapri l'agente. Per scollegarlo più tardi, elimina le righe incollate.",
+      "panelSize": "Dimensione pannello",
+      "panelWidth": "Larghezza",
+      "panelHeight": "Altezza",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Ripristina dimensione",
+      "resizeTip": "Trascina per ridimensionare",
+      "panelSizeHint": "Trascina il piccolo segno d'angolo del pannello, oppure usa − e +. Auto rende il pannello alto quanto la pagina.",
+      "helpResize": "Dimensione: trascina l'angolo per ingrandire il pannello; Impostazioni → Dimensione pannello per ripristinarla."
   },
   pt: {
       "settings": "Configurações",
@@ -1551,7 +1591,15 @@ var STRINGS = {
       "helpKeys": "Teclas: 1 a 4 alternam entre Mapa, Hoje, Histórico e Estatísticas, ? abre esta ajuda, Esc volta atrás ou fecha.",
       "helpManualTitle": "Agentes que configuras à mão",
       "helpManual1": "O Codex e o Goose guardam as definições num formato que o AI Monitor não altera sozinho. Clica no agente no Mapa: o seu cartão mostra dois textos curtos com botões Copiar e onde os colar.",
-      "helpManual2": "Cola os dois, guarda os ficheiros e abre o agente de novo. Para o desligar mais tarde, apaga as linhas coladas."
+      "helpManual2": "Cola os dois, guarda os ficheiros e abre o agente de novo. Para o desligar mais tarde, apaga as linhas coladas.",
+      "panelSize": "Tamanho do painel",
+      "panelWidth": "Largura",
+      "panelHeight": "Altura",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Repor tamanho",
+      "resizeTip": "Arraste para redimensionar",
+      "panelSizeHint": "Arraste a pequena marca do canto do painel ou use − e +. Auto deixa o painel tão alto quanto a página.",
+      "helpResize": "Tamanho: arraste o canto para aumentar o painel; Configurações → Tamanho do painel para repor."
   },
   nl: {
       "settings": "Instellingen",
@@ -1797,7 +1845,15 @@ var STRINGS = {
       "helpKeys": "Toetsen: 1 tot 4 wisselen tussen Kaart, Vandaag, Geschiedenis en Statistieken, ? opent deze hulp, Esc gaat terug of sluit.",
       "helpManualTitle": "Agents die je met de hand instelt",
       "helpManual1": "Codex en Goose bewaren hun instellingen in een formaat dat AI Monitor niet zelf wijzigt. Klik op de agent op de Kaart: zijn kaartje toont twee korte teksten met Kopiëren-knoppen en waar ze heen moeten.",
-      "helpManual2": "Plak ze allebei, sla de bestanden op en start de agent opnieuw. Verwijder de geplakte regels om hem later los te koppelen."
+      "helpManual2": "Plak ze allebei, sla de bestanden op en start de agent opnieuw. Verwijder de geplakte regels om hem later los te koppelen.",
+      "panelSize": "Paneelgrootte",
+      "panelWidth": "Breedte",
+      "panelHeight": "Hoogte",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Grootte herstellen",
+      "resizeTip": "Slepen om de grootte te wijzigen",
+      "panelSizeHint": "Sleep het kleine hoekje van het paneel, of gebruik − en +. Auto maakt het paneel zo hoog als de pagina.",
+      "helpResize": "Grootte: sleep de hoek om het paneel groter te maken; Instellingen → Paneelgrootte om te herstellen."
   },
   pl: {
       "settings": "Ustawienia",
@@ -2054,7 +2110,15 @@ var STRINGS = {
       "helpKeys": "Klawisze: 1–4 przełączają między Mapą, Dzisiaj, Historią i Statystykami, ? otwiera tę pomoc, Esc cofa lub zamyka.",
       "helpManualTitle": "Agenci konfigurowani ręcznie",
       "helpManual1": "Codex i Goose trzymają ustawienia w formacie, którego AI Monitor sam nie zmienia. Kliknij agenta na Mapie: jego karta pokazuje dwa krótkie teksty z przyciskami Kopiuj i miejsce, gdzie je wkleić.",
-      "helpManual2": "Wklej oba, zapisz pliki i uruchom agenta ponownie. Aby później go odłączyć, usuń wklejone wiersze."
+      "helpManual2": "Wklej oba, zapisz pliki i uruchom agenta ponownie. Aby później go odłączyć, usuń wklejone wiersze.",
+      "panelSize": "Rozmiar panelu",
+      "panelWidth": "Szerokość",
+      "panelHeight": "Wysokość",
+      "panelHeightAuto": "Auto",
+      "resetSize": "Resetuj rozmiar",
+      "resizeTip": "Przeciągnij, aby zmienić rozmiar",
+      "panelSizeHint": "Przeciągnij mały znacznik w rogu panelu albo użyj − i +. Auto dopasowuje wysokość panelu do strony.",
+      "helpResize": "Rozmiar: przeciągnij róg, aby powiększyć panel; Ustawienia → Rozmiar panelu przywraca domyślny."
   }
 }
 

@@ -65,13 +65,37 @@ function ring(n, cx, cy, radius) {
 
 function distance(ax, ay, bx, by) { return Math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)) }
 
+// The map's sizes for a map area of width x height (unit = one Style.space step,
+// so the minimums follow the shell's scale): hub and agent circles grow with the
+// shorter side between a minimum and a maximum; the ring keeps enough room
+// outside it to pull a connected agent clearly away from the hub, and below the
+// lowest agent for its name. reach = how far an agent's centre can be dragged
+// from the hub straight up or down (or sideways when that side is shorter).
+function mapGeometry(width, height, unit) {
+  var u = Number(unit) > 0 ? Number(unit) : 1
+  var w = Math.max(0, Number(width) || 0)
+  var h = Math.max(0, Number(height) || 0)
+  var side = Math.min(w, h)
+  var hubR = Math.max(36 * u, Math.min(56 * u, side * 0.12))
+  var nodeD = Math.max(40 * u, Math.min(54 * u, side * 0.135))
+  var reach = Math.max(0, side / 2 - nodeD / 2)
+  var outside = Math.max(18 * u, hubR * 0.6 + 6 * u)
+  var ringR = Math.max(hubR + nodeD, reach - outside)
+  return { cx: w / 2, cy: h / 2, hubR: hubR, nodeD: nodeD, ringR: ringR, reach: reach }
+}
+
 // What dropping a dragged agent means: "connect" when it lands on the hub,
 // "disconnect" when a connected one is pulled clearly away from the hub (further out
-// than its place on the ring), otherwise "none" (it springs back).
-function dropAction(dropX, dropY, hubX, hubY, hubRadius, ringRadius, connected) {
+// than its place on the ring), otherwise "none" (it springs back). Both thresholds
+// follow the current hub and ring sizes; with `reach` (mapGeometry) the pull-away
+// line never lies further out than a drag can get.
+function dropAction(dropX, dropY, hubX, hubY, hubRadius, ringRadius, connected, reach) {
   var d = distance(dropX, dropY, hubX, hubY)
   if (d <= hubRadius * 1.25) return connected ? "none" : "connect"
-  if (connected && d >= ringRadius + hubRadius * 0.6) return "disconnect"
+  var away = ringRadius + hubRadius * 0.6
+  var limit = Number(reach)
+  if (limit > ringRadius) away = Math.min(away, ringRadius + (limit - ringRadius) * 0.8)
+  if (connected && d >= away) return "disconnect"
   return "none"
 }
 
