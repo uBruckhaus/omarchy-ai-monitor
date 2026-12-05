@@ -439,11 +439,12 @@ Panel {
     root.expanded = next
   }
 
-  // Running clocks on the Today page: one tick a second, only while they show.
+  // Running clocks (Today, and the wide Map's overview): one tick a second, only while they show.
   Timer {
     interval: 1000
     repeat: true
-    running: root.opened && !root.settingsOpen && !root.helpOpen && root.page === "today" && root.activeWorks.length > 0
+    running: root.opened && !root.settingsOpen && !root.helpOpen && root.activeWorks.length > 0
+      && (root.page === "today" || (root.page === "map" && root.wide && root.selectedAgent === ""))
     onTriggered: root.nowMs = Date.now()
   }
 
@@ -1912,586 +1913,698 @@ Panel {
             }
 
             // ------------------------------------------------------------ map
-            Column {
+            // Narrow: map, hint, message and the agent card in one column. Wide: the
+            // map left; right the agent card, or (no agent picked) what runs now and
+            // what finished today. With a set height the right side scrolls on its
+            // own, so the map stays in view.
+            Grid {
               id: mapPage
               visible: root.page === "map"
-              width: parent.width
-              spacing: Style.space(10)
+              columns: root.wide ? 2 : 1
+              columnSpacing: root.colGap
+              rowSpacing: Style.space(10)
+              // Room below the tabs when a height is set (only read then).
+              readonly property real freeHeight: scroller.height - mainView.y - mapPage.y - Style.space(4)
 
-              // The map grows with the panel: with the width when the height is
-              // automatic, and into the free height when a height is set (never
-              // below the old 300 px, never much taller than wide).
-              Item {
-                id: mapArea
-                readonly property real minHeight: Style.space(300)
-                readonly property real freeHeight: scroller.height - mainView.y - mapPage.y
-                  - mapHint.height - mapPage.spacing - Style.space(4)
-                width: parent.width
-                height: root.effectivePanelHeight > 0
-                  ? Math.max(minHeight, Math.min(width * 0.9, freeHeight))
-                  : Math.max(minHeight, Math.min(width * 0.68, Style.space(620)))
-                readonly property var geometry: Model.mapGeometry(width, height, Style.effectiveSpacingScale)
-                readonly property real cx: geometry.cx
-                readonly property real cy: geometry.cy
-                readonly property real hubR: geometry.hubR
-                readonly property real nodeD: geometry.nodeD
-                readonly property real ringR: geometry.ringR
-                readonly property real reach: geometry.reach
-                readonly property real labelWidth: Math.max(Style.space(96), nodeD * 2.4)
-                readonly property var points: Model.ring(root.agents.length, cx, cy, ringR)
-                property bool dragging: false
-                property bool overHub: false
+              Column {
+                id: mapLeft
+                width: root.wide ? root.mapLeftW : root.pageWidth
+                spacing: Style.space(10)
 
-                // Agents around the hub; each draws its own line to the centre.
-                Repeater {
-                  model: root.agents
-                  Item {
-                    id: slot
-                    required property var modelData
-                    required property int index
-                    anchors.fill: parent
-                    z: dragArea.drag.active ? 5 : 1
-                    readonly property var home: mapArea.points[index] || ({ x: mapArea.cx, y: mapArea.cy })
-                    readonly property var works: Model.worksOf(root.liveWorks, modelData.id)
-                    readonly property bool busy: works.some(function(w) { return w.status === "active" })
-                    readonly property bool selected: root.selectedAgent === modelData.id
-                    readonly property color tint: Model.agentColor(modelData.id)
-                    readonly property real nx: knob.x + knob.width / 2
-                    readonly property real ny: knob.y + knob.height / 2
+                // The map grows with the panel: with the width when the height is
+                // automatic, and into the free height when a height is set (never
+                // below the old 300 px, never much taller than wide). In the wide
+                // left pane it stays about square.
+                Item {
+                  id: mapArea
+                  readonly property real minHeight: Style.space(300)
+                  readonly property real freeHeight: mapPage.freeHeight - mapHint.height - mapLeft.spacing
+                  width: parent.width
+                  height: root.wide
+                    ? (root.effectivePanelHeight > 0
+                       ? Math.max(minHeight, Math.min(width, freeHeight))
+                       : Math.max(Style.space(320), Math.min(width * 0.92, Style.space(480))))
+                    : (root.effectivePanelHeight > 0
+                       ? Math.max(minHeight, Math.min(width * 0.9, freeHeight))
+                       : Math.max(minHeight, Math.min(width * 0.68, Style.space(620))))
+                  readonly property var geometry: Model.mapGeometry(width, height, Style.effectiveSpacingScale)
+                  readonly property real cx: geometry.cx
+                  readonly property real cy: geometry.cy
+                  readonly property real hubR: geometry.hubR
+                  readonly property real nodeD: geometry.nodeD
+                  readonly property real ringR: geometry.ringR
+                  readonly property real reach: geometry.reach
+                  readonly property real labelWidth: Math.max(Style.space(96), nodeD * 2.4)
+                  readonly property var points: Model.ring(root.agents.length, cx, cy, ringR)
+                  property bool dragging: false
+                  property bool overHub: false
+                  property bool overDisconnect: false
 
-                    // The line to the hub: solid when connected, green while it works,
-                    // a faint guide while the agent is dragged.
-                    Rectangle {
-                      readonly property real dx: mapArea.cx - slot.nx
-                      readonly property real dy: mapArea.cy - slot.ny
-                      visible: slot.modelData.connected || dragArea.drag.active
-                      x: slot.nx
-                      y: slot.ny - height / 2
-                      width: Math.sqrt(dx * dx + dy * dy)
-                      height: slot.modelData.connected ? Style.space(2) : 1
-                      transformOrigin: Item.Left
-                      rotation: Math.atan2(dy, dx) * 180 / Math.PI
-                      antialiasing: true
-                      color: slot.busy ? root.green
-                        : slot.modelData.connected ? Qt.rgba(slot.tint.r, slot.tint.g, slot.tint.b, 0.85)
-                        : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
-                    }
+                  // Agents around the hub; each draws its own line to the centre.
+                  Repeater {
+                    model: root.agents
+                    Item {
+                      id: slot
+                      required property var modelData
+                      required property int index
+                      anchors.fill: parent
+                      z: dragArea.drag.active ? 5 : 1
+                      readonly property var home: mapArea.points[index] || ({ x: mapArea.cx, y: mapArea.cy })
+                      readonly property var works: Model.worksOf(root.liveWorks, modelData.id)
+                      readonly property bool busy: works.some(function(w) { return w.status === "active" })
+                      readonly property bool selected: root.selectedAgent === modelData.id
+                      readonly property color tint: Model.agentColor(modelData.id)
+                      readonly property real nx: knob.x + knob.width / 2
+                      readonly property real ny: knob.y + knob.height / 2
 
-                    // ✕ in the middle of the line: disconnect.
-                    Rectangle {
-                      id: unlink
-                      visible: slot.modelData.connected && slot.modelData.mode === "auto" && !dragArea.drag.active
-                      width: Style.space(18)
-                      height: width
-                      radius: width / 2
-                      x: (slot.nx + mapArea.cx) / 2 - width / 2
-                      y: (slot.ny + mapArea.cy) / 2 - height / 2
-                      color: Commons.Color.popups.background
-                      border.width: 1
-                      border.color: unlinkMouse.containsMouse ? Commons.Color.urgent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
-                      Text {
-                        anchors.centerIn: parent
-                        textFormat: Text.PlainText
-                        text: "\u{F0156}"
-                        color: unlinkMouse.containsMouse ? Commons.Color.urgent : root.dim
-                        font.family: root.font
-                        font.pixelSize: Style.font.caption
-                      }
-                      MouseArea {
-                        id: unlinkMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.disconnectAgent(slot.modelData)
-                      }
-                      PanelToolTip {
-                        visible: unlinkMouse.containsMouse
-                        text: root.t("disconnectTip", [slot.modelData.label])
-                        fontFamily: root.font
-                      }
-                    }
-
-                    // A gentle pulse around an agent that is working right now; it only
-                    // runs while the map shows and never when nothing is active.
-                    Rectangle {
-                      id: pulse
-                      property real phase: 0
-                      width: knob.width
-                      height: knob.height
-                      x: knob.x
-                      y: knob.y
-                      radius: width / 2
-                      color: "transparent"
-                      border.width: Style.space(2)
-                      border.color: root.green
-                      visible: pulseAnim.running
-                      scale: 1 + 0.45 * phase
-                      opacity: 0.7 * (1 - phase)
-                      NumberAnimation on phase {
-                        id: pulseAnim
-                        from: 0
-                        to: 1
-                        duration: Style.duration(1800)
-                        loops: Animation.Infinite
-                        easing.type: Easing.OutCubic
-                        running: slot.busy && root.opened && root.page === "map" && !root.settingsOpen
-                          && !root.helpOpen && Style.duration(1800) > 0
-                        onRunningChanged: if (!running) pulse.phase = 0
-                      }
-                    }
-
-                    Rectangle {
-                      id: knob
-                      width: mapArea.nodeD
-                      height: width
-                      radius: width / 2
-                      x: slot.home.x - width / 2
-                      y: slot.home.y - height / 2
-                      opacity: slot.modelData.installed ? (root.busyAgent === slot.modelData.id ? 0.5 : 1) : 0.45
-                      color: Qt.rgba(slot.tint.r, slot.tint.g, slot.tint.b, slot.modelData.connected ? 0.3 : 0.12)
-                      border.width: slot.selected || dragArea.containsMouse ? Style.space(2) : 1
-                      border.color: slot.busy ? root.green
-                        : slot.modelData.connected ? slot.tint
-                        : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, slot.selected ? 0.8 : 0.35)
-
-                      Text {
-                        anchors.centerIn: parent
-                        textFormat: Text.PlainText
-                        text: Model.initials(slot.modelData.id, slot.modelData.label)
-                        color: root.fg
-                        font.family: root.font
-                        font.pixelSize: Style.font.bodySmall
-                        font.bold: true
-                      }
-                      // "!" when Connect is not possible.
+                      // The line to the hub: solid when connected, green while it works,
+                      // a faint guide while the agent is dragged.
                       Rectangle {
-                        visible: !!slot.modelData.problem && slot.modelData.installed
-                        width: Style.space(14)
+                        readonly property real dx: mapArea.cx - slot.nx
+                        readonly property real dy: mapArea.cy - slot.ny
+                        visible: slot.modelData.connected || dragArea.drag.active
+                        x: slot.nx
+                        y: slot.ny - height / 2
+                        width: Math.sqrt(dx * dx + dy * dy)
+                        height: slot.modelData.connected ? Style.space(2) : 1
+                        transformOrigin: Item.Left
+                        rotation: Math.atan2(dy, dx) * 180 / Math.PI
+                        antialiasing: true
+                        color: slot.busy ? root.green
+                          : slot.modelData.connected ? Qt.rgba(slot.tint.r, slot.tint.g, slot.tint.b, 0.85)
+                          : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
+                      }
+
+                      // ✕ in the middle of the line: disconnect.
+                      Rectangle {
+                        id: unlink
+                        visible: slot.modelData.connected && slot.modelData.mode === "auto" && !dragArea.drag.active
+                        width: Style.space(18)
                         height: width
                         radius: width / 2
-                        x: parent.width - width * 0.8
-                        y: -height * 0.2
-                        color: Commons.Color.urgent
+                        x: (slot.nx + mapArea.cx) / 2 - width / 2
+                        y: (slot.ny + mapArea.cy) / 2 - height / 2
+                        color: Commons.Color.popups.background
+                        border.width: 1
+                        border.color: unlinkMouse.containsMouse ? Commons.Color.urgent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
                         Text {
                           anchors.centerIn: parent
                           textFormat: Text.PlainText
-                          text: "!"
-                          color: Commons.Color.popups.background
+                          text: "\u{F0156}"
+                          color: unlinkMouse.containsMouse ? Commons.Color.urgent : root.dim
                           font.family: root.font
                           font.pixelSize: Style.font.caption
+                        }
+                        MouseArea {
+                          id: unlinkMouse
+                          anchors.fill: parent
+                          hoverEnabled: true
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.disconnectAgent(slot.modelData)
+                        }
+                        PanelToolTip {
+                          visible: unlinkMouse.containsMouse
+                          text: root.t("disconnectTip", [slot.modelData.label])
+                          fontFamily: root.font
+                        }
+                      }
+
+                      // A gentle pulse around an agent that is working right now; it only
+                      // runs while the map shows and never when nothing is active.
+                      Rectangle {
+                        id: pulse
+                        property real phase: 0
+                        width: knob.width
+                        height: knob.height
+                        x: knob.x
+                        y: knob.y
+                        radius: width / 2
+                        color: "transparent"
+                        border.width: Style.space(2)
+                        border.color: root.green
+                        visible: pulseAnim.running
+                        scale: 1 + 0.45 * phase
+                        opacity: 0.7 * (1 - phase)
+                        NumberAnimation on phase {
+                          id: pulseAnim
+                          from: 0
+                          to: 1
+                          duration: Style.duration(1800)
+                          loops: Animation.Infinite
+                          easing.type: Easing.OutCubic
+                          running: slot.busy && root.opened && root.page === "map" && !root.settingsOpen
+                            && !root.helpOpen && Style.duration(1800) > 0
+                          onRunningChanged: if (!running) pulse.phase = 0
+                        }
+                      }
+
+                      Rectangle {
+                        id: knob
+                        width: mapArea.nodeD
+                        height: width
+                        radius: width / 2
+                        x: slot.home.x - width / 2
+                        y: slot.home.y - height / 2
+                        opacity: slot.modelData.installed ? (root.busyAgent === slot.modelData.id ? 0.5 : 1) : 0.45
+                        color: Qt.rgba(slot.tint.r, slot.tint.g, slot.tint.b, slot.modelData.connected ? 0.3 : 0.12)
+                        // Red while a connected agent is pulled far enough out to disconnect.
+                        readonly property bool willDisconnect: dragArea.drag.active && mapArea.overDisconnect
+                        border.width: slot.selected || dragArea.containsMouse || knob.willDisconnect ? Style.space(2) : 1
+                        border.color: knob.willDisconnect ? Commons.Color.urgent
+                          : slot.busy ? root.green
+                          : slot.modelData.connected ? slot.tint
+                          : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, slot.selected ? 0.8 : 0.35)
+
+                        Text {
+                          anchors.centerIn: parent
+                          textFormat: Text.PlainText
+                          text: Model.initials(slot.modelData.id, slot.modelData.label)
+                          color: root.fg
+                          font.family: root.font
+                          font.pixelSize: Style.font.bodySmall
                           font.bold: true
                         }
+                        // "!" when Connect is not possible.
+                        Rectangle {
+                          visible: !!slot.modelData.problem && slot.modelData.installed
+                          width: Style.space(14)
+                          height: width
+                          radius: width / 2
+                          x: parent.width - width * 0.8
+                          y: -height * 0.2
+                          color: Commons.Color.urgent
+                          Text {
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: "!"
+                            color: Commons.Color.popups.background
+                            font.family: root.font
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                          }
+                        }
+
+                        MouseArea {
+                          id: dragArea
+                          anchors.fill: parent
+                          hoverEnabled: true
+                          cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                          drag.target: knob
+                          // The page's Flickable must not take the drag over.
+                          preventStealing: true
+                          drag.minimumX: 0
+                          drag.minimumY: 0
+                          drag.maximumX: mapArea.width - knob.width
+                          drag.maximumY: mapArea.height - knob.height
+                          property bool moved: false
+                          onPressed: dragArea.moved = false
+                          onPositionChanged: {
+                            if (!dragArea.drag.active) return
+                            dragArea.moved = true
+                            mapArea.dragging = true
+                            var action = Model.dropAction(slot.nx, slot.ny, mapArea.cx, mapArea.cy, mapArea.hubR,
+                                                          mapArea.ringR, slot.modelData.connected, mapArea.reach)
+                            mapArea.overHub = action === "connect"
+                            mapArea.overDisconnect = action === "disconnect"
+                          }
+                          onReleased: {
+                            var wasDragged = dragArea.moved
+                            var dropX = slot.nx
+                            var dropY = slot.ny
+                            mapArea.dragging = false
+                            mapArea.overHub = false
+                            mapArea.overDisconnect = false
+                            // Back to its place on the ring; the line shows the new state.
+                            knob.x = Qt.binding(function() { return slot.home.x - knob.width / 2 })
+                            knob.y = Qt.binding(function() { return slot.home.y - knob.height / 2 })
+                            if (!wasDragged) return
+                            var action = Model.dropAction(dropX, dropY, mapArea.cx, mapArea.cy,
+                                                          mapArea.hubR, mapArea.ringR, slot.modelData.connected, mapArea.reach)
+                            if (action === "connect") root.connectAgent(slot.modelData)
+                            else if (action === "disconnect") root.disconnectAgent(slot.modelData)
+                          }
+                          onClicked: if (!dragArea.moved) root.selectAgent(slot.modelData.id)
+                          // The drag was taken away (panel closed or resized mid-drag): nothing
+                          // happens, the agent goes back to its place.
+                          onCanceled: {
+                            dragArea.moved = false
+                            mapArea.dragging = false
+                            mapArea.overHub = false
+                            mapArea.overDisconnect = false
+                            knob.x = Qt.binding(function() { return slot.home.x - knob.width / 2 })
+                            knob.y = Qt.binding(function() { return slot.home.y - knob.height / 2 })
+                          }
+                        }
+                        PanelToolTip {
+                          visible: dragArea.containsMouse && !dragArea.drag.active
+                          text: root.agentTip(slot.modelData, slot.works)
+                          fontFamily: root.font
+                        }
                       }
 
-                      MouseArea {
-                        id: dragArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor
-                        drag.target: knob
-                        // The page's Flickable must not take the drag over.
-                        preventStealing: true
-                        drag.minimumX: 0
-                        drag.minimumY: 0
-                        drag.maximumX: mapArea.width - knob.width
-                        drag.maximumY: mapArea.height - knob.height
-                        property bool moved: false
-                        onPressed: dragArea.moved = false
-                        onPositionChanged: {
-                          if (!dragArea.drag.active) return
-                          dragArea.moved = true
-                          mapArea.dragging = true
-                          mapArea.overHub = Model.dropAction(slot.nx, slot.ny, mapArea.cx, mapArea.cy, mapArea.hubR,
-                                                             mapArea.ringR, slot.modelData.connected, mapArea.reach) === "connect"
-                        }
-                        onReleased: {
-                          var wasDragged = dragArea.moved
-                          var dropX = slot.nx
-                          var dropY = slot.ny
-                          mapArea.dragging = false
-                          mapArea.overHub = false
-                          // Back to its place on the ring; the line shows the new state.
-                          knob.x = Qt.binding(function() { return slot.home.x - knob.width / 2 })
-                          knob.y = Qt.binding(function() { return slot.home.y - knob.height / 2 })
-                          if (!wasDragged) return
-                          var action = Model.dropAction(dropX, dropY, mapArea.cx, mapArea.cy,
-                                                        mapArea.hubR, mapArea.ringR, slot.modelData.connected, mapArea.reach)
-                          if (action === "connect") root.connectAgent(slot.modelData)
-                          else if (action === "disconnect") root.disconnectAgent(slot.modelData)
-                        }
-                        onClicked: if (!dragArea.moved) root.selectAgent(slot.modelData.id)
+                      // The name under the agent, kept inside the map at its edges.
+                      Text {
+                        width: mapArea.labelWidth
+                        x: Math.max(0, Math.min(mapArea.width - width, slot.nx - width / 2))
+                        y: knob.y + knob.height + Style.space(2)
+                        horizontalAlignment: Text.AlignHCenter
+                        textFormat: Text.PlainText
+                        text: slot.modelData.label
+                        elide: Text.ElideRight
+                        color: slot.modelData.installed ? root.fg : root.dim
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                        font.bold: slot.selected
                       }
-                      PanelToolTip {
-                        visible: dragArea.containsMouse && !dragArea.drag.active
-                        text: root.agentTip(slot.modelData, slot.works)
-                        fontFamily: root.font
-                      }
-                    }
-
-                    // The name under the agent, kept inside the map at its edges.
-                    Text {
-                      width: mapArea.labelWidth
-                      x: Math.max(0, Math.min(mapArea.width - width, slot.nx - width / 2))
-                      y: knob.y + knob.height + Style.space(2)
-                      horizontalAlignment: Text.AlignHCenter
-                      textFormat: Text.PlainText
-                      text: slot.modelData.label
-                      elide: Text.ElideRight
-                      color: slot.modelData.installed ? root.fg : root.dim
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                      font.bold: slot.selected
                     }
                   }
-                }
 
-                // The hub: AI Monitor itself. Drop an agent here to connect it.
-                Rectangle {
-                  z: 3
-                  width: mapArea.hubR * 2
-                  height: width
-                  radius: width / 2
-                  x: mapArea.cx - width / 2
-                  y: mapArea.cy - height / 2
-                  scale: mapArea.overHub ? 1.08 : 1
-                  color: mapArea.overHub ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.28)
-                    : Commons.Color.popups.background
-                  border.width: Style.space(2)
-                  border.color: root.activeWorks.length > 0 ? root.green : Commons.Color.accent
-                  Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
-                  Column {
+                  // The hub: AI Monitor itself. Drop an agent here to connect it.
+                  Rectangle {
+                    z: 3
+                    width: mapArea.hubR * 2
+                    height: width
+                    radius: width / 2
+                    x: mapArea.cx - width / 2
+                    y: mapArea.cy - height / 2
+                    scale: mapArea.overHub ? 1.08 : 1
+                    color: mapArea.overHub ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.28)
+                      : Commons.Color.popups.background
+                    border.width: Style.space(2)
+                    border.color: root.activeWorks.length > 0 ? root.green : Commons.Color.accent
+                    Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+                    Column {
+                      anchors.centerIn: parent
+                      Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        textFormat: Text.PlainText
+                        text: "\u{F18F9}"
+                        color: root.activeWorks.length > 0 ? root.green : Commons.Color.accent
+                        font.family: root.font
+                        font.pixelSize: Style.font.title
+                      }
+                      Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        textFormat: Text.PlainText
+                        text: "AI Monitor"
+                        color: root.fg
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                      }
+                    }
+                  }
+
+                  Caption {
+                    visible: root.agents.length === 0
                     anchors.centerIn: parent
-                    Text {
-                      anchors.horizontalCenter: parent.horizontalCenter
-                      textFormat: Text.PlainText
-                      text: "\u{F18F9}"
-                      color: root.activeWorks.length > 0 ? root.green : Commons.Color.accent
-                      font.family: root.font
-                      font.pixelSize: Style.font.title
-                    }
-                    Text {
-                      anchors.horizontalCenter: parent.horizontalCenter
-                      textFormat: Text.PlainText
-                      text: "AI Monitor"
-                      color: root.fg
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                    }
+                    anchors.verticalCenterOffset: mapArea.hubR + Style.space(24)
+                    width: parent.width - Style.space(40)
+                    horizontalAlignment: Text.AlignHCenter
+                    text: root.t("mapLoading")
                   }
                 }
 
                 Caption {
-                  visible: root.agents.length === 0
-                  anchors.centerIn: parent
-                  anchors.verticalCenterOffset: mapArea.hubR + Style.space(24)
-                  width: parent.width - Style.space(40)
+                  id: mapHint
+                  width: parent.width
                   horizontalAlignment: Text.AlignHCenter
-                  text: root.t("mapLoading")
+                  text: root.foundCount === 0 && root.agents.length > 0 ? root.t("mapNoAgents") : root.t("mapHint")
                 }
-              }
 
-              Caption {
-                id: mapHint
-                width: parent.width
-                horizontalAlignment: Text.AlignHCenter
-                text: root.foundCount === 0 && root.agents.length > 0 ? root.t("mapNoAgents") : root.t("mapHint")
-              }
-
-              // The last change, its Undo, and any warning.
-              Rectangle {
-                visible: root.mapMessage !== ""
-                width: parent.width
-                height: messageColumn.implicitHeight + Style.space(12)
-                radius: root.corners.radius
-                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
-                border.width: 1
-                border.color: root.mapMessageUrgent ? Commons.Color.urgent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
-                Column {
-                  id: messageColumn
-                  x: Style.space(10)
-                  y: Style.space(6)
-                  width: parent.width - Style.space(20)
-                  spacing: Style.space(6)
-                  Body {
-                    width: parent.width
-                    text: root.mapMessage
-                    color: root.mapMessageUrgent ? Commons.Color.urgent : root.fg
-                  }
-                  Caption {
-                    visible: root.mapWarning !== ""
-                    width: parent.width
-                    text: root.mapWarning
-                    color: Commons.Color.urgent
-                  }
-                  Row {
-                    spacing: Style.space(8)
-                    Button {
-                      visible: root.undoAvailable
-                      text: root.t("undo")
-                      iconText: "\u{F054C}"
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      enabled: root.busyAgent === ""
-                      tooltipText: root.t("undoTip")
-                      onClicked: root.undo()
-                    }
-                    Button {
-                      text: root.t("dismiss")
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      onClicked: { root.mapMessage = ""; root.mapWarning = ""; root.undoAvailable = false }
-                    }
-                  }
-                }
-              }
-
-              // The agent card of the clicked agent.
-              Rectangle {
-                id: agentCard
-                readonly property var agent: root.agentById(root.selectedAgent)
-                readonly property var works: agentCard.agent ? Model.worksOf(root.liveWorks, agentCard.agent.id) : []
-                readonly property var guide: agentCard.agent ? (root.guides[agentCard.agent.id] || null) : null
-                readonly property bool manual: !!agentCard.agent && agentCard.agent.mode === "manual"
-                readonly property bool showGuide: agentCard.manual || root.guideOpen
-                visible: agentCard.agent !== null
-                width: parent.width
-                height: cardBody.implicitHeight + Style.space(16)
-                radius: root.corners.radius
-                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
-                border.width: 1
-                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
-
-                Column {
-                  id: cardBody
-                  x: Style.space(12)
-                  y: Style.space(8)
-                  width: parent.width - Style.space(24)
-                  spacing: Style.space(8)
-
-                  Item {
-                    width: parent.width
-                    height: Math.max(cardName.implicitHeight, closeCard.height)
-                    Text {
-                      id: cardName
-                      anchors.verticalCenter: parent.verticalCenter
-                      textFormat: Text.PlainText
-                      text: agentCard.agent ? agentCard.agent.label + "  ·  " + root.statusText(agentCard.agent) : ""
-                      color: root.fg
-                      font.family: root.font
-                      font.pixelSize: Style.font.body
-                      font.bold: true
-                    }
-                    Button {
-                      id: closeCard
-                      anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      iconText: "\u{F0156}"
-                      bordered: true
-                      radius: root.corners.control
-                      iconSize: Style.font.caption
-                      horizontalPadding: Style.space(4)
-                      verticalPadding: Style.space(1)
-                      foreground: root.fg
-                      fontFamily: root.font
-                      tooltipText: root.t("closeCard")
-                      onClicked: { root.selectedAgent = ""; root.guideOpen = false }
-                    }
-                  }
-
-                  Body {
-                    width: parent.width
-                    text: {
-                      var a = agentCard.agent
-                      if (!a) return ""
-                      if (!a.installed) return root.t("cardNotFound", [a.label])
-                      if (a.connected && agentCard.manual) return root.t("cardManualOn", [a.label])
-                      if (a.connected) return root.t("cardConnected", [a.label])
-                      if (agentCard.manual) return root.t("cardManual", [a.label])
-                      if (a.problem) return root.t("cardProblemIntro")
-                      return root.t("cardNotConnected", [a.label])
-                    }
-                  }
-                  Body {
-                    visible: !!agentCard.agent && !!agentCard.agent.problem
-                    width: parent.width
-                    text: agentCard.agent && agentCard.agent.problem ? root.t("msgNotPossible", [agentCard.agent.problem]) : ""
-                    color: Commons.Color.urgent
-                  }
-                  Repeater {
-                    model: agentCard.works
-                    Body {
-                      required property var modelData
-                      width: cardBody.width
-                      text: root.t("tipWorkingOn", [modelData.title || root.t("untitled")])
-                      color: modelData.status === "active" ? root.green : root.dim
-                    }
-                  }
-
-                  Row {
-                    spacing: Style.space(8)
-                    visible: !!agentCard.agent && !agentCard.manual
-                    Button {
-                      visible: !!agentCard.agent && !agentCard.agent.connected
-                      text: root.t("connect")
-                      iconText: "\u{F0337}"
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      enabled: root.busyAgent === "" && !!agentCard.agent && agentCard.agent.installed && !agentCard.agent.problem
-                      tooltipText: root.t("connectTip")
-                      onClicked: root.connectAgent(agentCard.agent)
-                    }
-                    Button {
-                      visible: !!agentCard.agent && agentCard.agent.connected
-                      text: root.t("disconnect")
-                      iconText: "\u{F0338}"
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      enabled: root.busyAgent === ""
-                      tooltipText: root.t("disconnectTip", [agentCard.agent ? agentCard.agent.label : ""])
-                      onClicked: root.disconnectAgent(agentCard.agent)
-                    }
-                    Button {
-                      text: (root.guideOpen ? "▾ " : "▸ ") + root.t("whatChanges")
-                      bordered: true
-                      radius: root.corners.control
-                      foreground: root.fg
-                      fontFamily: root.font
-                      onClicked: root.explainAgent(agentCard.agent.id)
-                    }
-                  }
-
-                  // How the user pays for this agent (stored per agent, copied into each new work).
+                // The last change, its Undo, and any warning.
+                Rectangle {
+                  visible: root.mapMessage !== ""
+                  width: parent.width
+                  height: messageColumn.implicitHeight + Style.space(12)
+                  radius: root.corners.radius
+                  color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+                  border.width: 1
+                  border.color: root.mapMessageUrgent ? Commons.Color.urgent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
                   Column {
-                    visible: !!agentCard.agent && agentCard.agent.installed
-                    width: parent.width
-                    spacing: Style.space(4)
-                    readonly property var billing: agentCard.agent && agentCard.agent.billing ? agentCard.agent.billing : null
-                    readonly property string kind: billing ? billing.type : "unset"
-                    readonly property string plan: billing && billing.plan ? billing.plan : ""
-                    id: billingBox
-                    Text {
+                    id: messageColumn
+                    x: Style.space(10)
+                    y: Style.space(6)
+                    width: parent.width - Style.space(20)
+                    spacing: Style.space(6)
+                    Body {
                       width: parent.width
-                      textFormat: Text.PlainText
-                      text: root.t("billQuestion")
-                      wrapMode: Text.WordWrap
-                      color: root.fg
-                      font.family: root.font
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
+                      text: root.mapMessage
+                      color: root.mapMessageUrgent ? Commons.Color.urgent : root.fg
                     }
-                    Flow {
+                    Caption {
+                      visible: root.mapWarning !== ""
+                      width: parent.width
+                      text: root.mapWarning
+                      color: Commons.Color.urgent
+                    }
+                    Row {
+                      spacing: Style.space(8)
+                      Button {
+                        visible: root.undoAvailable
+                        text: root.t("undo")
+                        iconText: "\u{F054C}"
+                        bordered: true
+                        radius: root.corners.control
+                        foreground: root.fg
+                        fontFamily: root.font
+                        enabled: root.busyAgent === ""
+                        tooltipText: root.t("undoTip")
+                        onClicked: root.undo()
+                      }
+                      Button {
+                        text: root.t("dismiss")
+                        bordered: true
+                        radius: root.corners.control
+                        foreground: root.fg
+                        fontFamily: root.font
+                        onClicked: { root.mapMessage = ""; root.mapWarning = ""; root.undoAvailable = false }
+                      }
+                    }
+                  }
+                }
+              }
+
+              Item {
+                id: mapRight
+                visible: root.wide || agentCard.agent !== null
+                width: root.wide ? root.mapRightW : root.pageWidth
+                height: mapRightScroller.height
+                Flickable {
+                  id: mapRightScroller
+                  readonly property bool capped: root.wide && root.effectivePanelHeight > 0
+                  width: parent.width
+                  height: mapRightScroller.capped
+                    ? Math.min(mapRightScroller.contentHeight, Math.max(Style.space(160), mapPage.freeHeight))
+                    : mapRightScroller.contentHeight
+                  contentWidth: width
+                  contentHeight: mapRightColumn.implicitHeight
+                  clip: mapRightScroller.capped
+                  boundsBehavior: Flickable.StopAtBounds
+                  interactive: mapRightScroller.contentHeight > mapRightScroller.height + 1
+
+                  Column {
+                    id: mapRightColumn
+                    width: mapRightScroller.width
+                    spacing: Style.space(10)
+
+                    // The agent card of the clicked agent.
+                    Rectangle {
+                      id: agentCard
+                      readonly property var agent: root.agentById(root.selectedAgent)
+                      readonly property var works: agentCard.agent ? Model.worksOf(root.liveWorks, agentCard.agent.id) : []
+                      readonly property var guide: agentCard.agent ? (root.guides[agentCard.agent.id] || null) : null
+                      readonly property bool manual: !!agentCard.agent && agentCard.agent.mode === "manual"
+                      readonly property bool showGuide: agentCard.manual || root.guideOpen
+                      visible: agentCard.agent !== null
+                      width: parent.width
+                      height: cardBody.implicitHeight + Style.space(16)
+                      radius: root.corners.radius
+                      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+                      border.width: 1
+                      border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+
+                      Column {
+                        id: cardBody
+                        x: Style.space(12)
+                        y: Style.space(8)
+                        width: parent.width - Style.space(24)
+                        spacing: Style.space(8)
+
+                        Item {
+                          width: parent.width
+                          height: Math.max(cardName.implicitHeight, closeCard.height)
+                          Text {
+                            id: cardName
+                            anchors.verticalCenter: parent.verticalCenter
+                            textFormat: Text.PlainText
+                            text: agentCard.agent ? agentCard.agent.label + "  ·  " + root.statusText(agentCard.agent) : ""
+                            color: root.fg
+                            font.family: root.font
+                            font.pixelSize: Style.font.body
+                            font.bold: true
+                          }
+                          Button {
+                            id: closeCard
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            iconText: "\u{F0156}"
+                            bordered: true
+                            radius: root.corners.control
+                            iconSize: Style.font.caption
+                            horizontalPadding: Style.space(4)
+                            verticalPadding: Style.space(1)
+                            foreground: root.fg
+                            fontFamily: root.font
+                            tooltipText: root.t("closeCard")
+                            onClicked: { root.selectedAgent = ""; root.guideOpen = false }
+                          }
+                        }
+
+                        Body {
+                          width: parent.width
+                          text: {
+                            var a = agentCard.agent
+                            if (!a) return ""
+                            if (!a.installed) return root.t("cardNotFound", [a.label])
+                            if (a.connected && agentCard.manual) return root.t("cardManualOn", [a.label])
+                            if (a.connected) return root.t("cardConnected", [a.label])
+                            if (agentCard.manual) return root.t("cardManual", [a.label])
+                            if (a.problem) return root.t("cardProblemIntro")
+                            return root.t("cardNotConnected", [a.label])
+                          }
+                        }
+                        Body {
+                          visible: !!agentCard.agent && !!agentCard.agent.problem
+                          width: parent.width
+                          text: agentCard.agent && agentCard.agent.problem ? root.t("msgNotPossible", [agentCard.agent.problem]) : ""
+                          color: Commons.Color.urgent
+                        }
+                        Repeater {
+                          model: agentCard.works
+                          Body {
+                            required property var modelData
+                            width: cardBody.width
+                            text: root.t("tipWorkingOn", [modelData.title || root.t("untitled")])
+                            color: modelData.status === "active" ? root.green : root.dim
+                          }
+                        }
+
+                        Row {
+                          spacing: Style.space(8)
+                          visible: !!agentCard.agent && !agentCard.manual
+                          Button {
+                            visible: !!agentCard.agent && !agentCard.agent.connected
+                            text: root.t("connect")
+                            iconText: "\u{F0337}"
+                            bordered: true
+                            radius: root.corners.control
+                            foreground: root.fg
+                            fontFamily: root.font
+                            enabled: root.busyAgent === "" && !!agentCard.agent && agentCard.agent.installed && !agentCard.agent.problem
+                            tooltipText: root.t("connectTip")
+                            onClicked: root.connectAgent(agentCard.agent)
+                          }
+                          Button {
+                            visible: !!agentCard.agent && agentCard.agent.connected
+                            text: root.t("disconnect")
+                            iconText: "\u{F0338}"
+                            bordered: true
+                            radius: root.corners.control
+                            foreground: root.fg
+                            fontFamily: root.font
+                            enabled: root.busyAgent === ""
+                            tooltipText: root.t("disconnectTip", [agentCard.agent ? agentCard.agent.label : ""])
+                            onClicked: root.disconnectAgent(agentCard.agent)
+                          }
+                          Button {
+                            text: (root.guideOpen ? "▾ " : "▸ ") + root.t("whatChanges")
+                            bordered: true
+                            radius: root.corners.control
+                            foreground: root.fg
+                            fontFamily: root.font
+                            onClicked: root.explainAgent(agentCard.agent.id)
+                          }
+                        }
+
+                        // How the user pays for this agent (stored per agent, copied into each new work).
+                        Column {
+                          visible: !!agentCard.agent && agentCard.agent.installed
+                          width: parent.width
+                          spacing: Style.space(4)
+                          readonly property var billing: agentCard.agent && agentCard.agent.billing ? agentCard.agent.billing : null
+                          readonly property string kind: billing ? billing.type : "unset"
+                          readonly property string plan: billing && billing.plan ? billing.plan : ""
+                          id: billingBox
+                          Text {
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            text: root.t("billQuestion")
+                            wrapMode: Text.WordWrap
+                            color: root.fg
+                            font.family: root.font
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                          }
+                          Flow {
+                            width: parent.width
+                            spacing: Style.space(8)
+                            CompactDropdown {
+                              id: billingPicker
+                              width: fitWidth
+                              fontSize: Style.font.caption
+                              rowHeight: Style.font.caption + Style.space(12)
+                              popupRowHeight: Style.font.caption + Style.space(14)
+                              controlRadius: root.corners.control
+                              popupRadius: root.corners.radius
+                              showLabel: false
+                              fontFamily: root.font
+                              options: root.billingKinds.map(function(k) { return { value: k, label: root.billingName(k) } })
+                              value: billingBox.kind
+                              onChanged: function(picked) {
+                                if (agentCard.agent) root.setBilling(agentCard.agent.id, picked, picked === "subscription" ? billingBox.plan : "")
+                                billingPicker.value = Qt.binding(function() { return billingBox.kind })
+                              }
+                            }
+                            CompactDropdown {
+                              id: planPicker
+                              visible: billingBox.kind === "subscription"
+                              width: fitWidth
+                              fontSize: Style.font.caption
+                              rowHeight: Style.font.caption + Style.space(12)
+                              popupRowHeight: Style.font.caption + Style.space(14)
+                              controlRadius: root.corners.control
+                              popupRadius: root.corners.radius
+                              showLabel: false
+                              fontFamily: root.font
+                              // A plan saved earlier that is not in the list stays choosable.
+                              options: root.billingPlans.concat(billingBox.plan !== "" && root.billingPlans.indexOf(billingBox.plan) < 0 ? [billingBox.plan] : [])
+                                .map(function(p) { return { value: p === "" ? "-" : p, label: root.planName(p) } })
+                              value: billingBox.plan === "" ? "-" : billingBox.plan
+                              onChanged: function(picked) {
+                                if (agentCard.agent) root.setBilling(agentCard.agent.id, "subscription", picked === "-" ? "" : picked)
+                                planPicker.value = Qt.binding(function() { return billingBox.plan === "" ? "-" : billingBox.plan })
+                              }
+                            }
+                          }
+                          Caption {
+                            width: parent.width
+                            text: root.billingMessage !== "" ? root.billingMessage : root.t("billHint")
+                            color: root.billingUrgent ? Commons.Color.urgent : root.dim
+                          }
+                        }
+
+                        // The guide: what Connect changes (auto agents), or the copy guide (manual ones).
+                        Column {
+                          visible: agentCard.showGuide
+                          width: parent.width
+                          spacing: Style.space(8)
+                          Caption {
+                            visible: agentCard.guide === null
+                            width: parent.width
+                            text: root.t("loading")
+                          }
+                          Body {
+                            visible: agentCard.guide !== null && agentCard.manual
+                            width: parent.width
+                            text: root.t("guideIntro")
+                          }
+                          Text {
+                            visible: agentCard.guide !== null
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            text: agentCard.guide ? agentCard.guide.title : ""
+                            wrapMode: Text.WordWrap
+                            color: root.fg
+                            font.family: root.font
+                            font.pixelSize: Style.font.bodySmall
+                            font.bold: true
+                          }
+                          Repeater {
+                            model: agentCard.guide ? agentCard.guide.steps : []
+                            Text {
+                              required property var modelData
+                              required property int index
+                              width: cardBody.width
+                              textFormat: Text.PlainText
+                              text: (agentCard.guide.steps.length > 1 ? (index + 1) + ". " : "") + modelData
+                              wrapMode: Text.WordWrap
+                              color: root.fg
+                              font.family: root.font
+                              font.pixelSize: Style.font.caption
+                            }
+                          }
+                          CodeBox {
+                            width: parent.width
+                            title: agentCard.manual ? root.t("guideSettings") : root.t("guideEntry")
+                            code: agentCard.guide ? agentCard.guide.config_snippet : ""
+                            copyKey: "snippet"
+                          }
+                          CodeBox {
+                            width: parent.width
+                            title: root.t("guideRule")
+                            code: agentCard.guide ? agentCard.guide.rule_text : ""
+                            copyKey: "rule"
+                          }
+                          Caption {
+                            visible: agentCard.guide !== null && root.lang !== "en"
+                            width: parent.width
+                            text: root.t("guideEnglish")
+                          }
+                        }
+                      }
+                    }
+
+                    // Wide, no agent picked: what runs now and what finished today.
+                    Column {
+                      id: mapOverview
+                      readonly property int shownDone: root.tall ? 5 : 3
+                      visible: root.wide && agentCard.agent === null
                       width: parent.width
                       spacing: Style.space(8)
-                      CompactDropdown {
-                        id: billingPicker
-                        width: fitWidth
-                        fontSize: Style.font.caption
-                        rowHeight: Style.font.caption + Style.space(12)
-                        popupRowHeight: Style.font.caption + Style.space(14)
-                        controlRadius: root.corners.control
-                        popupRadius: root.corners.radius
-                        showLabel: false
-                        fontFamily: root.font
-                        options: root.billingKinds.map(function(k) { return { value: k, label: root.billingName(k) } })
-                        value: billingBox.kind
-                        onChanged: function(picked) {
-                          if (agentCard.agent) root.setBilling(agentCard.agent.id, picked, picked === "subscription" ? billingBox.plan : "")
-                          billingPicker.value = Qt.binding(function() { return billingBox.kind })
-                        }
-                      }
-                      CompactDropdown {
-                        id: planPicker
-                        visible: billingBox.kind === "subscription"
-                        width: fitWidth
-                        fontSize: Style.font.caption
-                        rowHeight: Style.font.caption + Style.space(12)
-                        popupRowHeight: Style.font.caption + Style.space(14)
-                        controlRadius: root.corners.control
-                        popupRadius: root.corners.radius
-                        showLabel: false
-                        fontFamily: root.font
-                        // A plan saved earlier that is not in the list stays choosable.
-                        options: root.billingPlans.concat(billingBox.plan !== "" && root.billingPlans.indexOf(billingBox.plan) < 0 ? [billingBox.plan] : [])
-                          .map(function(p) { return { value: p === "" ? "-" : p, label: root.planName(p) } })
-                        value: billingBox.plan === "" ? "-" : billingBox.plan
-                        onChanged: function(picked) {
-                          if (agentCard.agent) root.setBilling(agentCard.agent.id, "subscription", picked === "-" ? "" : picked)
-                          planPicker.value = Qt.binding(function() { return billingBox.plan === "" ? "-" : billingBox.plan })
-                        }
-                      }
-                    }
-                    Caption {
-                      width: parent.width
-                      text: root.billingMessage !== "" ? root.billingMessage : root.t("billHint")
-                      color: root.billingUrgent ? Commons.Color.urgent : root.dim
-                    }
-                  }
 
-                  // The guide: what Connect changes (auto agents), or the copy guide (manual ones).
-                  Column {
-                    visible: agentCard.showGuide
-                    width: parent.width
-                    spacing: Style.space(8)
-                    Caption {
-                      visible: agentCard.guide === null
-                      width: parent.width
-                      text: root.t("loading")
-                    }
-                    Body {
-                      visible: agentCard.guide !== null && agentCard.manual
-                      width: parent.width
-                      text: root.t("guideIntro")
-                    }
-                    Text {
-                      visible: agentCard.guide !== null
-                      width: parent.width
-                      textFormat: Text.PlainText
-                      text: agentCard.guide ? agentCard.guide.title : ""
-                      wrapMode: Text.WordWrap
-                      color: root.fg
-                      font.family: root.font
-                      font.pixelSize: Style.font.bodySmall
-                      font.bold: true
-                    }
-                    Repeater {
-                      model: agentCard.guide ? agentCard.guide.steps : []
-                      Text {
-                        required property var modelData
-                        required property int index
-                        width: cardBody.width
-                        textFormat: Text.PlainText
-                        text: (agentCard.guide.steps.length > 1 ? (index + 1) + ". " : "") + modelData
-                        wrapMode: Text.WordWrap
-                        color: root.fg
-                        font.family: root.font
-                        font.pixelSize: Style.font.caption
+                      PanelSectionHeader { text: root.t("runningNow").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+                      Caption {
+                        visible: root.liveWorks.length === 0
+                        width: parent.width
+                        text: root.connectedCount > 0 ? root.t("nothingRunning") : root.t("nothingConnected")
                       }
-                    }
-                    CodeBox {
-                      width: parent.width
-                      title: agentCard.manual ? root.t("guideSettings") : root.t("guideEntry")
-                      code: agentCard.guide ? agentCard.guide.config_snippet : ""
-                      copyKey: "snippet"
-                    }
-                    CodeBox {
-                      width: parent.width
-                      title: root.t("guideRule")
-                      code: agentCard.guide ? agentCard.guide.rule_text : ""
-                      copyKey: "rule"
-                    }
-                    Caption {
-                      visible: agentCard.guide !== null && root.lang !== "en"
-                      width: parent.width
-                      text: root.t("guideEnglish")
+                      Repeater {
+                        model: mapOverview.visible ? root.liveWorks : []
+                        LiveCard {
+                          required property var modelData
+                          width: mapOverview ? mapOverview.width : 0
+                          work: modelData
+                        }
+                      }
+
+                      PanelSectionHeader { text: root.t("finishedToday").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+                      Caption {
+                        width: parent.width
+                        text: root.doneToday.length === 0 ? root.t("nothingFinished")
+                          : root.tn("worksN", root.doneToday.length) + " · " + root.durationText(root.todaySeconds)
+                      }
+                      Repeater {
+                        model: mapOverview.visible ? root.doneToday.slice(0, mapOverview.shownDone) : []
+                        WorkCard {
+                          required property var modelData
+                          width: mapOverview ? mapOverview.width : 0
+                          compact: true
+                          work: modelData
+                        }
+                      }
+                      Button {
+                        visible: root.doneToday.length > mapOverview.shownDone
+                        text: root.t("tabToday")
+                        iconText: "\u{F0054}"
+                        bordered: true
+                        radius: root.corners.control
+                        foreground: root.fg
+                        fontFamily: root.font
+                        fontSize: Style.font.caption
+                        iconSize: Style.font.caption
+                        onClicked: root.setPage("today")
+                      }
                     }
                   }
                 }
