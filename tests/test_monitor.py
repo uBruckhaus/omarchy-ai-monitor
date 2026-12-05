@@ -457,6 +457,8 @@ class TestMonitorAgents(MonitorTestBase):
                 expected, _trunc = monitor._sanitize_agents(connect.detect())
             finally:
                 mon.close()
+        # Plus the payment type set per agent (none here).
+        expected = [dict(a, billing=None) for a in expected]
         self.assertEqual(snap["agents"], expected)
         self.assertEqual([a["id"] for a in snap["agents"]], list(connect.AGENT_IDS))
         claude = snap["agents"][0]
@@ -831,6 +833,216 @@ class TestMonitorReviewFixes(MonitorTestBase):
             self.assertFalse(res["ok"])
         finally:
             mon.close()
+
+
+class TestMonitorSettingsAndClear(MonitorTestBase):
+    def _mon(self):
+        return monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                               err_stream=self.err_buf)
+
+    def _config(self):
+        return os.path.join(self.config_home, "ai-monitor", "config.json")
+
+    def test_read_defaults_without_a_file(self):
+        mon = self._mon()
+        try:
+            res, emit, _q = mon.handle_command({"cmd": "settings", "id": "s1"})
+        finally:
+            mon.close()
+        self.assertTrue(res["ok"])
+        self.assertFalse(emit)
+        self.assertEqual(res["settings"], {"retention_days": 365})
+        self.assertNotIn("problem", res)
+        self.assertFalse(os.path.exists(self._config()))  # reading never writes
+
+    def test_write_is_atomic_0600_keeps_other_keys_and_prunes(self):
+        folder = os.path.dirname(self._config())
+        os.makedirs(folder, mode=0o700)
+        with open(self._config(), "w", encoding="utf-8") as fh:
+            json.dump({"retention_days": 365, "future_key": "kept"}, fh)
+        os.chmod(self._config(), 0o600)
+        st = store_module.open_store(self.data_dir)
+        try:
+            st.log("Old work", "done long ago",
+                   started_at=_iso(int(time.time()) - 60 * 86400))
+            st.log("New work", "done now")
+        finally:
+            st.close()
+        mon = self._mon()
+        try:
+            res, emit, _q = mon.handle_command({"cmd": "settings", "id": "s2", "retention_days": 30})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            self.assertEqual(res["settings"], {"retention_days": 30})
+            self.assertEqual(res["pruned"], 1)
+            with open(self._config(), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {"retention_days": 30, "future_key": "kept"})
+            self.assertEqual(stat.S_IMODE(os.stat(self._config()).st_mode), 0o600)
+            self.assertEqual([n for n in os.listdir(folder) if n.endswith(".tmp")], [])
+            # Forever = null.
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "s3", "retention_days": None})
+            self.assertTrue(res["ok"])
+            with open(self._config(), encoding="utf-8") as fh:
+                self.assertIsNone(json.load(fh)["retention_days"])
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "s4"})
+            self.assertIsNone(res["settings"]["retention_days"])
+        finally:
+            mon.close()
+
+    def test_new_folder_is_0700(self):
+        mon = self._mon()
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "s", "retention_days": 90})
+        finally:
+            mon.close()
+        self.assertTrue(res["ok"], res)
+        folder = os.path.dirname(self._config())
+        self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self._config()).st_mode), 0o600)
+
+    def test_bad_values_are_refused_and_nothing_written(self):
+        mon = self._mon()
+        try:
+            for value in (0, 7, -30, "30", True, 1.5, [30], 36500):
+                with self.subTest(value=value):
+                    res, emit, _q = mon.handle_command(
+                        {"cmd": "settings", "id": "b", "retention_days": value})
+                    self.assertFalse(res["ok"])
+                    self.assertFalse(emit)
+        finally:
+            mon.close()
+        self.assertFalse(os.path.exists(self._config()))
+
+    def test_symlinked_file_or_folder_is_refused(self):
+        folder = os.path.dirname(self._config())
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(elsewhere, mode=0o700)
+        target = os.path.join(elsewhere, "target.json")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        os.makedirs(folder, mode=0o700)
+        os.symlink(target, self._config())
+        mon = self._mon()
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "l", "retention_days": 30})
+            self.assertFalse(res["ok"])
+            self.assertIn("not a plain file", res["message"])
+            with open(target, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "{}")
+            os.unlink(self._config())
+            os.rmdir(folder)
+            os.symlink(elsewhere, folder)
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "l2", "retention_days": 30})
+            self.assertFalse(res["ok"])
+            self.assertIn("not a plain folder", res["message"])
+            self.assertEqual(sorted(os.listdir(elsewhere)), ["target.json"])
+        finally:
+            mon.close()
+
+    def test_unusable_file_is_reported_and_replaced_on_save(self):
+        folder = os.path.dirname(self._config())
+        os.makedirs(folder, mode=0o700)
+        with open(self._config(), "w", encoding="utf-8") as fh:
+            fh.write("{broken")
+        mon = self._mon()
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "u"})
+            self.assertTrue(res["ok"])
+            self.assertIn("cannot be used", res["problem"])
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "u2", "retention_days": 365})
+            self.assertTrue(res["ok"], res)
+            self.assertNotIn("problem", res)
+        finally:
+            mon.close()
+
+    def test_clear_all_needs_confirm_and_keeps_open_works(self):
+        st = store_module.open_store(self.data_dir)
+        try:
+            st.log("Finished", "done")
+            st.start("Running")
+        finally:
+            st.close()
+        mon = self._mon()
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "clear_all", "id": "c0"})
+            self.assertFalse(res["ok"])
+            res, _e, _q = mon.handle_command({"cmd": "clear_all", "id": "c1", "confirm": "yes"})
+            self.assertFalse(res["ok"])
+            res, emit, _q = mon.handle_command({"cmd": "clear_all", "id": "c2", "confirm": True})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            self.assertEqual(res["deleted"], 1)
+            snap = mon.build_snapshot()
+            self.assertEqual([w["title"] for w in snap["today"]["live"]], ["Running"])
+            self.assertEqual(snap["today"]["done"], [])
+        finally:
+            mon.close()
+
+
+class TestMonitorBilling(MonitorTestBase):
+    def _mon(self):
+        return monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                               err_stream=self.err_buf)
+
+    def _config(self):
+        with open(os.path.join(self.config_home, "ai-monitor", "config.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_billing_is_written_shown_and_copied_into_new_works(self):
+        mon = self._mon()
+        try:
+            res, _e, _q = mon.handle_command({"cmd": "settings", "id": "s", "retention_days": 90})
+            self.assertTrue(res["ok"])
+            res, emit, _q = mon.handle_command({"cmd": "billing", "id": "b1", "agent": "claude",
+                                               "type": "subscription", "plan": "Claude <Max>"})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            self.assertEqual(res["billing"], {"type": "subscription", "plan": "Claude Max"})
+            self.assertEqual(self._config(), {"retention_days": 90,
+                                              "billing": {"claude": {"type": "subscription",
+                                                                     "plan": "Claude Max"}}})
+            path = os.path.join(self.config_home, "ai-monitor", "config.json")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            snap = mon.build_snapshot()
+            claude = [a for a in snap["agents"] if a["id"] == "claude"][0]
+            self.assertEqual(claude["billing"]["type"], "subscription")
+            # A new work of that agent carries it; the plan only for subscriptions.
+            st = store_module.open_store(self.data_dir)
+            try:
+                self.assertEqual(st.start("Write the newsletter", agent="claude-code")["billing"],
+                                 "subscription")
+            finally:
+                st.close()
+            snap = mon.build_snapshot()
+            self.assertEqual(snap["today"]["live"][0]["billing"], "subscription")
+            self.assertEqual(snap["today"]["live"][0]["billing_plan"], "Claude Max")
+            res, _e, _q = mon.handle_command({"cmd": "billing", "id": "b2", "agent": "codex",
+                                              "type": "per_use", "plan": "dropped"})
+            self.assertEqual(res["billing"], {"type": "per_use", "plan": None})
+            # Not set removes the entry.
+            res, _e, _q = mon.handle_command({"cmd": "billing", "id": "b3", "agent": "claude",
+                                              "type": None})
+            self.assertTrue(res["ok"])
+            self.assertIsNone(res["billing"])
+            self.assertEqual(self._config()["billing"], {"codex": {"type": "per_use"}})
+            stats = mon.handle_command({"cmd": "stats", "id": "st", "period": "7d"})[0]["stats"]
+            self.assertEqual([b["key"] for b in stats["by_billing"]], ["subscription"])
+        finally:
+            mon.close()
+
+    def test_bad_billing_values_are_refused(self):
+        mon = self._mon()
+        try:
+            for cmd in ({"agent": "zed", "type": "free"}, {"agent": "claude", "type": "cheap"},
+                        {"agent": "claude", "type": "subscription", "plan": 5},
+                        {"agent": None, "type": "free"}, {"type": "free"}):
+                with self.subTest(cmd=cmd):
+                    res, emit, _q = mon.handle_command(dict(cmd, cmd="billing", id="x"))
+                    self.assertFalse(res["ok"])
+                    self.assertFalse(emit)
+        finally:
+            mon.close()
+        self.assertFalse(os.path.exists(os.path.join(self.config_home, "ai-monitor", "config.json")))
 
 
 class TestMonitorSubprocessRoundTrip(MonitorTestBase):

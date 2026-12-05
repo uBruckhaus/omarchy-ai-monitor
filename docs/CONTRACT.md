@@ -1,10 +1,10 @@
-# AI Monitor: internal contract (v1, milestones 1+2)
+# AI Monitor: internal contract (milestones 1–5)
 
 Plugin id `ubruckhaus.ai-monitor`. Python 3 stdlib only. No network. Data private to the user.
 
 ## Paths
 - Data dir: `$XDG_DATA_HOME/ai-monitor` (default `~/.local/share/ai-monitor`), mode 0700, created with umask 077.
-- Database: `<data dir>/ai-monitor.sqlite3` (+ `-wal`, `-shm`), mode 0600, WAL, `busy_timeout=5000`, `PRAGMA user_version = 1`.
+- Database: `<data dir>/ai-monitor.sqlite3` (+ `-wal`, `-shm`), mode 0600, WAL, `busy_timeout=5000`, `PRAGMA user_version = 1` (2 since milestone 5).
 - Config: `$XDG_CONFIG_HOME/ai-monitor/config.json` (0600; v1 keys: `retention_days` int|null, default 365).
 - A later Maprisma (Flutter/Rust) app opens the same database; schema changes are additive only, documented in docs/SCHEMA.md.
 
@@ -109,3 +109,11 @@ export(store, *, days=30, fmt="markdown"|"json", target_dir=None) -> str   # pat
 - `agents` is cached: `connect.detect()` runs at start, after `connect`, `disconnect`, `undo` and `refresh`, and otherwise at most every 60 s (by the injected clock).
 - stdin commands (one JSON object per line, ≤ 64 KiB, unknown → error result; `id` in every command is the request id, echoed in its result): `refresh`, `history{days,topic,agent}`, `work{work_id}`, `stats{period}`, `connect{agent}`, `disconnect{agent}`, `undo`, `guide{agent}`, `export{days,fmt}`, `quit`.
 - Exits on stdin EOF. Every text going to QML is plain (no markup), length-capped; snapshot ≤ 256 KiB.
+
+## Milestone 5 — panel (QML) + additions
+- Schema **v2** (additive, `PRAGMA user_version = 2`): `works.billing` TEXT (`subscription`|`per_use`|`local`|`free`|NULL) and `works.billing_plan` TEXT (≤ 40 chars, only for subscriptions). `start()`/`log()` copy the current config setting of the work's agent; a later change of the setting does not rewrite history. Agent name → connect.py id via `store.AGENT_ALIASES` / `agent_key()` (same table as `AGENTS` in Model.js); unknown agent → NULL.
+- Config keys: `retention_days` (30|90|365|null) and `billing: {"<agent id>": {"type": "...", "plan": "..."}}`. Written only by monitor.py, atomically (mkstemp in the folder, 0600, fsync, `os.replace`, folder fsync); other keys of a usable file are kept; a symlinked/foreign/group-writable folder or file is refused.
+- `store.clear_all()` deletes every finished work (open ones stay) with `secure_delete` on, then `wal_checkpoint(TRUNCATE)`; returns the count.
+- `report()` and `reports.stats()` gain `by_billing: [{key (type or "unset"), works, active_seconds, cost_usd|null}]`; works carry `billing`, `billing_plan`.
+- New monitor.py commands: `settings` (read) / `settings{retention_days}` (write + prune at once, result `pruned`), `clear_all{confirm:true}` (result `deleted`), `billing{agent, type|null, plan|null}` (result `billing`). Snapshot `agents[]` entries carry `billing` ({type, plan}|null).
+- Panel: BarWidget.qml owns the one monitor.py process (argv `["python3", <dir>/scripts/monitor.py]`, commands only on stdin) and forwards snapshots and results to Panel.qml; the clipboard is fed through `wl-copy` on stdin. connect.py guide texts stay English in v1 (the panel says so in the user's language).

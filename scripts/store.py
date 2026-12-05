@@ -38,13 +38,15 @@ __all__ = [
     "sanitize_list",
     "redact_secrets",
     "SCHEMA_VERSION",
+    "agent_key",
+    "BILLING_TYPES",
 ]
 
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 APP_DIR = "ai-monitor"
 DB_NAME = "ai-monitor.sqlite3"
 CONFIG_NAME = "config.json"
@@ -91,12 +93,31 @@ FINISH_OUTCOMES = ("done", "partial", "cancelled")
 OUTCOMES = FINISH_OUTCOMES + ("auto_closed",)
 NOTE_KINDS = ("start", "note", "pause", "resume", "finish", "auto_closed")
 GROUP_BY = ("day", "topic", "agent")
+# How the user pays for an agent (config.json "billing", set in the panel per agent).
+BILLING_TYPES = ("subscription", "per_use", "local", "free")
+BILLING_PLAN_CAP = 40
+
+# Names agents report (MCP clientInfo.name, or the free agent name a tool call
+# gives) -> the connect.py agent id, which keys config.json "billing".  Checked in
+# this order (Antigravity before Gemini).  Seen in the clients (2026-12-05):
+# Claude Code "claude-code", Codex "codex-mcp-client", Antigravity "antigravity-client",
+# Gemini CLI "gemini-cli-mcp-client".  The panel's Model.js uses the same table.
+AGENT_ALIASES = (
+    ("agy", re.compile(r"antigravity|(^|[^a-z])agy([^a-z]|$)", re.I)),
+    ("claude", re.compile(r"claude", re.I)),
+    ("gemini", re.compile(r"gemini", re.I)),
+    ("opencode", re.compile(r"open.?code", re.I)),
+    ("copilot", re.compile(r"copilot", re.I)),
+    ("lmstudio", re.compile(r"lm.?studio|(^|[^a-z])lms([^a-z]|$)", re.I)),
+    ("codex", re.compile(r"codex", re.I)),
+    ("goose", re.compile(r"goose", re.I)),
+)
 
 _PUBLIC_COLUMNS = (
     "id", "title", "topic", "description", "summary", "status", "outcome",
     "agent", "model", "client", "language", "started_at", "updated_at",
     "ended_at", "active_seconds", "paused_at", "input_tokens",
-    "output_tokens", "cost_usd",
+    "output_tokens", "cost_usd", "billing", "billing_plan",
 )
 _WORK_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
 
@@ -337,6 +358,37 @@ def _owner_starttime(value):
     return value
 
 
+def agent_key(name) -> str | None:
+    """The connect.py id ("claude", "agy" …) for an agent name, or None when unknown."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    text = name.strip()[:200]
+    for key, pattern in AGENT_ALIASES:
+        if text.lower() == key or pattern.search(text):
+            return key
+    return None
+
+
+def billing_for(agent) -> tuple:
+    """(type, plan) set for this agent in config.json "billing", or (None, None).
+
+    An unknown agent, a missing/unusable config or an unknown type give (None, None);
+    the plan is kept only for subscriptions."""
+    key = agent_key(agent)
+    if key is None:
+        return None, None
+    config = _read_config()
+    billing = config.get("billing") if isinstance(config, dict) else None
+    entry = billing.get(key) if isinstance(billing, dict) else None
+    if not isinstance(entry, dict):
+        return None, None
+    kind = entry.get("type")
+    if kind not in BILLING_TYPES:
+        return None, None
+    plan = sanitize_text(entry.get("plan"), BILLING_PLAN_CAP) if kind == "subscription" else ""
+    return kind, (plan or None)
+
+
 def _iso(ts: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
 
@@ -568,8 +620,17 @@ def _migrate_to_1(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
 
 
+def _migrate_to_2(conn: sqlite3.Connection) -> None:
+    """Payment type of the agent at the time of the work (copied from config.json)."""
+    have = {row[1] for row in conn.execute("PRAGMA table_info(works)")}
+    if "billing" not in have:
+        conn.execute("ALTER TABLE works ADD COLUMN billing TEXT")
+    if "billing_plan" not in have:
+        conn.execute("ALTER TABLE works ADD COLUMN billing_plan TEXT")
+
+
 # Additive-only migrations: version -> function bringing the schema to it.
-MIGRATIONS = {1: _migrate_to_1}
+MIGRATIONS = {1: _migrate_to_1, 2: _migrate_to_2}
 
 
 def _user_version(conn) -> int:
@@ -799,6 +860,7 @@ class Store:
             "owner_pid": _owner_pid(owner_pid),
             "owner_starttime": _owner_starttime(owner_starttime),
         }
+        values["billing"], values["billing_plan"] = billing_for(values["agent"])
         with self._tx() as conn:
             now = self._now()
             values["started_at"] = values["updated_at"] = _iso(now)
@@ -962,6 +1024,7 @@ class Store:
             "owner_pid": None,
             "owner_starttime": None,
         }
+        values["billing"], values["billing_plan"] = billing_for(values["agent"])
         with self._tx() as conn:
             work_id = self._insert_work(conn, values)
             self._add_note(conn, work_id, _iso(start_ts), "start")
@@ -1061,6 +1124,10 @@ class Store:
         groups = self._read(
             f"SELECT {key_expr} AS k, {aggregates} FROM works WHERE {cond} "
             f"GROUP BY k ORDER BY {order} LIMIT {REPORT_GROUPS}", params)
+        billing_rows = self._read(
+            f"SELECT COALESCE(billing, 'unset') AS k, COUNT(*) AS n, SUM({live}) AS secs, "
+            f"SUM(cost_usd) AS cost FROM works WHERE {cond} GROUP BY k ORDER BY secs DESC, k",
+            params)
         items = self._read(
             f"SELECT *, {live} AS live_secs FROM works WHERE {cond} "
             f"ORDER BY started_at DESC, id DESC LIMIT {REPORT_ITEMS + 1}", params)
@@ -1079,11 +1146,16 @@ class Store:
             "filters": {"topic": params.get("topic"), "agent": params.get("agent")},
             "totals": numbers(total),
             "groups": [{"key": g["k"], **numbers(g)} for g in groups],
+            # Per payment type ("unset" = no type was set for the agent at the time).
+            "by_billing": [{"key": b["k"], "works": int(b["n"] or 0),
+                            "active_seconds": int(b["secs"] or 0), "cost_usd": money(b["cost"])}
+                           for b in billing_rows],
             "items": [{
                 "id": r["id"], "title": r["title"], "topic": r["topic"], "agent": r["agent"],
                 "status": r["status"], "outcome": r["outcome"], "started_at": r["started_at"],
                 "ended_at": r["ended_at"], "active_seconds": int(r["live_secs"] or 0),
                 "summary": r["summary"], "highlights": _load_list(r["highlights_json"]),
+                "billing": r["billing"], "billing_plan": r["billing_plan"],
             } for r in items[:REPORT_ITEMS]],
             "items_truncated": len(items) > REPORT_ITEMS,
         }
@@ -1258,6 +1330,28 @@ class Store:
             conn.execute("INSERT INTO meta (key, value) VALUES ('last_prune', ?) "
                          "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (_iso(now),))
         return total
+
+    @_guard
+    def clear_all(self) -> int:
+        """Delete every finished work and its notes ("Clear all history" in the panel).
+
+        Works that are still open (active or paused) stay: an agent is writing to
+        them right now and finishes them later.  Deleted rows are overwritten with
+        zeros (secure_delete), and the write-ahead log is checkpointed afterwards
+        when no other process holds it, so the old texts do not linger in the files.
+        Returns the number of works deleted."""
+        with self._lock:
+            self._conn.execute("PRAGMA secure_delete = ON")
+            try:
+                with self._tx() as conn:
+                    deleted = conn.execute("DELETE FROM works WHERE status = 'done'").rowcount
+            finally:
+                self._conn.execute("PRAGMA secure_delete = OFF")
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            except sqlite3.OperationalError:
+                pass  # another process is busy with it: a later checkpoint copies it over
+        return max(deleted, 0)
 
 
 def _read_config() -> dict | None:

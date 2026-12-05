@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "ubruckhaus.ai-monitor",
+  "name": "AI Monitor",
+  "version": "0.1.0",
+  "author": "uBruckhaus",
+  "description": "A diary of the work your AI assistants do for you: writing, research, planning, emails, websites and more. Connect Claude Code, Antigravity, Gemini CLI, OpenCode, Copilot CLI or LM Studio on a map, and each one writes a short note when it finishes a task. See today's work, a history with a timeline, and simple statistics.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "AI Monitor",
+    "description": "What your AI assistants worked on, with a map to connect them",
+    "category": "Tools",
+    "defaultSection": "right",
+    "allowMultiple": false
+  },
+  "license": "MIT"
+}

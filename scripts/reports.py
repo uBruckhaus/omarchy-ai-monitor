@@ -386,11 +386,25 @@ def stats(store, *, period: str = "7d") -> dict:
         daily_agents = store.report(days=daily_days, group_by="agent").get("groups") or []
     daily = _build_daily(store, daily_days, now_ts, rep_day, daily_agents)
 
+    # Per payment type (store schema v2): "subscription", "per_use", "local",
+    # "free" or "unset" (no type set for the agent when the work started).
+    by_billing = []
+    for entry in (rep_agent.get("by_billing") or [])[:10]:
+        if not isinstance(entry, dict):
+            continue
+        by_billing.append({
+            "key": str(entry.get("key") or "unset")[:20],
+            "works": max(0, int(entry.get("works") or 0)),
+            "active_seconds": _int_seconds(entry.get("active_seconds")),
+            "cost_usd": _nullable_cost(entry.get("cost_usd")),
+        })
+
     return {
         "period": period,
         "totals": totals,
         "by_agent": by_agent,
         "by_topic": by_topic,
+        "by_billing": by_billing,
         "daily": daily,
     }
 

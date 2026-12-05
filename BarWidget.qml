@@ -1,0 +1,189 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui as Ui
+import "I18n.js" as I18n
+import "corners.js" as Corners
+
+// Bar icon of AI Monitor: a clipboard with a clock, in the theme's green while an
+// AI agent is working on a task (the house "running" colour). Its tooltip names
+// the work and the agent. A click opens the panel (map, today, history, stats).
+//
+// This widget owns the one helper process (scripts/monitor.py) and shares it with
+// the panel: snapshots and command results come in here as JSON lines and are
+// pushed into the panel; the panel sends its commands through send(). Commands
+// are JSON objects on the helper's stdin; nothing the user or an agent wrote is
+// ever put on a command line.
+Ui.BarWidget {
+  id: root
+  moduleName: "ubruckhaus.ai-monitor"
+
+  property var snapshot: ({})
+  // Date.now() when the snapshot arrived: running clocks count on from here.
+  property real snapshotAt: Date.now()
+  // The settings as monitor.py read them ({retention_days, problem}).
+  property var settingsInfo: ({ retention_days: 365, problem: "" })
+  onSnapshotChanged: if (panelLoader.item && "snapshot" in panelLoader.item) {
+    panelLoader.item.snapshotAt = root.snapshotAt
+    panelLoader.item.snapshot = root.snapshot
+  }
+  onSettingsInfoChanged: if (panelLoader.item && "settingsInfo" in panelLoader.item) panelLoader.item.settingsInfo = root.settingsInfo
+
+  readonly property string scriptDir: decodeURIComponent(Qt.resolvedUrl("scripts").toString().replace(/^file:\/\//, ""))
+  readonly property var liveWorks: (root.snapshot.today && root.snapshot.today.live) || []
+  readonly property var activeWorks: root.liveWorks.filter(function(w) { return w.status === "active" })
+  readonly property bool working: root.activeWorks.length > 0
+
+  // Interface language: the system's unless one is picked in the panel's
+  // settings (stored in this widget's own shell.json entry).
+  readonly property string systemLang: I18n.systemLanguage(Quickshell.env("LC_ALL"), Quickshell.env("LC_MESSAGES"), Quickshell.env("LANG"))
+  readonly property string languageSetting: String(root.setting("language", "auto"))
+  readonly property string lang: I18n.resolve(languageSetting, systemLang)
+  function t(key, args) { return I18n.tr(lang, key, args) }
+  function tn(key, n, args) { return I18n.trn(lang, key, n, args) }
+  function setLanguage(code) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var next = Object.assign({}, root.settings || {})
+    if (code === "auto") delete next.language
+    else next.language = code
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+
+  // Corners of the panel's cards and controls (settings page), in this widget's
+  // shell.json entry like the language; the default as no key.
+  readonly property string cornersSetting: Corners.choice(String(root.setting("corners", "windows")))
+  readonly property var corners: Corners.sizes(cornersSetting, Style.cornerRadius)
+  function saveSetting(key, value, fallback) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var next = Object.assign({}, root.settings || {})
+    if (value === fallback) delete next[key]
+    else next[key] = value
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+  function setCorners(code) { saveSetting("corners", Corners.choice(code), "windows") }
+
+  // The theme's green for the "an agent is working" icon (colors.toml), as in the
+  // other plugins of this author.
+  property color green: "#66c98b"
+  FileView {
+    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/current/theme/colors.toml"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var m = text().match(/^\s*green\s*=\s*["']?(#[0-9a-fA-F]{6})["']?/m)
+      if (m) root.green = m[1]
+    }
+  }
+
+  readonly property string summary: {
+    if (!root.working) {
+      var done = ((root.snapshot.today && root.snapshot.today.done) || []).length
+      return root.t("tipIdle") + "\n" + root.tn("tipToday", done)
+    }
+    var lines = root.activeWorks.slice(0, 3).map(function(w) {
+      return root.t("tipWork", [w.title || root.t("untitled"), w.agent || root.t("unknownAgent")])
+    })
+    if (root.activeWorks.length > 3) lines.push(root.tn("tipMore", root.activeWorks.length - 3))
+    return "AI Monitor\n" + lines.join("\n")
+  }
+
+  // ------------------------------------------------------------------ helper process
+  // One monitor.py per widget: list argv, commands on stdin, one JSON line per
+  // snapshot or result on stdout. Restarted 5 s after it ends.
+  property int nextId: 1
+  signal helperReset()
+  Process {
+    id: helper
+    command: ["python3", root.scriptDir + "/monitor.py"]
+    running: true
+    stdinEnabled: true
+    property bool ready: false
+    onStarted: {
+      ready = true
+      root.send({ cmd: "settings" })
+    }
+    stdout: SplitParser {
+      splitMarker: "\n"
+      onRead: function(line) { root.readLine(line) }
+    }
+    onExited: { ready = false; root.helperReset(); restart.start() }
+  }
+  Timer { id: restart; interval: 5000; onTriggered: helper.running = true }
+
+  function readLine(line) {
+    var data
+    try { data = JSON.parse(line) } catch (e) { return }  // partial line during shutdown
+    if (!data || data.v !== 1) return
+    if (data.type === "snapshot") {
+      root.snapshotAt = Date.now()
+      root.snapshot = data
+      return
+    }
+    if (data.type !== "result") return
+    if (data.cmd === "settings" && data.settings)
+      root.settingsInfo = { retention_days: data.settings.retention_days, problem: data.problem || "" }
+    if (panelLoader.item && typeof panelLoader.item.handleResult === "function") panelLoader.item.handleResult(data)
+  }
+
+  // Sends one command; returns its request id ("" when the helper is not running).
+  function send(payload) {
+    if (!helper.running || !helper.ready) return ""
+    var id = "q" + (root.nextId++)
+    var message = Object.assign({}, payload, { id: id })
+    helper.write(JSON.stringify(message) + "\n")
+    return id
+  }
+
+  function injectPanel() {
+    var target = panelLoader.item
+    if (!target) return
+    if ("bar" in target) target.bar = root.bar
+    if ("anchorItem" in target) target.anchorItem = button
+    if ("hostWidget" in target) target.hostWidget = root
+    if ("snapshotAt" in target) target.snapshotAt = root.snapshotAt
+    if ("snapshot" in target) target.snapshot = root.snapshot
+    if ("settingsInfo" in target) target.settingsInfo = root.settingsInfo
+  }
+
+  // Shape contract for shell summon/hide/toggle routing (see omarchy.weather).
+  readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+  function open() { if (panelLoader.item) panelLoader.item.open() }
+  function close() { if (panelLoader.item) panelLoader.item.close() }
+  function toggle() { if (panelLoader.item) panelLoader.item.toggle() }
+  function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
+
+  // Opening the panel looks for agents again (one may have been installed meanwhile).
+  onOpenedChanged: if (root.opened) root.send({ cmd: "refresh" })
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+  onBarChanged: injectPanel()
+
+  Loader {
+    id: panelLoader
+    active: true
+    // A per-load query defeats the QML component cache, so a plugin hot reload
+    // also picks up a changed Panel.qml instead of an old compiled copy.
+    source: Qt.resolvedUrl("Panel.qml") + "?load=" + Date.now()
+    visible: false
+    onLoaded: { root.injectPanel(); Qt.callLater(root.injectPanel) }
+  }
+
+  Ui.WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: "\u{F18F9}"
+    readonly property color base: root.bar ? root.bar.barForeground : Commons.Color.foreground
+    foreground: root.working ? root.green : base
+    tooltipText: root.opened ? "" : root.summary
+    onPressed: function(code) {
+      if (code === Qt.LeftButton) root.toggle()
+    }
+  }
+}

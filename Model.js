@@ -1,0 +1,177 @@
+.pragma library
+// Pure view logic for the AI Monitor panel (no QML types, testable with node:
+// node tests/test_model.js). Every text that reaches here is already plain
+// and length-capped by scripts/monitor.py.
+
+// Known agents (connect.py ids): short initials for the map, a fixed colour for
+// the timeline, stats bars and the map, and the names their MCP clients report
+// (same table as AGENT_ALIASES in scripts/store.py).
+var AGENTS = {
+  claude:   { short: "Cl", color: "#d97757", pattern: /claude/i },
+  agy:      { short: "Ag", color: "#5b8def", pattern: /antigravity|(^|[^a-z])agy([^a-z]|$)/i },
+  gemini:   { short: "Ge", color: "#a78bfa", pattern: /gemini/i },
+  opencode: { short: "Oc", color: "#9cba64", pattern: /open.?code/i },
+  copilot:  { short: "Co", color: "#56b6c2", pattern: /copilot/i },
+  lmstudio: { short: "LM", color: "#e0b45e", pattern: /lm.?studio|(^|[^a-z])lms([^a-z]|$)/i },
+  codex:    { short: "Cx", color: "#5fb38f", pattern: /codex/i },
+  goose:    { short: "Go", color: "#e06c75", pattern: /goose/i }
+}
+// Checked in this order: Antigravity before Gemini (its client may mention Gemini).
+var ORDER = ["agy", "claude", "gemini", "opencode", "copilot", "lmstudio", "codex", "goose"]
+var EXTRA_COLORS = ["#c678dd", "#61afef", "#d19a66", "#98c379", "#be5046", "#7f848e"]
+
+// The connect.py id for an agent name a work carries ("claude-code", "Claude Code",
+// "antigravity" …), or "" when it is none of the known agents.
+function matchAgent(name) {
+  var text = String(name || "")
+  if (text === "") return ""
+  if (AGENTS[text]) return text
+  for (var i = 0; i < ORDER.length; i++) if (AGENTS[ORDER[i]].pattern.test(text)) return ORDER[i]
+  return ""
+}
+
+function initials(id, label) {
+  if (AGENTS[id]) return AGENTS[id].short
+  var words = String(label || id || "?").replace(/[^A-Za-z0-9 ]/g, " ").trim().split(/\s+/)
+  if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase()
+  var word = words[0] || "?"
+  return word.slice(0, 1).toUpperCase() + word.slice(1, 2).toLowerCase()
+}
+
+// A stable colour per agent: the known ones fixed, others from a small hash.
+function agentColor(name) {
+  var id = matchAgent(name)
+  if (id) return AGENTS[id].color
+  var text = String(name || "")
+  var hash = 0
+  for (var i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) % 1000003
+  return EXTRA_COLORS[hash % EXTRA_COLORS.length]
+}
+
+// Works (from today.live) that belong to the agent with this id.
+function worksOf(works, id) {
+  return (works || []).filter(function(w) { return matchAgent(w.agent) === id })
+}
+
+// Points on a circle for n nodes, the first at the top, going clockwise.
+function ring(n, cx, cy, radius) {
+  var out = []
+  for (var i = 0; i < n; i++) {
+    var angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, n)
+    out.push({ x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle) })
+  }
+  return out
+}
+
+function distance(ax, ay, bx, by) { return Math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)) }
+
+// What dropping a dragged agent means: "connect" when it lands on the hub,
+// "disconnect" when a connected one is pulled clearly away from the hub (further out
+// than its place on the ring), otherwise "none" (it springs back).
+function dropAction(dropX, dropY, hubX, hubY, hubRadius, ringRadius, connected) {
+  var d = distance(dropX, dropY, hubX, hubY)
+  if (d <= hubRadius * 1.25) return connected ? "none" : "connect"
+  if (connected && d >= ringRadius + hubRadius * 0.6) return "disconnect"
+  return "none"
+}
+
+// Seconds of a work right now: open active works keep counting from the
+// snapshot's time; paused and finished ones are fixed.
+function liveSeconds(work, snapshotAtMs, nowMs) {
+  var base = Math.max(0, Number(work && work.active_seconds) || 0)
+  if (!work || work.status !== "active") return base
+  return base + Math.max(0, Math.floor((nowMs - snapshotAtMs) / 1000))
+}
+
+function pad2(n) { return (n < 10 ? "0" : "") + n }
+
+// 3725 -> "1:02:05" (a running clock).
+function clock(seconds) {
+  var s = Math.max(0, Math.floor(Number(seconds) || 0))
+  return Math.floor(s / 3600) + ":" + pad2(Math.floor((s % 3600) / 60)) + ":" + pad2(s % 60)
+}
+
+// {h, m} for the translated "1 h 05 min" texts; under a minute counts as 0 h 0 min.
+function hm(seconds) {
+  var m = Math.floor(Math.max(0, Number(seconds) || 0) / 60)
+  return { h: Math.floor(m / 60), m: m % 60, mm: pad2(m % 60) }
+}
+
+function parseTime(iso) {
+  if (!iso) return null
+  var d = new Date(String(iso))
+  return isNaN(d.getTime()) ? null : d
+}
+
+// "YYYY-MM-DD" of a Date in local time.
+function localDay(date) {
+  return date.getFullYear() + "-" + pad2(date.getMonth() + 1) + "-" + pad2(date.getDate())
+}
+
+// Blocks on a 24-hour bar for the works of one local day ("YYYY-MM-DD"):
+// [{from, to (0..1), color, work}]. A work that crosses midnight is cut at the
+// day's edges; very short works get a visible minimum width.
+function dayBlocks(works, day, nowMs) {
+  var parts = String(day || "").split("-")
+  if (parts.length !== 3) return []
+  var start = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])).getTime()
+  var end = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]) + 1).getTime()
+  var span = end - start
+  var out = []
+  ;(works || []).forEach(function(w) {
+    var a = parseTime(w.started_at)
+    if (!a) return
+    var b = parseTime(w.ended_at) || new Date(nowMs)
+    var from = Math.max(start, a.getTime())
+    var to = Math.min(end, Math.max(b.getTime(), a.getTime()))
+    if (to < start || from > end) return
+    var f = (from - start) / span
+    var t = Math.max(f + 0.004, (to - start) / span)
+    out.push({ from: f, to: Math.min(1, t), color: agentColor(w.agent), work: w })
+  })
+  return out
+}
+
+// The last `count` days of stats.daily as stacked bars:
+// [{day, total, parts: [{agent, seconds, color}]}] plus the largest total.
+function dailyBars(daily, count) {
+  var days = (daily || []).slice(-count)
+  var max = 0
+  var bars = days.map(function(d) {
+    var parts = []
+    var map = d.by_agent || {}
+    Object.keys(map).sort().forEach(function(agent) {
+      var secs = Math.max(0, Number(map[agent]) || 0)
+      if (secs > 0) parts.push({ agent: agent, seconds: secs, color: agentColor(agent) })
+    })
+    var total = Math.max(0, Number(d.active_seconds) || 0)
+    if (total > max) max = total
+    return { day: String(d.day || ""), total: total, parts: parts }
+  })
+  return { bars: bars, max: max }
+}
+
+// Sorted, distinct, non-empty values of one field over the works of history days,
+// merged into an existing list (the filter choices grow as more is seen).
+function collect(days, field, known) {
+  var seen = {}
+  var out = []
+  function add(value) {
+    var text = String(value || "").trim()
+    if (text === "" || seen[text.toLowerCase()]) return
+    seen[text.toLowerCase()] = true
+    out.push(text)
+  }
+  ;(known || []).forEach(add)
+  ;(days || []).forEach(function(d) { (d.works || []).forEach(function(w) { add(w[field]) }) })
+  return out.sort(function(a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0 })
+}
+
+// Changes only when works start, finish or vanish (not when a clock runs on), so
+// a snapshot that answers one of our own commands does not trigger a new request.
+function signature(snapshot) {
+  var today = (snapshot && snapshot.today) || {}
+  var ids = function(list) { return (list || []).map(function(w) { return w.id + ":" + w.status }).join(",") }
+  var totals = ((snapshot && snapshot.stats7) || {}).totals || {}
+  return [today.day || "", ids(today.live), ids(today.done), totals.works || 0].join("|")
+}

@@ -97,7 +97,7 @@ class PathsAndModesTest(StoreTestCase):
         conn = sqlite3.connect(s.db_path)
         try:
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"works", "notes", "meta"} <= tables)
         finally:
@@ -219,7 +219,7 @@ class MigrationTest(StoreTestCase):
         sqlite3.connect(db).close()
         os.chmod(db, 0o600)
         s = self.open(d)
-        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], 2)
         s.start("Works after migration")
 
     def test_migration_hook_runs_additive_steps_in_order(self):
@@ -227,20 +227,20 @@ class MigrationTest(StoreTestCase):
         self.open(d).close()
         seen = []
 
-        def to_2(conn):
-            seen.append(2)
+        def to_3(conn):
+            seen.append(3)
             conn.execute("ALTER TABLE works ADD COLUMN extra TEXT")
 
-        with mock.patch.dict(store.MIGRATIONS, {2: to_2}):
+        with mock.patch.dict(store.MIGRATIONS, {3: to_3}):
             conn = sqlite3.connect(os.path.join(d, "ai-monitor.sqlite3"), isolation_level=None)
             try:
-                store._migrate(conn, target=2)
-                store._migrate(conn, target=2)  # second run is a no-op
-                self.assertEqual(seen, [2])
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+                store._migrate(conn, target=3)
+                store._migrate(conn, target=3)  # second run is a no-op
+                self.assertEqual(seen, [3])
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
             finally:
                 conn.close()
-        # Code for version 1 keeps working on the newer, additive schema.
+        # Code for version 2 keeps working on the newer, additive schema.
         s = self.open(d)
         self.assertEqual(s.start("Still fine")["title"], "Still fine")
 
@@ -870,6 +870,137 @@ class PruneTest(StoreTestCase):
 
 
 # --------------------------------------------------------------------------
+
+class ClearAllTest(StoreTestCase):
+    def test_clear_all_deletes_finished_works_and_keeps_open_ones(self):
+        s = self.open()
+        done1 = s.log("Done one", "secret-free summary")
+        done2 = s.start("Done two")
+        s.finish(done2["id"], summary="finished")
+        open_work = s.start("Still running")
+        paused = s.start("Paused one")
+        s.update(paused["id"], status="paused")
+        self.assertEqual(s.clear_all(), 2)
+        titles = sorted(r[0] for r in s._conn.execute("SELECT title FROM works"))
+        self.assertEqual(titles, ["Paused one", "Still running"])
+        for work in (done1, done2):
+            self.assertIsNone(s.get(work["id"]))
+            notes = s._conn.execute("SELECT COUNT(*) FROM notes WHERE work_id=?",
+                                    (work["id"],)).fetchone()[0]
+            self.assertEqual(notes, 0)  # cascade
+        self.assertEqual(s.get(open_work["id"])["status"], "active")
+        # Nothing left to delete; the open works still work normally.
+        self.assertEqual(s.clear_all(), 0)
+        s.finish(open_work["id"], summary="done later")
+        self.assertEqual(s.clear_all(), 1)
+
+    def test_clear_all_leaves_no_text_in_the_database_file(self):
+        s = self.open()
+        s.log("Unforgettable title 7f3a", "Unforgettable summary 7f3a")
+        s.clear_all()
+        s.close()
+        with open(s.db_path, "rb") as fh:
+            data = fh.read()
+        wal = s.db_path + "-wal"
+        if os.path.exists(wal):
+            with open(wal, "rb") as fh:
+                data += fh.read()
+        self.assertNotIn(b"Unforgettable", data)
+
+    def test_clear_all_on_closed_store(self):
+        s = self.open()
+        s.close()
+        with self.assertRaises(StoreError):
+            s.clear_all()
+
+
+class BillingTest(StoreTestCase):
+    def billing(self, entries):
+        self.write_config(json.dumps({"billing": entries}))
+
+    def test_alias_table(self):
+        cases = {
+            "claude-code": "claude", "Claude Code": "claude", "antigravity-client": "agy",
+            "antigravity": "agy", "agy": "agy", "Antigravity (agy)": "agy",
+            "gemini-cli-mcp-client": "gemini", "Gemini CLI": "gemini", "opencode": "opencode",
+            "OpenCode": "opencode", "copilot": "copilot", "GitHub Copilot CLI": "copilot",
+            "LM Studio": "lmstudio", "lmstudio": "lmstudio", "lms": "lmstudio",
+            "codex-mcp-client": "codex", "codex": "codex", "Codex": "codex", "goose": "goose",
+            "": None, "   ": None, None: None, 42: None, "zed": None, "agyle": None, "helms": None,
+        }
+        for name, key in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(store.agent_key(name), key)
+
+    def test_start_and_log_copy_the_current_setting(self):
+        self.billing({"claude": {"type": "subscription", "plan": "Claude Max"},
+                      "codex": {"type": "per_use", "plan": "ignored for per_use"},
+                      "goose": {"type": "bogus"}})
+        s = self.open()
+        w = s.start("Plan the holiday trip", agent="claude-code")
+        self.assertEqual((w["billing"], w["billing_plan"]), ("subscription", "Claude Max"))
+        l = s.log("Research e-bikes", "Compared three models.", agent="codex-mcp-client")
+        self.assertEqual((l["billing"], l["billing_plan"]), ("per_use", None))
+        for agent in ("goose", "zed", None):
+            with self.subTest(agent=agent):
+                x = s.start("Other", agent=agent)
+                self.assertEqual((x["billing"], x["billing_plan"]), (None, None))
+        # A later change of the setting does not rewrite history.
+        self.billing({"claude": {"type": "per_use"}})
+        self.assertEqual(s.get(w["id"])["billing"], "subscription")
+        self.assertEqual(s.start("Write the newsletter", agent="Claude Code")["billing"], "per_use")
+
+    def test_plan_is_sanitized_and_capped(self):
+        self.billing({"claude": {"type": "subscription", "plan": "<b>Max</b>\x07" + "x" * 80}})
+        w = self.open().start("T", agent="claude")
+        self.assertLessEqual(len(w["billing_plan"]), store.BILLING_PLAN_CAP)
+        self.assertNotIn("\x07", w["billing_plan"])
+
+    def test_unusable_config_gives_no_billing(self):
+        self.write_config("{broken")
+        self.assertEqual(self.open().start("T", agent="claude")["billing"], None)
+
+    def test_migration_v1_to_v2_keeps_works(self):
+        d = os.path.join(self.tmp.name, "v1")
+        os.makedirs(d, mode=0o700)
+        db = os.path.join(d, "ai-monitor.sqlite3")
+        conn = sqlite3.connect(db, isolation_level=None)
+        store._migrate_to_1(conn)
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute("INSERT INTO works (id, title, status, started_at, updated_at, ended_at, "
+                     "active_seconds, agent, outcome) VALUES ('w-1', 'Old work', 'done', "
+                     "'2026-11-29T10:00:00Z', '2026-11-29T10:05:00Z', '2026-11-29T10:05:00Z', 300, "
+                     "'claude-code', 'done')")
+        conn.close()
+        os.chmod(db, 0o600)
+        s = self.open(d)
+        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        old = s.get("w-1")
+        self.assertEqual(old["title"], "Old work")
+        self.assertIsNone(old["billing"])
+        self.billing({"claude": {"type": "local"}})
+        self.assertEqual(s.start("New", agent="claude")["billing"], "local")
+
+    def test_report_by_billing(self):
+        self.billing({"claude": {"type": "subscription", "plan": "Claude Pro"},
+                      "codex": {"type": "per_use"}})
+        s = self.open()
+        s.log("A", "x", agent="claude-code", duration_minutes=60)
+        s.log("B", "x", agent="claude-code", duration_minutes=30)
+        s.log("C", "x", agent="codex", duration_minutes=10, cost_usd=1.25)
+        s.log("D", "x", agent="codex", duration_minutes=5, cost_usd=2.15)
+        s.log("E", "x", agent="zed", duration_minutes=1)
+        rep = s.report(days=7)
+        by = {b["key"]: b for b in rep["by_billing"]}
+        self.assertEqual(set(by), {"subscription", "per_use", "unset"})
+        self.assertEqual((by["subscription"]["works"], by["subscription"]["active_seconds"]), (2, 5400))
+        self.assertIsNone(by["subscription"]["cost_usd"])
+        self.assertEqual(by["per_use"]["works"], 2)
+        self.assertAlmostEqual(by["per_use"]["cost_usd"], 3.40)
+        self.assertEqual(by["unset"]["active_seconds"], 60)
+        self.assertEqual(rep["by_billing"][0]["key"], "subscription")  # most time first
+        self.assertEqual(rep["items"][0]["billing"] in ("subscription", "per_use", None), True)
+
 
 class ConcurrencyTest(StoreTestCase):
     def test_two_stores_writing_at_once_lose_nothing(self):

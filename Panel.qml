@@ -1,0 +1,2302 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "I18n.js" as I18n
+import "corners.js" as Corners
+import "Model.js" as Model
+
+// AI Monitor panel. Pages: Map (connect agents by dragging them onto the hub),
+// Today, History and Stats; the gear opens Settings, ⓘ opens Help.
+// The only data source is scripts/monitor.py, owned by BarWidget.qml: snapshots
+// arrive in `snapshot`, command results in handleResult(); commands go out through
+// hostWidget.send() as JSON on the helper's stdin. Every Text is plain text.
+Panel {
+  id: root
+  moduleName: "ubruckhaus.ai-monitor"
+  manageIpc: false
+
+  property var anchorItem: null
+  property var hostWidget: null
+  readonly property var barIdentity: hostWidget || root
+  property var snapshot: ({})          // pushed by BarWidget
+  property real snapshotAt: Date.now() // when it arrived
+  property var settingsInfo: ({ retention_days: 365, problem: "" })
+
+  readonly property color fg: Commons.Color.popups.text
+  readonly property color dim: Qt.darker(fg, 1.45)
+  readonly property color green: hostWidget ? hostWidget.green : "#66c98b"
+  readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
+  readonly property string cornersSetting: hostWidget ? hostWidget.cornersSetting : "windows"
+  readonly property var corners: Corners.sizes(cornersSetting, Style.cornerRadius)
+  readonly property real settingsLabelWidth: Style.space(130)
+
+  readonly property string lang: hostWidget ? hostWidget.lang : "en"
+  readonly property string languageSetting: hostWidget ? hostWidget.languageSetting : "auto"
+  readonly property string systemLang: hostWidget ? hostWidget.systemLang : "en"
+  function t(key, args) { return I18n.tr(lang, key, args) }
+  function tn(key, n, args) { return I18n.trn(lang, key, n, args) }
+  function glyph(code) { return String.fromCodePoint(code) }
+
+  // ------------------------------------------------------------------ data from the snapshot
+  readonly property var agents: (root.snapshot.agents || []).filter(function(a) { return a && a.id })
+  readonly property var liveWorks: (root.snapshot.today && root.snapshot.today.live) || []
+  readonly property var doneToday: (root.snapshot.today && root.snapshot.today.done) || []
+  readonly property var activeWorks: root.liveWorks.filter(function(w) { return w.status === "active" })
+  readonly property var stats7: root.snapshot.stats7 || ({ totals: {}, by_agent: [], by_topic: [], daily: [] })
+  readonly property int connectedCount: root.agents.filter(function(a) { return a.connected }).length
+  readonly property int foundCount: root.agents.filter(function(a) { return a.installed }).length
+  property real nowMs: Date.now()
+
+  // ------------------------------------------------------------------ pages
+  property string page: "map"
+  property bool settingsOpen: false
+  property bool helpOpen: false
+  property bool confirmClear: false
+  property string selectedAgent: ""
+  property bool guideOpen: false
+
+  function open() { root.nowMs = Date.now(); root.controller.show() }
+  function close() {
+    root.controller.hide()
+    root.settingsOpen = false
+    root.helpOpen = false
+    root.confirmClear = false
+    root.selectedAgent = ""
+    root.guideOpen = false
+  }
+  function toggle() { if (root.opened) root.close(); else root.open() }
+  function setPage(name) {
+    root.page = name
+    root.confirmClear = false
+    root.refreshPageData()
+  }
+  // Esc and Backspace step back one level: help / settings, an open agent card,
+  // then (Esc only) the panel itself.
+  function goBack(closeAtEnd) {
+    if (root.helpOpen) { root.helpOpen = false; return }
+    if (root.settingsOpen) { root.settingsOpen = false; root.confirmClear = false; return }
+    if (root.page === "map" && root.selectedAgent !== "") { root.selectedAgent = ""; root.guideOpen = false; return }
+    if (closeAtEnd) root.close()
+  }
+  onOpenedChanged: if (root.opened) root.refreshPageData()
+
+  // History and Stats are asked for when their page shows and when works start,
+  // finish or vanish (not on every snapshot: each command answer brings one).
+  property string lastSignature: ""
+  onSnapshotChanged: {
+    var sig = Model.signature(root.snapshot)
+    if (sig === root.lastSignature) return
+    root.lastSignature = sig
+    if (root.opened) root.refreshPageData()
+  }
+  function refreshPageData() {
+    if (root.page === "history") root.requestHistory()
+    else if (root.page === "stats" && root.statsPeriod !== "7d") root.requestStats()
+  }
+
+  // ------------------------------------------------------------------ commands and results
+  property var pending: ({})
+  property string busyAgent: ""
+  function send(payload, meta) {
+    var id = root.hostWidget ? root.hostWidget.send(payload) : ""
+    if (id !== "" && meta) root.pending[id] = meta
+    return id
+  }
+  Connections {
+    target: root.hostWidget
+    ignoreUnknownSignals: true
+    function onHelperReset() {
+      root.pending = ({})
+      root.busyAgent = ""
+      root.historyLoading = false
+      root.statsLoading = false
+    }
+  }
+
+  function agentById(id) {
+    for (var i = 0; i < root.agents.length; i++) if (root.agents[i].id === id) return root.agents[i]
+    return null
+  }
+  function labelOf(id) { var a = root.agentById(id); return a ? a.label : id }
+
+  // Map messages: the last change and its Undo.
+  property string mapMessage: ""
+  property bool mapMessageUrgent: false
+  property string mapWarning: ""
+  property bool undoAvailable: false
+  property var guides: ({})
+  property string billingMessage: ""
+  property bool billingUrgent: false
+  Timer { id: billingTimer; interval: 2500; onTriggered: root.billingMessage = "" }
+
+  function handleResult(res) {
+    var meta = root.pending[res.id] || null
+    if (meta) delete root.pending[res.id]
+    var cmd = res.cmd || (meta ? meta.cmd : "")
+    if (cmd === "connect" || cmd === "disconnect" || cmd === "undo") {
+      root.busyAgent = ""
+      root.mapWarning = res.warning || ""
+      var label = res.agent && res.agent.label ? res.agent.label : (meta ? root.labelOf(meta.agent) : "")
+      if (res.ok) {
+        root.mapMessageUrgent = false
+        if (cmd === "connect") root.mapMessage = root.t("msgConnected", [label])
+        else if (cmd === "disconnect") root.mapMessage = root.t("msgDisconnected", [label])
+        else root.mapMessage = root.t("msgUndone", [label])
+        root.undoAvailable = cmd !== "undo"
+      } else if (cmd === "undo" && /nothing to undo/i.test(res.message || "")) {
+        root.mapMessageUrgent = false
+        root.mapMessage = root.t("msgNothingToUndo")
+        root.undoAvailable = false
+      } else {
+        root.mapMessageUrgent = true
+        root.mapMessage = root.t("msgNotPossible", [res.message || ""])
+      }
+      return
+    }
+    if (cmd === "guide") {
+      if (res.ok && meta && res.guide) {
+        var next = Object.assign({}, root.guides)
+        next[meta.agent] = res.guide
+        root.guides = next
+      }
+      return
+    }
+    if (cmd === "history") {
+      if (res.id !== root.historyReq) return
+      root.historyLoading = false
+      if (!res.ok) { root.historyError = res.message || ""; return }
+      root.historyError = ""
+      root.historyData = res.days || []
+      root.historyTruncated = res.truncated === true
+      root.knownTopics = Model.collect(root.historyData, "topic", root.knownTopics)
+      root.knownAgents = Model.collect(root.historyData, "agent", root.knownAgents)
+      return
+    }
+    if (cmd === "stats") {
+      if (res.id !== root.statsReq) return
+      root.statsLoading = false
+      if (res.ok && res.stats) root.statsData = res.stats
+      return
+    }
+    if (cmd === "export") {
+      root.exportUrgent = !res.ok
+      root.exportMessage = res.ok ? root.t("savedTo", [res.path || ""]) : root.t("saveFailed", [res.message || ""])
+      return
+    }
+    if (cmd === "settings") {
+      if (!meta) return  // the widget's own read at start
+      root.settingsUrgent = !res.ok
+      root.settingsMessage = !res.ok ? res.message || ""
+        : (res.pruned > 0 ? root.tn("prunedN", res.pruned) : root.t("settingsSaved"))
+      return
+    }
+    if (cmd === "billing") {
+      root.billingMessage = res.ok ? root.t("billSaved") : (res.message || "")
+      root.billingUrgent = !res.ok
+      billingTimer.restart()
+      return
+    }
+    if (cmd === "clear_all") {
+      root.settingsUrgent = !res.ok
+      root.settingsMessage = res.ok ? root.tn("clearedN", res.deleted || 0) : (res.message || "")
+      if (res.ok) { root.historyData = []; root.statsData = null; root.refreshPageData() }
+      return
+    }
+  }
+
+  // ------------------------------------------------------------------ map actions
+  function selectAgent(id) {
+    root.selectedAgent = root.selectedAgent === id ? "" : id
+    root.guideOpen = false
+    var a = root.agentById(id)
+    if (a && a.mode === "manual" && root.selectedAgent !== "") root.requestGuide(id)
+  }
+  function requestGuide(id) {
+    if (root.guides[id]) return
+    root.send({ cmd: "guide", agent: id }, { cmd: "guide", agent: id })
+  }
+  function explainAgent(id) {
+    root.guideOpen = !root.guideOpen
+    if (root.guideOpen) root.requestGuide(id)
+  }
+  function connectAgent(a) {
+    if (!a || root.busyAgent !== "") return
+    root.mapWarning = ""
+    if (!a.installed) {
+      root.selectedAgent = a.id
+      root.mapMessageUrgent = true
+      root.mapMessage = root.t("msgNotFound", [a.label])
+      return
+    }
+    if (a.mode === "manual") {
+      root.selectedAgent = a.id
+      root.requestGuide(a.id)
+      root.mapMessageUrgent = false
+      root.mapMessage = root.t("msgManual", [a.label])
+      return
+    }
+    if (a.problem) {
+      root.selectedAgent = a.id
+      root.mapMessageUrgent = true
+      root.mapMessage = root.t("msgNotPossible", [a.problem])
+      return
+    }
+    if (root.send({ cmd: "connect", agent: a.id }, { cmd: "connect", agent: a.id }) !== "") root.busyAgent = a.id
+  }
+  function disconnectAgent(a) {
+    if (!a || root.busyAgent !== "") return
+    root.mapWarning = ""
+    if (a.mode === "manual") {
+      root.selectedAgent = a.id
+      root.requestGuide(a.id)
+      root.mapMessageUrgent = false
+      root.mapMessage = root.t("msgManualOff", [a.label])
+      return
+    }
+    if (root.send({ cmd: "disconnect", agent: a.id }, { cmd: "disconnect", agent: a.id }) !== "") root.busyAgent = a.id
+  }
+  function undo() {
+    if (root.busyAgent !== "") return
+    if (root.send({ cmd: "undo" }, { cmd: "undo", agent: "" }) !== "") root.busyAgent = "*"
+  }
+  function statusText(a) {
+    if (!a) return ""
+    if (!a.installed) return root.t("stNotFound")
+    if (a.connected) return root.t("stConnected")
+    if (a.problem) return root.t("stProblem")
+    if (a.mode === "manual") return root.t("stManual")
+    return root.t("stNotConnected")
+  }
+  function agentTip(a, works) {
+    var lines = [a.label + " · " + root.statusText(a)]
+    works.forEach(function(w) { lines.push(root.t("tipWorkingOn", [w.title || root.t("untitled")])) })
+    if (works.length === 0) lines.push(a.connected ? root.t("tipDragAway") : root.t("tipDragOn"))
+    return lines.join("\n")
+  }
+
+  // ------------------------------------------------------------------ formatting
+  function durationText(seconds) {
+    var s = Math.max(0, Number(seconds) || 0)
+    if (s > 0 && s < 60) return root.t("durUnder1")
+    var p = Model.hm(s)
+    return p.h > 0 ? root.t("durHM", [p.h, p.mm]) : root.t("durM", [p.m])
+  }
+  function timeText(iso) {
+    var d = iso ? new Date(String(iso)) : null
+    return d && !isNaN(d.getTime()) ? Qt.formatTime(d, "HH:mm") : ""
+  }
+  function spanText(work) {
+    var a = root.timeText(work.started_at)
+    var b = work.ended_at ? root.timeText(work.ended_at) : ""
+    return b !== "" && b !== a ? a + "–" + b : a
+  }
+  function dayDate(day) {
+    var p = String(day || "").split("-")
+    return p.length === 3 ? new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2])) : null
+  }
+  function dayTitle(day) {
+    var d = root.dayDate(day)
+    if (!d) return String(day || "")
+    var today = new Date(root.nowMs)
+    var yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1)
+    if (Model.localDay(d) === Model.localDay(today)) return root.t("today")
+    if (Model.localDay(d) === Model.localDay(yesterday)) return root.t("yesterday")
+    return d.toLocaleDateString(Qt.locale(root.lang), "dddd, d MMMM yyyy")
+  }
+  function weekday(day) {
+    var d = root.dayDate(day)
+    return d ? d.toLocaleDateString(Qt.locale(root.lang), "ddd") : ""
+  }
+  function outcomeText(outcome) {
+    if (outcome === "partial") return root.t("outPartial")
+    if (outcome === "cancelled") return root.t("outCancelled")
+    if (outcome === "auto_closed") return root.t("outAutoClosed")
+    return ""
+  }
+  function tokensText(work) {
+    var parts = []
+    if (work.input_tokens !== null && work.input_tokens !== undefined) parts.push(root.t("tokensIn", [work.input_tokens]))
+    if (work.output_tokens !== null && work.output_tokens !== undefined) parts.push(root.t("tokensOut", [work.output_tokens]))
+    if (work.cost_usd !== null && work.cost_usd !== undefined) parts.push(root.t("costUsd", [Number(work.cost_usd).toFixed(2)]))
+    return parts.join(" · ")
+  }
+  // ------------------------------------------------------------------ payment type
+  // How the user pays for an agent (config.json "billing", written by monitor.py);
+  // each new work copies it, so the history keeps what was true at the time.
+  readonly property var billingKinds: ["unset", "subscription", "per_use", "local", "free"]
+  readonly property var billingPlans: ["", "Claude Pro", "Claude Max", "ChatGPT Plus", "ChatGPT Pro",
+                                       "GitHub Copilot", "Google AI Pro", "Gemini", "Other"]
+  function billingName(kind) {
+    return { subscription: root.t("billSub"), per_use: root.t("billPerUse"), local: root.t("billLocal"),
+             free: root.t("billFree") }[kind] || root.t("billUnset")
+  }
+  function badgeName(kind) {
+    return { subscription: root.t("badgeSub"), per_use: root.t("badgePerUse"), local: root.t("badgeLocal"),
+             free: root.t("badgeFree") }[kind] || ""
+  }
+  function planName(plan) { return plan === "Other" ? root.t("planOther") : (plan === "" ? root.t("planNone") : plan) }
+  function setBilling(agentId, kind, plan) {
+    root.send({ cmd: "billing", agent: agentId, type: kind === "unset" ? null : kind,
+                plan: kind === "subscription" && plan ? plan : null }, { cmd: "billing", agent: agentId })
+  }
+  function billingLine(entry) {
+    var time = root.durationText(entry.active_seconds)
+    if (entry.key === "subscription") return root.t("billLineSub", [time])
+    if (entry.key === "per_use") return entry.cost_usd !== null && entry.cost_usd !== undefined
+      ? root.t("billLinePerUseCost", [time, Number(entry.cost_usd).toFixed(2)]) : root.t("billLinePerUse", [time])
+    if (entry.key === "local") return root.t("billLineLocal", [time])
+    if (entry.key === "free") return root.t("billLineFree", [time])
+    return root.t("billLineUnset", [time])
+  }
+
+  property var expanded: ({})
+  function toggleExpanded(id) {
+    var next = Object.assign({}, root.expanded)
+    next[id] = !next[id]
+    root.expanded = next
+  }
+
+  // Running clocks on the Today page: one tick a second, only while they show.
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.opened && !root.settingsOpen && !root.helpOpen && root.page === "today" && root.activeWorks.length > 0
+    onTriggered: root.nowMs = Date.now()
+  }
+
+  // ------------------------------------------------------------------ history
+  property int historyDays: 30
+  property string historyTopic: ""
+  property string historyAgent: ""
+  property var historyData: []
+  property bool historyLoading: false
+  property bool historyTruncated: false
+  property string historyError: ""
+  property string historyReq: ""
+  property var knownTopics: []
+  property var knownAgents: []
+  property string exportMessage: ""
+  property bool exportUrgent: false
+  property bool historyCopied: false
+  Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.copiedKey = "" } }
+
+  function requestHistory() {
+    root.historyReq = root.send({ cmd: "history", days: root.historyDays,
+                                  topic: root.historyTopic === "" ? null : root.historyTopic,
+                                  agent: root.historyAgent === "" ? null : root.historyAgent })
+    root.historyLoading = root.historyReq !== ""
+  }
+  function historyAsText() {
+    var lines = [root.t("copyHeader", [root.historyDays])]
+    if (root.historyTopic !== "") lines.push(root.t("copyTopic", [root.historyTopic]))
+    if (root.historyAgent !== "") lines.push(root.t("copyAgent", [root.historyAgent]))
+    root.historyData.forEach(function(d) {
+      lines.push("")
+      lines.push(root.dayTitle(d.day))
+      ;(d.works || []).forEach(function(w) {
+        lines.push("- " + root.spanText(w) + "  " + (w.title || root.t("untitled"))
+          + " (" + [w.agent || root.t("unknownAgent"), w.topic || "", root.durationText(w.active_seconds)]
+            .filter(function(x) { return x !== "" }).join(", ") + ")")
+        if (w.summary) lines.push("  " + String(w.summary).replace(/\n+/g, " "))
+        ;(w.highlights || []).forEach(function(h) { lines.push("  • " + h) })
+      })
+    })
+    return lines.join("\n") + "\n"
+  }
+  function copyHistory() {
+    if (root.copyText(root.historyAsText())) { root.historyCopied = true; copiedTimer.restart() }
+  }
+  function saveHistory() {
+    root.exportMessage = root.t("saving")
+    root.exportUrgent = false
+    if (root.send({ cmd: "export", days: root.historyDays, fmt: "markdown" }, { cmd: "export" }) === "")
+      root.exportMessage = ""
+  }
+
+  // ------------------------------------------------------------------ stats
+  property string statsPeriod: "7d"
+  property var statsData: null
+  property bool statsLoading: false
+  property string statsReq: ""
+  readonly property var statsView: root.statsPeriod === "7d" ? root.stats7 : (root.statsData || ({ totals: {}, by_agent: [], by_topic: [], daily: [] }))
+  function requestStats() {
+    root.statsReq = root.send({ cmd: "stats", period: root.statsPeriod })
+    root.statsLoading = root.statsReq !== ""
+  }
+  function setPeriod(p) {
+    if (root.statsPeriod === p) return
+    root.statsData = null
+    root.statsPeriod = p
+    if (p !== "7d") root.requestStats()
+  }
+
+  // ------------------------------------------------------------------ settings
+  property string settingsMessage: ""
+  property bool settingsUrgent: false
+  readonly property string retentionValue: root.settingsInfo.retention_days === null ? "forever" : String(root.settingsInfo.retention_days)
+  function setRetention(value) {
+    root.settingsMessage = ""
+    var days = value === "forever" ? null : Number(value)
+    root.send({ cmd: "settings", retention_days: days }, { cmd: "settings" })
+  }
+  function clearHistory() {
+    if (!root.confirmClear) { root.confirmClear = true; root.settingsMessage = ""; return }
+    root.confirmClear = false
+    root.send({ cmd: "clear_all", confirm: true }, { cmd: "clear_all" })
+  }
+  readonly property string dataFolder: {
+    var home = Quickshell.env("HOME") || ""
+    var base = Quickshell.env("XDG_DATA_HOME") || (home + "/.local/share")
+    var path = base + "/ai-monitor"
+    return home !== "" && path.indexOf(home + "/") === 0 ? "~" + path.slice(home.length) : path
+  }
+
+  // ------------------------------------------------------------------ clipboard
+  // All clipboard writes go to `wl-copy` through stdin, never as an argument: wl-copy
+  // stays alive as the clipboard owner and its command line is readable by other local
+  // accounts in /proc/<pid>/cmdline. Closing stdin (stdinEnabled = false) ends the text.
+  property string copiedKey: ""
+  property string clipboardQueue: ""
+  property bool clipboardQueued: false
+  Process {
+    id: clipboardWriter
+    command: ["wl-copy"]
+    stdinEnabled: true
+    property string text: ""
+    onStarted: {
+      clipboardWriter.write(clipboardWriter.text)
+      clipboardWriter.text = ""
+      clipboardWriter.stdinEnabled = false
+    }
+    onExited: {
+      clipboardWriter.stdinEnabled = true
+      if (root.clipboardQueued) {
+        root.clipboardQueued = false
+        var next = root.clipboardQueue
+        root.clipboardQueue = ""
+        root.copyText(next)
+      }
+    }
+  }
+  function copyText(text) {
+    var value = String(text || "").slice(0, 262144)
+    if (value === "") return false
+    if (clipboardWriter.running) {
+      root.clipboardQueue = value
+      root.clipboardQueued = true
+      return true
+    }
+    clipboardWriter.text = value
+    clipboardWriter.stdinEnabled = true
+    clipboardWriter.running = true
+    return true
+  }
+  function copySnippet(key, text) {
+    if (root.copyText(text)) { root.copiedKey = key; copiedTimer.restart() }
+  }
+
+  // ------------------------------------------------------------------ small parts
+  component Caption: Text {
+    textFormat: Text.PlainText
+    color: root.dim
+    font.family: root.font
+    font.pixelSize: Style.font.caption
+    wrapMode: Text.WordWrap
+  }
+  component Body: Text {
+    textFormat: Text.PlainText
+    color: root.fg
+    font.family: root.font
+    font.pixelSize: Style.font.bodySmall
+    wrapMode: Text.WordWrap
+  }
+
+  component PageTab: Item {
+    id: tab
+    property string label: ""
+    property int icon: 0
+    property bool active: false
+    signal activated()
+    implicitWidth: tabText.implicitWidth + Style.space(10)
+    implicitHeight: tabText.implicitHeight + Style.space(10)
+    Text {
+      id: tabText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: (tab.icon ? root.glyph(tab.icon) + " " : "") + tab.label
+      color: tab.active ? Commons.Color.accent : (tabMouse.containsMouse ? root.fg : root.dim)
+      font.family: root.font
+      font.pixelSize: Style.font.bodySmall
+      font.bold: tab.active
+    }
+    Rectangle {
+      anchors.bottom: parent.bottom
+      anchors.horizontalCenter: parent.horizontalCenter
+      width: parent.width - Style.space(6)
+      height: Style.space(2)
+      radius: Math.min(root.corners.small, 1)
+      color: Commons.Color.accent
+      visible: tab.active
+    }
+    MouseArea {
+      id: tabMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: tab.activated()
+    }
+  }
+
+  // Back button + page title (settings and help).
+  component SubHeader: Column {
+    id: sub
+    property string title: ""
+    signal back()
+    width: parent ? parent.width : 300
+    spacing: Style.space(12)
+    PanelSeparator { width: parent.width; foreground: root.fg }
+    Row {
+      spacing: Style.space(12)
+      Button {
+        anchors.verticalCenter: parent.verticalCenter
+        text: root.t("back") + " · ⌫"
+        iconText: "\u{F004D}"
+        bordered: true
+        radius: root.corners.control
+        foreground: root.fg
+        fontFamily: root.font
+        tooltipText: root.t("backTip")
+        onClicked: sub.back()
+      }
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: sub.title.toUpperCase()
+        color: root.fg
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        font.letterSpacing: 1
+      }
+    }
+    PanelSeparator { width: parent.width; foreground: root.fg }
+  }
+
+  // A bar with a label left, a value right and a coloured fill (Stats page).
+  component Meter: Item {
+    id: meter
+    property string label: ""
+    property string value: ""
+    property real fraction: 0
+    property color fill: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.45)
+    width: parent ? parent.width : 200
+    height: meterLabel.height + Style.space(10)
+    Text {
+      id: meterLabel
+      textFormat: Text.PlainText
+      width: parent.width - meterValue.implicitWidth - Style.space(10)
+      elide: Text.ElideRight
+      text: meter.label
+      color: root.dim
+      font.family: root.font
+      font.pixelSize: Style.font.caption
+    }
+    Text {
+      id: meterValue
+      textFormat: Text.PlainText
+      anchors.right: parent.right
+      text: meter.value
+      color: root.fg
+      font.family: root.font
+      font.pixelSize: Style.font.caption
+    }
+    Rectangle {
+      anchors.bottom: parent.bottom
+      width: parent.width
+      height: Style.space(5)
+      radius: Math.min(root.corners.small, height / 2)
+      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+      Rectangle {
+        width: parent.width * Math.max(0, Math.min(1, meter.fraction))
+        height: parent.height
+        radius: parent.radius
+        color: meter.fill
+      }
+    }
+  }
+
+  // A small badge with the payment type a work was done under.
+  component BillingBadge: Rectangle {
+    id: badge
+    property string kind: ""
+    property string plan: ""
+    visible: root.badgeName(badge.kind) !== ""
+    width: badgeText.implicitWidth + Style.space(10)
+    height: badgeText.implicitHeight + Style.space(2)
+    radius: Math.min(root.corners.small, height / 2)
+    color: "transparent"
+    border.width: 1
+    border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
+    Text {
+      id: badgeText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: root.badgeName(badge.kind)
+      color: root.dim
+      font.family: root.font
+      font.pixelSize: Style.font.caption * 0.9
+    }
+    MouseArea { id: badgeMouse; anchors.fill: parent; hoverEnabled: true }
+    PanelToolTip {
+      visible: badgeMouse.containsMouse
+      text: root.billingName(badge.kind) + (badge.plan !== "" ? " · " + badge.plan : "") + "\n" + root.t("badgeTip")
+      fontFamily: root.font
+    }
+  }
+
+  // A finished work: title, time, agent and topic, summary; a click shows all of
+  // the summary, the highlights and the token counts.
+  component WorkCard: Rectangle {
+    id: card
+    property var work: ({})
+    property bool compact: false
+    readonly property bool open: root.expanded[card.work.id] === true
+    readonly property var highlights: card.work.highlights || []
+    readonly property string extra: root.tokensText(card.work)
+    width: parent ? parent.width : 300
+    height: cardColumn.implicitHeight + Style.space(12)
+    radius: root.corners.radius
+    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, cardMouse.containsMouse ? 0.07 : 0.035)
+    border.width: 1
+    border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+
+    MouseArea {
+      id: cardMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.toggleExpanded(card.work.id)
+    }
+    Column {
+      id: cardColumn
+      x: Style.space(10)
+      y: Style.space(6)
+      width: parent.width - Style.space(20)
+      spacing: Style.space(2)
+      Item {
+        width: parent.width
+        height: cardTitle.implicitHeight
+        Text {
+          id: cardTitle
+          width: parent.width - cardTime.implicitWidth - Style.space(8)
+          textFormat: Text.PlainText
+          text: card.work.title || root.t("untitled")
+          elide: Text.ElideRight
+          color: root.fg
+          font.family: root.font
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+        }
+        Text {
+          id: cardTime
+          anchors.right: parent.right
+          anchors.baseline: cardTitle.baseline
+          textFormat: Text.PlainText
+          text: root.spanText(card.work)
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.caption
+        }
+      }
+      Item {
+        width: parent.width
+        height: cardMeta.implicitHeight
+        Text {
+          id: cardMeta
+          width: parent.width - (cardBadge.visible ? cardBadge.width + Style.space(6) : 0)
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          text: "● " + [card.work.agent || root.t("unknownAgent"), card.work.topic || "",
+                            root.durationText(card.work.active_seconds), root.outcomeText(card.work.outcome)]
+            .filter(function(x) { return x !== "" }).join(" · ")
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.caption
+          // The dot in the agent's colour (also used on the timeline and in Stats).
+          Text {
+            textFormat: Text.PlainText
+            text: "●"
+            color: Model.agentColor(card.work.agent)
+            font.family: root.font
+            font.pixelSize: Style.font.caption
+          }
+        }
+        BillingBadge {
+          id: cardBadge
+          anchors.right: parent.right
+          anchors.verticalCenter: cardMeta.verticalCenter
+          kind: card.work.billing || ""
+          plan: card.work.billing_plan || ""
+        }
+      }
+      Text {
+        visible: !!card.work.summary
+        width: parent.width
+        textFormat: Text.PlainText
+        text: card.work.summary || ""
+        wrapMode: Text.WordWrap
+        maximumLineCount: card.open ? 60 : (card.compact ? 1 : 3)
+        elide: Text.ElideRight
+        color: root.fg
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+      }
+      Repeater {
+        model: card.open ? card.highlights : []
+        Text {
+          required property var modelData
+          width: cardColumn.width
+          leftPadding: Style.space(8)
+          textFormat: Text.PlainText
+          text: "• " + modelData
+          wrapMode: Text.WordWrap
+          color: root.fg
+          font.family: root.font
+          font.pixelSize: Style.font.caption
+        }
+      }
+      Text {
+        visible: card.open && card.extra !== ""
+        width: parent.width
+        textFormat: Text.PlainText
+        text: card.extra
+        color: root.dim
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+      }
+      Text {
+        visible: !card.open && (card.highlights.length > 0 || card.extra !== "" || (card.compact && !!card.work.summary))
+        textFormat: Text.PlainText
+        text: "▸ " + root.t("moreDetails")
+        color: cardMouse.containsMouse ? Commons.Color.accent : root.dim
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+      }
+    }
+  }
+
+  // A box with copyable text (guide snippets), shown exactly as it will be pasted.
+  component CodeBox: Column {
+    id: box
+    property string title: ""
+    property string code: ""
+    property string copyKey: ""
+    width: parent ? parent.width : 300
+    spacing: Style.space(4)
+    visible: box.code !== ""
+    Item {
+      width: parent.width
+      height: Math.max(boxTitle.implicitHeight, copyButton.height)
+      Text {
+        id: boxTitle
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: box.title
+        color: root.dim
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
+      Button {
+        id: copyButton
+        anchors.right: parent.right
+        text: root.copiedKey === box.copyKey ? root.t("copied") : root.t("copy")
+        iconText: root.glyph(root.copiedKey === box.copyKey ? 0xF012C : 0xF018F)
+        bordered: true
+        radius: root.corners.control
+        fontSize: Style.font.caption
+        iconSize: Style.font.caption
+        foreground: root.fg
+        fontFamily: root.font
+        tooltipText: root.t("copyTip")
+        onClicked: root.copySnippet(box.copyKey, box.code)
+      }
+    }
+    Rectangle {
+      width: parent.width
+      height: codeText.implicitHeight + Style.space(12)
+      radius: root.corners.small
+      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+      border.width: 1
+      border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+      Text {
+        id: codeText
+        x: Style.space(8)
+        y: Style.space(6)
+        width: parent.width - Style.space(16)
+        textFormat: Text.PlainText
+        text: box.code
+        wrapMode: Text.WrapAnywhere
+        color: root.fg
+        font.family: "monospace"
+        font.pixelSize: Style.font.caption
+      }
+    }
+  }
+
+  // One section of the Help page: a heading and plain paragraphs.
+  component HelpSection: Column {
+    id: help
+    property string title: ""
+    property var lines: []
+    property bool numbered: false
+    width: parent ? parent.width : 300
+    spacing: Style.space(4)
+    Text {
+      width: parent.width
+      textFormat: Text.PlainText
+      text: help.title
+      wrapMode: Text.WordWrap
+      color: Commons.Color.accent
+      font.family: root.font
+      font.pixelSize: Style.font.bodySmall
+      font.bold: true
+    }
+    Repeater {
+      model: help.lines
+      Text {
+        required property var modelData
+        required property int index
+        width: help.width
+        textFormat: Text.PlainText
+        text: (help.numbered ? (index + 1) + ". " : "") + modelData
+        wrapMode: Text.WordWrap
+        leftPadding: help.numbered ? Style.space(4) : 0
+        color: root.fg
+        font.family: root.font
+        font.pixelSize: Style.font.caption
+        lineHeight: 1.15
+      }
+    }
+  }
+
+  // See-through with the window style (Theme Manager → Settings).
+  PopupGlass { inside: keyCatcher; active: panel.open }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: root.anchorItem
+    owner: root.barIdentity
+    bar: root.bar
+    open: root.opened
+    focusTarget: keyCatcher
+    contentWidth: panel.fittedContentWidth(Style.space(450))
+    contentHeight: panel.fittedContentHeight(column.implicitHeight)
+
+    PanelKeyCatcher {
+      id: keyCatcher
+      anchors.fill: parent
+      onCloseRequested: root.goBack(true)
+      onTextKey: function(text) { if (text === "\b") root.goBack(false) }
+      onTabRequested: function(direction) { root.switchPanel(direction) }
+
+      Flickable {
+        id: scroller
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        // A dragged agent must not scroll the page.
+        interactive: contentHeight > height && !mapArea.dragging
+
+        Column {
+          id: column
+          width: scroller.width
+          spacing: Style.space(10)
+
+          PanelHero {
+            foreground: root.fg
+            fontFamily: root.font
+            title: "AI Monitor"
+            meta: root.activeWorks.length > 0
+              ? root.t("heroWorking", [root.activeWorks[0].title || root.t("untitled"), root.activeWorks[0].agent || root.t("unknownAgent")])
+              : root.tn("heroToday", root.doneToday.length)
+            detail: root.activeWorks.length > 0 ? root.tn("heroActiveN", root.activeWorks.length)
+              : (root.connectedCount > 0 ? root.tn("heroConnectedN", root.connectedCount) : root.t("heroNoneConnected"))
+            trailingControl: Component {
+              // As tall as the hero text, with the buttons centred on the title row.
+              Item {
+                visible: !root.settingsOpen && !root.helpOpen
+                implicitWidth: gearButton.x + gearButton.width
+                implicitHeight: heroTitle.implicitHeight + Style.space(2) + heroMeta.implicitHeight
+                Text { id: heroTitle; visible: false; textFormat: Text.PlainText; text: "W"; font.family: root.font; font.pixelSize: Style.font.title; font.bold: true }
+                Text { id: heroBody; visible: false; textFormat: Text.PlainText; text: "W"; font.family: root.font; font.pixelSize: Style.font.body; font.bold: true }
+                Text { id: heroMeta; visible: false; textFormat: Text.PlainText; text: "W"; font.family: root.font; font.pixelSize: Style.font.caption; font.bold: true }
+                Button {
+                  id: helpButton
+                  x: 0
+                  y: gearButton.y
+                  height: gearButton.height
+                  width: height
+                  iconText: "\u{F02FC}"
+                  bordered: true
+                  radius: root.corners.control
+                  iconSize: Style.font.body
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(1)
+                  foreground: root.fg
+                  fontFamily: root.font
+                  tooltipText: root.t("help")
+                  onClicked: root.helpOpen = true
+                }
+                Button {
+                  id: gearButton
+                  x: helpButton.x + helpButton.width + Style.space(6)
+                  y: Math.round((heroTitle.implicitHeight - height) / 2)
+                  height: heroBody.implicitHeight + Style.space(4)
+                  width: height
+                  iconText: "\u{F0493}"
+                  bordered: true
+                  radius: root.corners.control
+                  iconSize: Style.font.body
+                  horizontalPadding: Style.space(4)
+                  verticalPadding: Style.space(1)
+                  foreground: root.fg
+                  fontFamily: root.font
+                  tooltipText: root.t("settings")
+                  onClicked: root.settingsOpen = true
+                }
+              }
+            }
+            iconComponent: Component {
+              Text {
+                textFormat: Text.PlainText
+                text: "\u{F18F9}"
+                color: root.activeWorks.length > 0 ? root.green : root.dim
+                font.family: root.font
+                font.pixelSize: Style.font.display
+              }
+            }
+          }
+
+          // ================================================================ help
+          Column {
+            visible: root.helpOpen
+            width: parent.width
+            spacing: Style.space(14)
+
+            SubHeader { title: root.t("help"); onBack: root.helpOpen = false }
+
+            HelpSection { title: root.t("helpWhatTitle"); lines: [root.t("helpWhat1"), root.t("helpWhat2")] }
+            HelpSection {
+              title: root.t("helpStartTitle")
+              numbered: true
+              lines: [root.t("helpStart1"), root.t("helpStart2"), root.t("helpStart3")]
+            }
+            HelpSection {
+              title: root.t("helpRecordTitle")
+              lines: [root.t("helpRecordYes"), root.t("helpRecordNo"), root.t("helpRecordSecrets"),
+                      root.t("helpRecordWhere", [root.dataFolder]), root.t("helpRecordKeep")]
+            }
+            HelpSection {
+              title: root.t("helpNumbersTitle")
+              lines: [root.t("helpNumbers1"), root.t("helpNumbers2"), root.t("helpNumbers3"), root.t("helpNumbers4")]
+            }
+            HelpSection {
+              title: root.t("helpReadTitle")
+              lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats")]
+            }
+            HelpSection {
+              title: root.t("helpOffTitle")
+              lines: [root.t("helpOff1"), root.t("helpOff2"), root.t("helpOff3")]
+            }
+            HelpSection {
+              title: root.t("helpTroubleTitle")
+              lines: [root.t("helpTrouble1"), root.t("helpTrouble2"), root.t("helpTrouble3"),
+                      root.t("helpTrouble4"), root.t("helpTrouble5")]
+            }
+            HelpSection {
+              title: root.t("helpManualTitle")
+              lines: [root.t("helpManual1"), root.t("helpManual2")]
+            }
+
+            MorePlugins {
+              width: parent.width
+              ownId: "ubruckhaus.ai-monitor"
+              lang: root.lang
+              fg: root.fg
+              dim: root.dim
+              fontFamily: root.font
+              cardRadius: root.corners.radius
+              tileRadius: root.corners.control
+              onOpened: root.close()
+            }
+          }
+
+          // ================================================================ settings
+          Column {
+            visible: root.settingsOpen
+            width: parent.width
+            spacing: Style.space(12)
+
+            SubHeader { title: root.t("settings"); onBack: { root.settingsOpen = false; root.confirmClear = false } }
+
+            Row {
+              spacing: Style.space(10)
+              Text {
+                id: languageLabel
+                anchors.verticalCenter: parent.verticalCenter
+                width: root.settingsLabelWidth
+                textFormat: Text.PlainText
+                text: root.t("language")
+                wrapMode: Text.WordWrap
+                color: root.dim
+                font.family: root.font
+                font.pixelSize: Style.font.caption
+              }
+              CompactDropdown {
+                id: languagePicker
+                anchors.verticalCenter: parent.verticalCenter
+                width: fitWidth
+                fontSize: Style.font.caption
+                rowHeight: languageLabel.implicitHeight + Style.space(6)
+                popupRowHeight: languageLabel.implicitHeight + Style.space(8)
+                controlRadius: root.corners.control
+                popupRadius: root.corners.radius
+                showLabel: false
+                fontFamily: root.font
+                options: [{ value: "auto", label: root.t("systemLanguage", [I18n.languageName(root.systemLang)]) }]
+                  .concat(I18n.LANGUAGES.map(function(l) { return { value: l.code, label: l.name } }))
+                value: root.languageSetting
+                // Picking cuts the value binding inside the dropdown; restore it.
+                onChanged: function(picked) {
+                  if (root.hostWidget) root.hostWidget.setLanguage(picked)
+                  languagePicker.value = Qt.binding(function() { return root.languageSetting })
+                }
+              }
+            }
+
+            // How long finished works are kept (config.json retention_days, written by monitor.py).
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+              Row {
+                spacing: Style.space(10)
+                Text {
+                  id: keepLabel
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.t("keepHistory")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                CompactDropdown {
+                  id: keepPicker
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: fitWidth
+                  fontSize: Style.font.caption
+                  rowHeight: keepLabel.implicitHeight + Style.space(6)
+                  popupRowHeight: keepLabel.implicitHeight + Style.space(8)
+                  controlRadius: root.corners.control
+                  popupRadius: root.corners.radius
+                  showLabel: false
+                  fontFamily: root.font
+                  options: [
+                    { value: "30", label: root.tn("keepDays", 30) },
+                    { value: "90", label: root.tn("keepDays", 90) },
+                    { value: "365", label: root.tn("keepDays", 365) },
+                    { value: "forever", label: root.t("keepForever") }
+                  ]
+                  value: root.retentionValue
+                  onChanged: function(picked) {
+                    root.setRetention(picked)
+                    keepPicker.value = Qt.binding(function() { return root.retentionValue })
+                  }
+                }
+              }
+              Caption {
+                x: root.settingsLabelWidth + Style.space(10)
+                width: parent.width - x
+                text: root.t("keepHint")
+              }
+              Caption {
+                visible: !!root.settingsInfo.problem
+                x: root.settingsLabelWidth + Style.space(10)
+                width: parent.width - x
+                text: root.settingsInfo.problem || ""
+                color: Commons.Color.urgent
+              }
+            }
+
+            // Corners of the cards and controls; "Like windows" is Hyprland's rounding.
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+              Row {
+                spacing: Style.space(10)
+                Text {
+                  id: cornersLabel
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.t("corners")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                CompactDropdown {
+                  id: cornersPicker
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: fitWidth
+                  fontSize: Style.font.caption
+                  rowHeight: cornersLabel.implicitHeight + Style.space(6)
+                  popupRowHeight: cornersLabel.implicitHeight + Style.space(8)
+                  controlRadius: root.corners.control
+                  popupRadius: root.corners.radius
+                  showLabel: false
+                  fontFamily: root.font
+                  options: Corners.options(root.t, Style.cornerRadius)
+                  value: root.cornersSetting
+                  onChanged: function(picked) {
+                    if (root.hostWidget) root.hostWidget.setCorners(picked)
+                    cornersPicker.value = Qt.binding(function() { return root.cornersSetting })
+                  }
+                }
+              }
+              Caption {
+                x: root.settingsLabelWidth + Style.space(10)
+                width: parent.width - x
+                text: root.t("cornersHint")
+              }
+            }
+
+            PanelSeparator { width: parent.width; foreground: root.fg }
+
+            // Clear all history: asks twice in place (the label turns red).
+            Column {
+              width: parent.width
+              spacing: Style.space(6)
+              Row {
+                spacing: Style.space(10)
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.t("history")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                Button {
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.confirmClear ? root.t("clearReally") : root.t("clearAll")
+                  iconText: "\u{F0A7A}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.confirmClear ? Commons.Color.urgent : root.fg
+                  fontFamily: root.font
+                  tooltipText: root.t("clearTip")
+                  onClicked: root.clearHistory()
+                }
+              }
+              Caption {
+                x: root.settingsLabelWidth + Style.space(10)
+                width: parent.width - x
+                text: root.confirmClear ? root.t("clearConfirmHint") : root.t("clearHint")
+                color: root.confirmClear ? Commons.Color.urgent : root.dim
+              }
+            }
+            Caption {
+              visible: root.settingsMessage !== ""
+              width: parent.width
+              text: root.settingsMessage
+              color: root.settingsUrgent ? Commons.Color.urgent : root.fg
+            }
+          }
+
+          // ================================================================ main view
+          Column {
+            visible: !root.settingsOpen && !root.helpOpen
+            width: parent.width
+            spacing: Style.space(10)
+
+            PanelSeparator { width: parent.width; foreground: root.fg }
+            Row {
+              spacing: Style.space(6)
+              PageTab { label: root.t("tabMap"); icon: 0xF1049; active: root.page === "map"; onActivated: root.setPage("map") }
+              PageTab { label: root.t("tabToday"); icon: 0xF00ED; active: root.page === "today"; onActivated: root.setPage("today") }
+              PageTab { label: root.t("tabHistory"); icon: 0xF02DA; active: root.page === "history"; onActivated: root.setPage("history") }
+              PageTab { label: root.t("tabStats"); icon: 0xF0128; active: root.page === "stats"; onActivated: root.setPage("stats") }
+            }
+
+            Caption {
+              visible: !!root.snapshot.error
+              width: parent.width
+              text: root.t("storeError", [root.snapshot.error || ""])
+              color: Commons.Color.urgent
+            }
+
+            // ------------------------------------------------------------ map
+            Column {
+              visible: root.page === "map"
+              width: parent.width
+              spacing: Style.space(10)
+
+              Item {
+                id: mapArea
+                width: parent.width
+                height: Style.space(300)
+                readonly property real cx: width / 2
+                readonly property real cy: height / 2
+                readonly property real hubR: Style.space(36)
+                readonly property real nodeD: Style.space(40)
+                readonly property real ringR: Math.max(hubR + nodeD, Math.min(width, height) / 2 - nodeD / 2 - Style.space(18))
+                readonly property var points: Model.ring(root.agents.length, cx, cy, ringR)
+                property bool dragging: false
+                property bool overHub: false
+
+                // Agents around the hub; each draws its own line to the centre.
+                Repeater {
+                  model: root.agents
+                  Item {
+                    id: slot
+                    required property var modelData
+                    required property int index
+                    anchors.fill: parent
+                    z: dragArea.drag.active ? 5 : 1
+                    readonly property var home: mapArea.points[index] || ({ x: mapArea.cx, y: mapArea.cy })
+                    readonly property var works: Model.worksOf(root.liveWorks, modelData.id)
+                    readonly property bool busy: works.some(function(w) { return w.status === "active" })
+                    readonly property bool selected: root.selectedAgent === modelData.id
+                    readonly property color tint: Model.agentColor(modelData.id)
+                    readonly property real nx: knob.x + knob.width / 2
+                    readonly property real ny: knob.y + knob.height / 2
+
+                    // The line to the hub: solid when connected, green while it works,
+                    // a faint guide while the agent is dragged.
+                    Rectangle {
+                      readonly property real dx: mapArea.cx - slot.nx
+                      readonly property real dy: mapArea.cy - slot.ny
+                      visible: slot.modelData.connected || dragArea.drag.active
+                      x: slot.nx
+                      y: slot.ny - height / 2
+                      width: Math.sqrt(dx * dx + dy * dy)
+                      height: slot.modelData.connected ? Style.space(2) : 1
+                      transformOrigin: Item.Left
+                      rotation: Math.atan2(dy, dx) * 180 / Math.PI
+                      antialiasing: true
+                      color: slot.busy ? root.green
+                        : slot.modelData.connected ? Qt.rgba(slot.tint.r, slot.tint.g, slot.tint.b, 0.85)
+                        : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
+                    }
+
+                    // ✕ in the middle of the line: disconnect.
+                    Rectangle {
+                      id: unlink
+                      visible: slot.modelData.connected && slot.modelData.mode === "auto" && !dragArea.drag.active
+                      width: Style.space(18)
+                      height: width
+                      radius: width / 2
+                      x: (slot.nx + mapArea.cx) / 2 - width / 2
+                      y: (slot.ny + mapArea.cy) / 2 - height / 2
+                      color: Commons.Color.popups.background
+                      border.width: 1
+                      border.color: unlinkMouse.containsMouse ? Commons.Color.urgent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
+                      Text {
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: "\u{F0156}"
+                        color: unlinkMouse.containsMouse ? Commons.Color.urgent : root.dim
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                      }
+                      MouseArea {
+                        id: unlinkMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.disconnectAgent(slot.modelData)
+                      }
+                      PanelToolTip {
+                        visible: unlinkMouse.containsMouse
+                        text: root.t("disconnectTip", [slot.modelData.label])
+                        fontFamily: root.font
+                      }
+                    }
+
+                    // A gentle pulse around an agent that is working right now; it only
+                    // runs while the map shows and never when nothing is active.
+                    Rectangle {
+                      id: pulse
+                      property real phase: 0
+                      width: knob.width
+                      height: knob.height
+                      x: knob.x
+                      y: knob.y
+                      radius: width / 2
+                      color: "transparent"
+                      border.width: Style.space(2)
+                      border.color: root.green
+                      visible: pulseAnim.running
+                      scale: 1 + 0.45 * phase
+                      opacity: 0.7 * (1 - phase)
+                      NumberAnimation on phase {
+                        id: pulseAnim
+                        from: 0
+                        to: 1
+                        duration: Style.duration(1800)
+                        loops: Animation.Infinite
+                        easing.type: Easing.OutCubic
+                        running: slot.busy && root.opened && root.page === "map" && !root.settingsOpen
+                          && !root.helpOpen && Style.duration(1800) > 0
+                        onRunningChanged: if (!running) pulse.phase = 0
+                      }
+                    }
+
+                    Rectangle {
+                      id: knob
+                      width: mapArea.nodeD
+                      height: width
+                      radius: width / 2
+                      x: slot.home.x - width / 2
+                      y: slot.home.y - height / 2
+                      opacity: slot.modelData.installed ? (root.busyAgent === slot.modelData.id ? 0.5 : 1) : 0.45
+                      color: Qt.rgba(slot.tint.r, slot.tint.g, slot.tint.b, slot.modelData.connected ? 0.3 : 0.12)
+                      border.width: slot.selected || dragArea.containsMouse ? Style.space(2) : 1
+                      border.color: slot.busy ? root.green
+                        : slot.modelData.connected ? slot.tint
+                        : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, slot.selected ? 0.8 : 0.35)
+
+                      Text {
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: Model.initials(slot.modelData.id, slot.modelData.label)
+                        color: root.fg
+                        font.family: root.font
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                      }
+                      // "!" when Connect is not possible.
+                      Rectangle {
+                        visible: !!slot.modelData.problem && slot.modelData.installed
+                        width: Style.space(14)
+                        height: width
+                        radius: width / 2
+                        x: parent.width - width * 0.8
+                        y: -height * 0.2
+                        color: Commons.Color.urgent
+                        Text {
+                          anchors.centerIn: parent
+                          textFormat: Text.PlainText
+                          text: "!"
+                          color: Commons.Color.popups.background
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+                      }
+
+                      MouseArea {
+                        id: dragArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                        drag.target: knob
+                        // The page's Flickable must not take the drag over.
+                        preventStealing: true
+                        drag.minimumX: 0
+                        drag.minimumY: 0
+                        drag.maximumX: mapArea.width - knob.width
+                        drag.maximumY: mapArea.height - knob.height
+                        property bool moved: false
+                        onPressed: dragArea.moved = false
+                        onPositionChanged: {
+                          if (!dragArea.drag.active) return
+                          dragArea.moved = true
+                          mapArea.dragging = true
+                          mapArea.overHub = !slot.modelData.connected
+                            && Model.distance(slot.nx, slot.ny, mapArea.cx, mapArea.cy) <= mapArea.hubR * 1.25
+                        }
+                        onReleased: {
+                          var wasDragged = dragArea.moved
+                          var dropX = slot.nx
+                          var dropY = slot.ny
+                          mapArea.dragging = false
+                          mapArea.overHub = false
+                          // Back to its place on the ring; the line shows the new state.
+                          knob.x = Qt.binding(function() { return slot.home.x - knob.width / 2 })
+                          knob.y = Qt.binding(function() { return slot.home.y - knob.height / 2 })
+                          if (!wasDragged) return
+                          var action = Model.dropAction(dropX, dropY, mapArea.cx, mapArea.cy,
+                                                        mapArea.hubR, mapArea.ringR, slot.modelData.connected)
+                          if (action === "connect") root.connectAgent(slot.modelData)
+                          else if (action === "disconnect") root.disconnectAgent(slot.modelData)
+                        }
+                        onClicked: if (!dragArea.moved) root.selectAgent(slot.modelData.id)
+                      }
+                      PanelToolTip {
+                        visible: dragArea.containsMouse && !dragArea.drag.active
+                        text: root.agentTip(slot.modelData, slot.works)
+                        fontFamily: root.font
+                      }
+                    }
+
+                    Text {
+                      width: Style.space(96)
+                      x: slot.nx - width / 2
+                      y: knob.y + knob.height + Style.space(2)
+                      horizontalAlignment: Text.AlignHCenter
+                      textFormat: Text.PlainText
+                      text: slot.modelData.label
+                      elide: Text.ElideRight
+                      color: slot.modelData.installed ? root.fg : root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: slot.selected
+                    }
+                  }
+                }
+
+                // The hub: AI Monitor itself. Drop an agent here to connect it.
+                Rectangle {
+                  z: 3
+                  width: mapArea.hubR * 2
+                  height: width
+                  radius: width / 2
+                  x: mapArea.cx - width / 2
+                  y: mapArea.cy - height / 2
+                  scale: mapArea.overHub ? 1.08 : 1
+                  color: mapArea.overHub ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.28)
+                    : Commons.Color.popups.background
+                  border.width: Style.space(2)
+                  border.color: root.activeWorks.length > 0 ? root.green : Commons.Color.accent
+                  Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+                  Column {
+                    anchors.centerIn: parent
+                    Text {
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      textFormat: Text.PlainText
+                      text: "\u{F18F9}"
+                      color: root.activeWorks.length > 0 ? root.green : Commons.Color.accent
+                      font.family: root.font
+                      font.pixelSize: Style.font.title
+                    }
+                    Text {
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      textFormat: Text.PlainText
+                      text: "AI Monitor"
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                  }
+                }
+
+                Caption {
+                  visible: root.agents.length === 0
+                  anchors.centerIn: parent
+                  anchors.verticalCenterOffset: mapArea.hubR + Style.space(24)
+                  width: parent.width - Style.space(40)
+                  horizontalAlignment: Text.AlignHCenter
+                  text: root.t("mapLoading")
+                }
+              }
+
+              Caption {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: root.foundCount === 0 && root.agents.length > 0 ? root.t("mapNoAgents") : root.t("mapHint")
+              }
+
+              // The last change, its Undo, and any warning.
+              Rectangle {
+                visible: root.mapMessage !== ""
+                width: parent.width
+                height: messageColumn.implicitHeight + Style.space(12)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+                border.width: 1
+                border.color: root.mapMessageUrgent ? Commons.Color.urgent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+                Column {
+                  id: messageColumn
+                  x: Style.space(10)
+                  y: Style.space(6)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(6)
+                  Body {
+                    width: parent.width
+                    text: root.mapMessage
+                    color: root.mapMessageUrgent ? Commons.Color.urgent : root.fg
+                  }
+                  Caption {
+                    visible: root.mapWarning !== ""
+                    width: parent.width
+                    text: root.mapWarning
+                    color: Commons.Color.urgent
+                  }
+                  Row {
+                    spacing: Style.space(8)
+                    Button {
+                      visible: root.undoAvailable
+                      text: root.t("undo")
+                      iconText: "\u{F054C}"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      enabled: root.busyAgent === ""
+                      tooltipText: root.t("undoTip")
+                      onClicked: root.undo()
+                    }
+                    Button {
+                      text: root.t("dismiss")
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      onClicked: { root.mapMessage = ""; root.mapWarning = ""; root.undoAvailable = false }
+                    }
+                  }
+                }
+              }
+
+              // The agent card of the clicked agent.
+              Rectangle {
+                id: agentCard
+                readonly property var agent: root.agentById(root.selectedAgent)
+                readonly property var works: agentCard.agent ? Model.worksOf(root.liveWorks, agentCard.agent.id) : []
+                readonly property var guide: agentCard.agent ? (root.guides[agentCard.agent.id] || null) : null
+                readonly property bool manual: !!agentCard.agent && agentCard.agent.mode === "manual"
+                readonly property bool showGuide: agentCard.manual || root.guideOpen
+                visible: agentCard.agent !== null
+                width: parent.width
+                height: cardBody.implicitHeight + Style.space(16)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+
+                Column {
+                  id: cardBody
+                  x: Style.space(12)
+                  y: Style.space(8)
+                  width: parent.width - Style.space(24)
+                  spacing: Style.space(8)
+
+                  Item {
+                    width: parent.width
+                    height: Math.max(cardName.implicitHeight, closeCard.height)
+                    Text {
+                      id: cardName
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: agentCard.agent ? agentCard.agent.label + "  ·  " + root.statusText(agentCard.agent) : ""
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.body
+                      font.bold: true
+                    }
+                    Button {
+                      id: closeCard
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      iconText: "\u{F0156}"
+                      bordered: true
+                      radius: root.corners.control
+                      iconSize: Style.font.caption
+                      horizontalPadding: Style.space(4)
+                      verticalPadding: Style.space(1)
+                      foreground: root.fg
+                      fontFamily: root.font
+                      tooltipText: root.t("closeCard")
+                      onClicked: { root.selectedAgent = ""; root.guideOpen = false }
+                    }
+                  }
+
+                  Body {
+                    width: parent.width
+                    text: {
+                      var a = agentCard.agent
+                      if (!a) return ""
+                      if (!a.installed) return root.t("cardNotFound", [a.label])
+                      if (a.connected && agentCard.manual) return root.t("cardManualOn", [a.label])
+                      if (a.connected) return root.t("cardConnected", [a.label])
+                      if (agentCard.manual) return root.t("cardManual", [a.label])
+                      if (a.problem) return root.t("cardProblemIntro")
+                      return root.t("cardNotConnected", [a.label])
+                    }
+                  }
+                  Body {
+                    visible: !!agentCard.agent && !!agentCard.agent.problem
+                    width: parent.width
+                    text: agentCard.agent && agentCard.agent.problem ? root.t("msgNotPossible", [agentCard.agent.problem]) : ""
+                    color: Commons.Color.urgent
+                  }
+                  Repeater {
+                    model: agentCard.works
+                    Body {
+                      required property var modelData
+                      width: cardBody.width
+                      text: root.t("tipWorkingOn", [modelData.title || root.t("untitled")])
+                      color: modelData.status === "active" ? root.green : root.dim
+                    }
+                  }
+
+                  Row {
+                    spacing: Style.space(8)
+                    visible: !!agentCard.agent && !agentCard.manual
+                    Button {
+                      visible: !!agentCard.agent && !agentCard.agent.connected
+                      text: root.t("connect")
+                      iconText: "\u{F0337}"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      enabled: root.busyAgent === "" && !!agentCard.agent && agentCard.agent.installed && !agentCard.agent.problem
+                      tooltipText: root.t("connectTip")
+                      onClicked: root.connectAgent(agentCard.agent)
+                    }
+                    Button {
+                      visible: !!agentCard.agent && agentCard.agent.connected
+                      text: root.t("disconnect")
+                      iconText: "\u{F0338}"
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      enabled: root.busyAgent === ""
+                      tooltipText: root.t("disconnectTip", [agentCard.agent ? agentCard.agent.label : ""])
+                      onClicked: root.disconnectAgent(agentCard.agent)
+                    }
+                    Button {
+                      text: (root.guideOpen ? "▾ " : "▸ ") + root.t("whatChanges")
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      onClicked: root.explainAgent(agentCard.agent.id)
+                    }
+                  }
+
+                  // How the user pays for this agent (stored per agent, copied into each new work).
+                  Column {
+                    visible: !!agentCard.agent && agentCard.agent.installed
+                    width: parent.width
+                    spacing: Style.space(4)
+                    readonly property var billing: agentCard.agent && agentCard.agent.billing ? agentCard.agent.billing : null
+                    readonly property string kind: billing ? billing.type : "unset"
+                    readonly property string plan: billing && billing.plan ? billing.plan : ""
+                    id: billingBox
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: root.t("billQuestion")
+                      wrapMode: Text.WordWrap
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                    Flow {
+                      width: parent.width
+                      spacing: Style.space(8)
+                      CompactDropdown {
+                        id: billingPicker
+                        width: fitWidth
+                        fontSize: Style.font.caption
+                        rowHeight: Style.font.caption + Style.space(12)
+                        popupRowHeight: Style.font.caption + Style.space(14)
+                        controlRadius: root.corners.control
+                        popupRadius: root.corners.radius
+                        showLabel: false
+                        fontFamily: root.font
+                        options: root.billingKinds.map(function(k) { return { value: k, label: root.billingName(k) } })
+                        value: billingBox.kind
+                        onChanged: function(picked) {
+                          if (agentCard.agent) root.setBilling(agentCard.agent.id, picked, picked === "subscription" ? billingBox.plan : "")
+                          billingPicker.value = Qt.binding(function() { return billingBox.kind })
+                        }
+                      }
+                      CompactDropdown {
+                        id: planPicker
+                        visible: billingBox.kind === "subscription"
+                        width: fitWidth
+                        fontSize: Style.font.caption
+                        rowHeight: Style.font.caption + Style.space(12)
+                        popupRowHeight: Style.font.caption + Style.space(14)
+                        controlRadius: root.corners.control
+                        popupRadius: root.corners.radius
+                        showLabel: false
+                        fontFamily: root.font
+                        // A plan saved earlier that is not in the list stays choosable.
+                        options: root.billingPlans.concat(billingBox.plan !== "" && root.billingPlans.indexOf(billingBox.plan) < 0 ? [billingBox.plan] : [])
+                          .map(function(p) { return { value: p === "" ? "-" : p, label: root.planName(p) } })
+                        value: billingBox.plan === "" ? "-" : billingBox.plan
+                        onChanged: function(picked) {
+                          if (agentCard.agent) root.setBilling(agentCard.agent.id, "subscription", picked === "-" ? "" : picked)
+                          planPicker.value = Qt.binding(function() { return billingBox.plan === "" ? "-" : billingBox.plan })
+                        }
+                      }
+                    }
+                    Caption {
+                      width: parent.width
+                      text: root.billingMessage !== "" ? root.billingMessage : root.t("billHint")
+                      color: root.billingUrgent ? Commons.Color.urgent : root.dim
+                    }
+                  }
+
+                  // The guide: what Connect changes (auto agents), or the copy guide (manual ones).
+                  Column {
+                    visible: agentCard.showGuide
+                    width: parent.width
+                    spacing: Style.space(8)
+                    Caption {
+                      visible: agentCard.guide === null
+                      width: parent.width
+                      text: root.t("loading")
+                    }
+                    Body {
+                      visible: agentCard.guide !== null && agentCard.manual
+                      width: parent.width
+                      text: root.t("guideIntro")
+                    }
+                    Text {
+                      visible: agentCard.guide !== null
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: agentCard.guide ? agentCard.guide.title : ""
+                      wrapMode: Text.WordWrap
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: true
+                    }
+                    Repeater {
+                      model: agentCard.guide ? agentCard.guide.steps : []
+                      Text {
+                        required property var modelData
+                        required property int index
+                        width: cardBody.width
+                        textFormat: Text.PlainText
+                        text: (agentCard.guide.steps.length > 1 ? (index + 1) + ". " : "") + modelData
+                        wrapMode: Text.WordWrap
+                        color: root.fg
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
+                    CodeBox {
+                      width: parent.width
+                      title: agentCard.manual ? root.t("guideSettings") : root.t("guideEntry")
+                      code: agentCard.guide ? agentCard.guide.config_snippet : ""
+                      copyKey: "snippet"
+                    }
+                    CodeBox {
+                      width: parent.width
+                      title: root.t("guideRule")
+                      code: agentCard.guide ? agentCard.guide.rule_text : ""
+                      copyKey: "rule"
+                    }
+                    Caption {
+                      visible: agentCard.guide !== null && root.lang !== "en"
+                      width: parent.width
+                      text: root.t("guideEnglish")
+                    }
+                  }
+                }
+              }
+            }
+
+            // ------------------------------------------------------------ today
+            Column {
+              visible: root.page === "today"
+              width: parent.width
+              spacing: Style.space(8)
+
+              PanelSectionHeader { text: root.t("runningNow").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+              Caption {
+                visible: root.liveWorks.length === 0
+                width: parent.width
+                text: root.connectedCount > 0 ? root.t("nothingRunning") : root.t("nothingConnected")
+              }
+              Repeater {
+                model: root.liveWorks
+                Rectangle {
+                  id: liveCard
+                  required property var modelData
+                  readonly property bool active: modelData.status === "active"
+                  width: parent.width
+                  height: liveColumn.implicitHeight + Style.space(12)
+                  radius: root.corners.radius
+                  color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+                  border.width: 1
+                  border.color: liveCard.active ? root.green : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+                  Column {
+                    id: liveColumn
+                    x: Style.space(10)
+                    y: Style.space(6)
+                    width: parent.width - Style.space(20)
+                    spacing: Style.space(2)
+                    Item {
+                      width: parent.width
+                      height: liveTitle.implicitHeight
+                      Text {
+                        id: liveTitle
+                        width: parent.width - liveClock.implicitWidth - Style.space(8)
+                        textFormat: Text.PlainText
+                        text: (liveCard.active ? "● " : "\u{F03E4} ") + (liveCard.modelData.title || root.t("untitled"))
+                        elide: Text.ElideRight
+                        color: root.fg
+                        font.family: root.font
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                      }
+                      Text {
+                        id: liveClock
+                        anchors.right: parent.right
+                        anchors.baseline: liveTitle.baseline
+                        textFormat: Text.PlainText
+                        text: Model.clock(Model.liveSeconds(liveCard.modelData, root.snapshotAt, root.nowMs))
+                        color: liveCard.active ? root.green : root.dim
+                        font.family: "monospace"
+                        font.pixelSize: Style.font.bodySmall
+                      }
+                    }
+                    Caption {
+                      width: parent.width
+                      elide: Text.ElideRight
+                      wrapMode: Text.NoWrap
+                      text: [liveCard.modelData.agent || root.t("unknownAgent"), liveCard.modelData.topic || "",
+                             root.t("startedAt", [root.timeText(liveCard.modelData.started_at)]),
+                             liveCard.active ? "" : root.t("paused")]
+                        .filter(function(x) { return x !== "" }).join(" · ")
+                    }
+                    BillingBadge {
+                      kind: liveCard.modelData.billing || ""
+                      plan: liveCard.modelData.billing_plan || ""
+                    }
+                    Caption {
+                      visible: (liveCard.modelData.highlights || []).length > 0
+                      width: parent.width
+                      text: (liveCard.modelData.highlights || []).map(function(h) { return "• " + h }).join("\n")
+                    }
+                  }
+                }
+              }
+
+              PanelSectionHeader { text: root.t("finishedToday").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+              Caption {
+                visible: root.doneToday.length === 0
+                width: parent.width
+                text: root.t("nothingFinished")
+              }
+              Repeater {
+                model: root.doneToday
+                WorkCard {
+                  required property var modelData
+                  width: parent.width
+                  work: modelData
+                }
+              }
+            }
+
+            // ------------------------------------------------------------ history
+            Column {
+              visible: root.page === "history"
+              width: parent.width
+              spacing: Style.space(8)
+
+              Flow {
+                width: parent.width
+                spacing: Style.space(8)
+                CompactDropdown {
+                  id: daysPicker
+                  width: fitWidth
+                  fontSize: Style.font.caption
+                  rowHeight: Style.font.caption + Style.space(12)
+                  popupRowHeight: Style.font.caption + Style.space(14)
+                  controlRadius: root.corners.control
+                  popupRadius: root.corners.radius
+                  showLabel: false
+                  fontFamily: root.font
+                  options: [7, 30, 90, 365].map(function(n) { return { value: String(n), label: root.tn("lastDays", n) } })
+                  value: String(root.historyDays)
+                  onChanged: function(picked) {
+                    root.historyDays = Number(picked)
+                    daysPicker.value = Qt.binding(function() { return String(root.historyDays) })
+                    root.exportMessage = ""
+                    root.requestHistory()
+                  }
+                }
+                CompactDropdown {
+                  id: topicPicker
+                  width: Math.min(fitWidth, Style.space(150))
+                  fontSize: Style.font.caption
+                  rowHeight: Style.font.caption + Style.space(12)
+                  popupRowHeight: Style.font.caption + Style.space(14)
+                  controlRadius: root.corners.control
+                  popupRadius: root.corners.radius
+                  showLabel: false
+                  fontFamily: root.font
+                  options: [{ value: "*", label: root.t("allTopics") }]
+                    .concat(root.knownTopics.map(function(x) { return { value: x, label: x } }))
+                  value: root.historyTopic === "" ? "*" : root.historyTopic
+                  onChanged: function(picked) {
+                    root.historyTopic = picked === "*" ? "" : picked
+                    topicPicker.value = Qt.binding(function() { return root.historyTopic === "" ? "*" : root.historyTopic })
+                    root.requestHistory()
+                  }
+                }
+                CompactDropdown {
+                  id: agentPicker
+                  width: Math.min(fitWidth, Style.space(150))
+                  fontSize: Style.font.caption
+                  rowHeight: Style.font.caption + Style.space(12)
+                  popupRowHeight: Style.font.caption + Style.space(14)
+                  controlRadius: root.corners.control
+                  popupRadius: root.corners.radius
+                  showLabel: false
+                  fontFamily: root.font
+                  options: [{ value: "*", label: root.t("allAgents") }]
+                    .concat(root.knownAgents.map(function(x) { return { value: x, label: x } }))
+                  value: root.historyAgent === "" ? "*" : root.historyAgent
+                  onChanged: function(picked) {
+                    root.historyAgent = picked === "*" ? "" : picked
+                    agentPicker.value = Qt.binding(function() { return root.historyAgent === "" ? "*" : root.historyAgent })
+                    root.requestHistory()
+                  }
+                }
+              }
+
+              Caption {
+                visible: root.historyLoading && root.historyData.length === 0
+                width: parent.width
+                text: root.t("loading")
+              }
+              Caption {
+                visible: root.historyError !== ""
+                width: parent.width
+                text: root.historyError
+                color: Commons.Color.urgent
+              }
+              Caption {
+                visible: !root.historyLoading && root.historyError === "" && root.historyData.length === 0
+                width: parent.width
+                text: root.t("historyEmpty")
+              }
+
+              Repeater {
+                model: root.historyData
+                Column {
+                  id: dayBlock
+                  required property var modelData
+                  readonly property var works: modelData.works || []
+                  readonly property int seconds: dayBlock.works.reduce(function(sum, w) { return sum + (Number(w.active_seconds) || 0) }, 0)
+                  width: parent.width
+                  spacing: Style.space(5)
+
+                  Item {
+                    width: parent.width
+                    height: dayName.implicitHeight + Style.space(4)
+                    Text {
+                      id: dayName
+                      anchors.bottom: parent.bottom
+                      textFormat: Text.PlainText
+                      text: root.dayTitle(dayBlock.modelData.day)
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: true
+                    }
+                    Text {
+                      anchors.right: parent.right
+                      anchors.baseline: dayName.baseline
+                      textFormat: Text.PlainText
+                      text: root.tn("worksN", dayBlock.works.length) + " · " + root.durationText(dayBlock.seconds)
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+
+                  // The day from 0 to 24 h, one coloured block per work (colour = agent).
+                  Item {
+                    width: parent.width
+                    height: track.height + tickRow.height + Style.space(2)
+                    Rectangle {
+                      id: track
+                      width: parent.width
+                      height: Style.space(10)
+                      radius: Math.min(root.corners.small, height / 2)
+                      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
+                      Repeater {
+                        model: Model.dayBlocks(dayBlock.works, dayBlock.modelData.day, root.nowMs)
+                        Rectangle {
+                          id: block
+                          required property var modelData
+                          x: track.width * modelData.from
+                          width: Math.max(Style.space(2), track.width * (modelData.to - modelData.from))
+                          height: track.height
+                          radius: Math.min(root.corners.small, height / 2)
+                          color: modelData.color
+                          opacity: blockMouse.containsMouse ? 1 : 0.85
+                          MouseArea {
+                            id: blockMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                          }
+                          PanelToolTip {
+                            visible: blockMouse.containsMouse
+                            text: root.spanText(block.modelData.work) + "  " + (block.modelData.work.title || root.t("untitled"))
+                              + "\n" + (block.modelData.work.agent || root.t("unknownAgent")) + " · " + root.durationText(block.modelData.work.active_seconds)
+                            fontFamily: root.font
+                          }
+                        }
+                      }
+                    }
+                    Item {
+                      id: tickRow
+                      anchors.top: track.bottom
+                      anchors.topMargin: Style.space(2)
+                      width: parent.width
+                      height: Math.round(Style.font.caption * 0.85) + Style.space(4)
+                      Repeater {
+                        model: [0, 6, 12, 18, 24]
+                        Text {
+                          required property var modelData
+                          x: Math.max(0, Math.min(tickRow.width - implicitWidth, tickRow.width * modelData / 24 - implicitWidth / 2))
+                          textFormat: Text.PlainText
+                          text: String(modelData)
+                          color: root.dim
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption * 0.85
+                        }
+                      }
+                    }
+                  }
+
+                  Repeater {
+                    model: dayBlock.works
+                    WorkCard {
+                      required property var modelData
+                      width: dayBlock.width
+                      compact: true
+                      work: modelData
+                    }
+                  }
+                }
+              }
+
+              Caption {
+                visible: root.historyTruncated
+                width: parent.width
+                text: root.t("historyTruncated")
+              }
+
+              PanelSeparator { width: parent.width; foreground: root.fg }
+              Row {
+                spacing: Style.space(8)
+                Button {
+                  text: root.historyCopied ? root.t("copied") : root.t("copyText")
+                  iconText: root.glyph(root.historyCopied ? 0xF012C : 0xF018F)
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.fg
+                  fontFamily: root.font
+                  enabled: root.historyData.length > 0
+                  tooltipText: root.t("copyTextTip")
+                  onClicked: root.copyHistory()
+                }
+                Button {
+                  text: root.t("save")
+                  iconText: "\u{F0193}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.fg
+                  fontFamily: root.font
+                  tooltipText: root.tn("saveTip", root.historyDays)
+                  onClicked: root.saveHistory()
+                }
+              }
+              Caption {
+                visible: root.exportMessage !== ""
+                width: parent.width
+                wrapMode: Text.WrapAnywhere
+                text: root.exportMessage
+                color: root.exportUrgent ? Commons.Color.urgent : root.fg
+              }
+            }
+
+            // ------------------------------------------------------------ stats
+            Column {
+              visible: root.page === "stats"
+              width: parent.width
+              spacing: Style.space(8)
+
+              readonly property var totals: root.statsView.totals || ({})
+              readonly property bool hasTokens: (totals.input_tokens !== null && totals.input_tokens !== undefined)
+                || (totals.output_tokens !== null && totals.output_tokens !== undefined)
+                || (totals.cost_usd !== null && totals.cost_usd !== undefined)
+              id: statsPage
+
+              Row {
+                spacing: Style.space(6)
+                PageTab { label: root.t("period7"); active: root.statsPeriod === "7d"; onActivated: root.setPeriod("7d") }
+                PageTab { label: root.t("period30"); active: root.statsPeriod === "30d"; onActivated: root.setPeriod("30d") }
+                PageTab { label: root.t("periodAll"); active: root.statsPeriod === "all"; onActivated: root.setPeriod("all") }
+              }
+
+              Caption {
+                visible: root.statsLoading && root.statsPeriod !== "7d" && root.statsData === null
+                width: parent.width
+                text: root.t("loading")
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.tn("worksN", statsPage.totals.works || 0) + "  ·  " + root.durationText(statsPage.totals.active_seconds || 0)
+                color: root.fg
+                font.family: root.font
+                font.pixelSize: Style.font.body
+                font.bold: true
+              }
+              Caption {
+                visible: statsPage.hasTokens
+                width: parent.width
+                text: root.tokensText(statsPage.totals)
+              }
+              Caption {
+                visible: (statsPage.totals.works || 0) === 0
+                width: parent.width
+                text: root.t("statsEmpty")
+              }
+
+              PanelSectionHeader {
+                visible: (root.statsView.by_agent || []).length > 0
+                text: root.t("byAgent").toUpperCase(); foreground: root.fg; fontFamily: root.font
+              }
+              Repeater {
+                model: root.statsView.by_agent || []
+                Meter {
+                  required property var modelData
+                  label: modelData.key
+                  value: root.durationText(modelData.active_seconds) + " · " + Math.round((modelData.share || 0) * 100) + "%"
+                  fraction: modelData.share || 0
+                  fill: Model.agentColor(modelData.key)
+                }
+              }
+
+              PanelSectionHeader {
+                visible: (root.statsView.by_topic || []).length > 0
+                text: root.t("byTopic").toUpperCase(); foreground: root.fg; fontFamily: root.font
+              }
+              Repeater {
+                model: root.statsView.by_topic || []
+                Meter {
+                  required property var modelData
+                  label: modelData.key
+                  value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
+                  fraction: modelData.share || 0
+                }
+              }
+
+              // Time (and reported costs) per payment type, as set per agent on the Map.
+              PanelSectionHeader {
+                visible: (root.statsView.by_billing || []).length > 0
+                text: root.t("byBilling").toUpperCase(); foreground: root.fg; fontFamily: root.font
+              }
+              Repeater {
+                model: root.statsView.by_billing || []
+                Body {
+                  required property var modelData
+                  width: statsPage.width
+                  text: root.billingLine(modelData)
+                  color: modelData.key === "unset" ? root.dim : root.fg
+                  font.pixelSize: Style.font.caption
+                }
+              }
+              Caption {
+                visible: (root.statsView.by_billing || []).length > 0
+                width: parent.width
+                text: root.t("billStatsHint")
+              }
+
+              // The last seven days, one stacked bar per day (colour = agent).
+              PanelSectionHeader { text: root.t("last7").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+              Row {
+                id: chart
+                readonly property var week: Model.dailyBars(root.stats7.daily, 7)
+                readonly property real barArea: Style.space(60)
+                width: parent.width
+                spacing: Style.space(6)
+                Repeater {
+                  model: chart.week.bars
+                  Column {
+                    id: dayBar
+                    required property var modelData
+                    width: (chart.width - chart.spacing * 6) / 7
+                    spacing: Style.space(2)
+                    Item {
+                      width: parent.width
+                      height: chart.barArea
+                      Column {
+                        anchors.bottom: parent.bottom
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: parent.width * 0.6
+                        Repeater {
+                          model: dayBar.modelData.parts.length > 0 ? dayBar.modelData.parts.slice().reverse()
+                            : (dayBar.modelData.total > 0 ? [{ seconds: dayBar.modelData.total, color: root.dim }] : [])
+                          Rectangle {
+                            required property var modelData
+                            width: parent.width
+                            height: chart.week.max > 0 ? Math.max(1, chart.barArea * modelData.seconds / chart.week.max) : 0
+                            color: modelData.color
+                          }
+                        }
+                      }
+                      Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
+                      }
+                      MouseArea { id: barMouse; anchors.fill: parent; hoverEnabled: true }
+                      PanelToolTip {
+                        visible: barMouse.containsMouse
+                        text: root.dayTitle(dayBar.modelData.day) + "\n" + root.durationText(dayBar.modelData.total)
+                        fontFamily: root.font
+                      }
+                    }
+                    Text {
+                      width: parent.width
+                      horizontalAlignment: Text.AlignHCenter
+                      textFormat: Text.PlainText
+                      text: root.weekday(dayBar.modelData.day)
+                      elide: Text.ElideRight
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

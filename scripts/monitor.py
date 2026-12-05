@@ -20,6 +20,11 @@ Protocol:
     {"cmd":"undo", "id":...}
     {"cmd":"guide", "id":..., "agent":"codex"}
     {"cmd":"export", "id":..., "days":30, "fmt":"markdown"|"json"}
+    {"cmd":"settings", "id":...}                       (read the settings)
+    {"cmd":"settings", "id":..., "retention_days":30|90|365|null}   (write + prune)
+    {"cmd":"clear_all", "id":..., "confirm":true}      (delete all finished works)
+    {"cmd":"billing", "id":..., "agent":"claude", "type":"subscription"|"per_use"|"local"|"free"|null,
+     "plan":"Claude Max"|null}                         (how the user pays for an agent)
     {"cmd":"quit", "id":...}
 
 Every text is plain and length-capped; the guide's config_snippet and rule_text
@@ -27,6 +32,8 @@ keep their indentation and characters such as < > & (they are copied into
 config files), so QML must show them with textFormat: Text.PlainText.
 
 Python 3 standard library only.  No network, no subprocesses.
+The only file it writes itself is the settings file
+$XDG_CONFIG_HOME/ai-monitor/config.json (atomic, 0600; see write_settings).
 """
 
 from __future__ import annotations
@@ -38,7 +45,9 @@ import os
 import re
 import selectors
 import signal
+import stat
 import sys
+import tempfile
 import time
 
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -59,6 +68,10 @@ DEFAULT_POLL_SECONDS = 2.0
 # disconnect / undo / refresh, and otherwise at most once per this interval.
 AGENTS_REFRESH_SECONDS = 60.0
 AGENT_COMMANDS = ("refresh", "connect", "disconnect", "undo")
+# "Keep history" choices of the panel; None keeps everything.
+RETENTION_CHOICES = (30, 90, 365, None)
+# Agents a payment type can be set for (connect.py ids = store.AGENT_ALIASES keys).
+BILLING_AGENT_IDS = tuple(key for key, _pattern in store_module.AGENT_ALIASES)
 
 CONNECT_UNAVAILABLE_MSG = "Agent connection is not available yet."
 
@@ -278,6 +291,8 @@ def _sanitize_work(work: dict, *, include_notes: bool = False) -> tuple[dict, bo
         "input_tokens": _clean_nullable_int(work.get("input_tokens")),
         "output_tokens": _clean_nullable_int(work.get("output_tokens")),
         "cost_usd": _clean_nullable_float(work.get("cost_usd")),
+        "billing": work.get("billing") if work.get("billing") in store_module.BILLING_TYPES else None,
+        "billing_plan": _clean_opt(work.get("billing_plan"), store_module.BILLING_PLAN_CAP),
         "highlights": highlights,
         "tags": tags,
     }
@@ -357,6 +372,18 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
 
     by_agent = clean_groups("by_agent")
     by_topic = clean_groups("by_topic")
+    by_billing = []
+    raw_billing = raw_stats.get("by_billing") if isinstance(raw_stats.get("by_billing"), list) else []
+    for entry in raw_billing[:10]:
+        if not isinstance(entry, dict):
+            continue
+        key = entry.get("key")
+        by_billing.append({
+            "key": key if key in store_module.BILLING_TYPES else "unset",
+            "works": _clean_int(entry.get("works"), 0),
+            "active_seconds": _clean_int(entry.get("active_seconds"), 0),
+            "cost_usd": _clean_nullable_float(entry.get("cost_usd")),
+        })
 
     raw_daily = raw_stats.get("daily") if isinstance(raw_stats.get("daily"), list) else []
     if len(raw_daily) > MAX_DAILY_DAYS:
@@ -385,6 +412,7 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
         "totals": totals,
         "by_agent": by_agent,
         "by_topic": by_topic,
+        "by_billing": by_billing,
         "daily": daily,
     }, truncated
 
@@ -476,6 +504,7 @@ def _empty_stats(period: str = "7d") -> dict:
         },
         "by_agent": [],
         "by_topic": [],
+        "by_billing": [],
         "daily": [],
     }
 
@@ -601,6 +630,151 @@ def enforce_result_cap(result: dict, max_bytes: int = MAX_RESULT_BYTES) -> dict:
         "message": clean_text(res.get("message") or "Result shortened.", STR_CAPS["message"]),
         "truncated": True,
     }
+
+
+
+# --------------------------------------------------------------------------
+# Settings file ($XDG_CONFIG_HOME/ai-monitor/config.json)
+# --------------------------------------------------------------------------
+
+class SettingsError(Exception):
+    """Readable reason the settings could not be saved."""
+
+
+def _check_own_dir(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise SettingsError("The settings folder is not a plain folder.")
+    if st.st_uid != os.geteuid():
+        raise SettingsError("The settings folder belongs to another account.")
+    if st.st_mode & 0o022:
+        raise SettingsError("Other accounts can change the settings folder.")
+
+
+def read_settings() -> dict:
+    """{"retention_days": int|None, "problem": str|None} as the store reads them."""
+    config = store_module._read_config()
+    if config is None:
+        return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
+                "problem": "The settings file cannot be used, so old works are not deleted. "
+                           "Saving a choice here writes a new one."}
+    value = config.get("retention_days", store_module.DEFAULT_RETENTION_DAYS)
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
+                "problem": "The settings file holds an unknown history length, so old works "
+                           "are not deleted. Saving a choice here fixes it."}
+    return {"retention_days": value, "problem": None}
+
+
+def write_settings(retention_days) -> str:
+    """Set retention_days in config.json (see write_config)."""
+    return write_config(lambda data: data.__setitem__("retention_days", retention_days))
+
+
+def write_billing(agent_id: str, kind, plan) -> str:
+    """Set (kind not None) or remove (kind None) config.json billing[agent_id]."""
+    def change(data):
+        billing = data.get("billing") if isinstance(data.get("billing"), dict) else {}
+        billing = dict(billing)
+        if kind is None:
+            billing.pop(agent_id, None)
+        else:
+            entry = {"type": kind}
+            if kind == "subscription" and plan:
+                entry["plan"] = plan
+            billing[agent_id] = entry
+        data["billing"] = billing
+    return write_config(change)
+
+
+def read_billing() -> dict:
+    """{agent id: {"type", "plan"}} from config.json; {} when unset or unusable."""
+    config = store_module._read_config()
+    billing = config.get("billing") if isinstance(config, dict) else None
+    out = {}
+    if not isinstance(billing, dict):
+        return out
+    for key in BILLING_AGENT_IDS:
+        entry = billing.get(key)
+        if not isinstance(entry, dict) or entry.get("type") not in store_module.BILLING_TYPES:
+            continue
+        plan = entry.get("plan") if entry.get("type") == "subscription" else None
+        out[key] = {"type": entry["type"],
+                    "plan": clean_text(plan, store_module.BILLING_PLAN_CAP) or None}
+    return out
+
+
+def write_config(change) -> str:
+    """Apply change(data) to config.json and write it atomically (mkstemp, 0600,
+    fsync, replace).
+
+    Other keys of a usable existing file are kept.  The folder is created 0700; a
+    symlinked, foreign or group/other-writable folder or file is refused.  Returns
+    the file's path."""
+    path = store_module.config_path()
+    folder = os.path.dirname(path)
+    old = os.umask(0o077)
+    try:
+        try:
+            os.makedirs(folder, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise SettingsError("The settings folder could not be created.") from exc
+        _check_own_dir(folder)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise SettingsError("The settings file is not a plain file.")
+            if st.st_uid != os.geteuid():
+                raise SettingsError("The settings file belongs to another account.")
+        current = store_module._read_config() if st is not None else {}
+        data = dict(current) if isinstance(current, dict) else {}
+        change(data)
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=folder)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            tmp = None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        try:
+            dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+        return path
+    except OSError as exc:
+        raise SettingsError("The settings file could not be written.") from exc
+    finally:
+        os.umask(old)
+
+
+def _clean_retention(value):
+    """(ok, value): one of RETENTION_CHOICES; anything else is refused."""
+    if value is None:
+        return True, None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False, None
+    return (value in RETENTION_CHOICES), value
 
 
 # --------------------------------------------------------------------------
@@ -747,6 +921,8 @@ class Monitor:
 
         agents_data, a_trunc = self._detect_agents()
         truncated = truncated or a_trunc
+        billing = read_billing()
+        agents_data = [dict(a, billing=billing.get(a.get("id"))) for a in agents_data]
 
         snapshot = {
             "v": PROTOCOL_VERSION,
@@ -833,6 +1009,17 @@ class Monitor:
 
         if cmd == "export":
             return self._cmd_export(req_id, params), True, False
+
+        if cmd == "settings":
+            result, changed = self._cmd_settings(req_id, params)
+            return result, changed, False
+
+        if cmd == "clear_all":
+            return self._cmd_clear_all(req_id, params), True, False
+
+        if cmd == "billing":
+            result = self._cmd_billing(req_id, params)
+            return result, bool(result.get("ok")), False
 
         return (
             self._result(req_id, cmd, False, f"Unknown command: {clean_text(cmd, 32)}."),
@@ -975,6 +1162,73 @@ class Monitor:
             req_id, "export", True, f"Saved export to {clean_path}.",
             path=clean_path, fmt=clean_text(fmt, 16),
         )
+
+    def _settings_payload(self) -> dict:
+        info = read_settings()
+        return {
+            "settings": {"retention_days": info["retention_days"]},
+            **({"problem": clean_text(info["problem"], STR_CAPS["problem"])} if info["problem"] else {}),
+        }
+
+    def _cmd_settings(self, req_id, params: dict) -> tuple[dict, bool]:
+        """Read the settings, or write retention_days and prune right away."""
+        if "retention_days" not in params:
+            return self._result(req_id, "settings", True, "Loaded settings.",
+                                **self._settings_payload()), False
+        ok, days = _clean_retention(params.get("retention_days"))
+        if not ok:
+            return self._result(req_id, "settings", False,
+                                "Keep history must be 30, 90 or 365 days, or forever."), False
+        try:
+            write_settings(days)
+        except SettingsError as exc:
+            log_diag(f"settings write failed: {exc}", self._err)
+            return self._result(req_id, "settings", False, str(exc),
+                                **self._settings_payload()), False
+        pruned = 0
+        st = self._ensure_store()
+        if st is not None:
+            try:
+                pruned = st.prune()
+            except Exception as exc:  # noqa: BLE001
+                log_diag(f"prune after settings failed: {exc}", self._err)
+        return self._result(req_id, "settings", True, "Saved settings.", pruned=_clean_int(pruned),
+                            **self._settings_payload()), True
+
+    def _cmd_billing(self, req_id, params: dict) -> dict:
+        """How the user pays for an agent; new works of that agent copy it (store)."""
+        agent = params.get("agent")
+        if not isinstance(agent, str) or agent not in BILLING_AGENT_IDS:
+            return self._result(req_id, "billing", False, "Unknown agent.")
+        kind = params.get("type")
+        if kind is not None and kind not in store_module.BILLING_TYPES:
+            return self._result(req_id, "billing", False,
+                                "The payment type must be subscription, per_use, local, free or none.")
+        plan = params.get("plan")
+        if plan is not None and not isinstance(plan, str):
+            return self._result(req_id, "billing", False, "The plan must be text.")
+        plan = clean_text(store_module.sanitize_text(plan, store_module.BILLING_PLAN_CAP), store_module.BILLING_PLAN_CAP) if plan else ""
+        try:
+            write_billing(agent, kind, plan or None)
+        except SettingsError as exc:
+            log_diag(f"billing write failed: {exc}", self._err)
+            return self._result(req_id, "billing", False, str(exc))
+        return self._result(req_id, "billing", True, "Saved the payment type.",
+                            agent=agent, billing=read_billing().get(agent))
+
+    def _cmd_clear_all(self, req_id, params: dict) -> dict:
+        if params.get("confirm") is not True:
+            return self._result(req_id, "clear_all", False, "Clearing needs confirm: true.")
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "clear_all", False, self.store_error or "Work log unavailable.")
+        try:
+            deleted = st.clear_all()
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"clear_all failed: {exc}", self._err)
+            return self._result(req_id, "clear_all", False, str(exc) or "Could not clear the history.")
+        label = "1 work" if deleted == 1 else f"{deleted} works"
+        return self._result(req_id, "clear_all", True, f"Deleted {label}.", deleted=_clean_int(deleted))
 
     def handle_line(self, raw_line: bytes) -> tuple[dict | None, bool, bool]:
         """Parse and dispatch one raw line (without trailing newline)."""
