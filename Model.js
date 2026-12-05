@@ -209,8 +209,8 @@ function collect(days, field, known) {
 // The form topics are compared in (store.topic_key: spaces collapsed, case ignored;
 // an empty topic is "General"). Lower case stands in for Python's casefold here.
 function topicKey(topic) {
-  var text = String(topic || "").replace(/\s+/g, " ").trim()
-  return (text === "" ? "General" : text).toLowerCase()
+  var text = String(topic || "").replace(/[<>&]/g, "").replace(/\s+/g, " ").trim()
+  return (text === "" ? "General" : text).toLowerCase().slice(0, 60).trim()
 }
 
 // Changes only when works start, finish or vanish (not when a clock runs on), so

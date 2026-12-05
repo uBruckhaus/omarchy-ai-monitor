@@ -194,6 +194,8 @@ PanelKeyCatcher {
       root.busyAgent = ""
       root.historyLoading = false
       root.statsLoading = false
+      root.topicBusyKey = ""
+      root.topicConfirmKey = ""
     }
   }
 
@@ -292,7 +294,15 @@ PanelKeyCatcher {
       if (Array.isArray(res.topics)) root.topicsInfo = res.topics
       if (!meta) {
         // The other view deleted tasks: numbers shown here are out of date.
-        if (cmd === "topic_delete" && res.ok) { root.statsData = null; if (root.active) root.refreshPageData() }
+        if (cmd === "topic_delete" && res.ok) {
+          var other = typeof res.key === "string" ? res.key : ""
+          if (other !== "") {
+            root.knownTopics = root.knownTopics.filter(function(t) { return Model.topicKey(t) !== other })
+            if (Model.topicKey(root.historyTopic) === other) root.historyTopic = ""
+          }
+          root.statsData = null
+          if (root.active) root.refreshPageData()
+        }
         return
       }
       root.topicBusyKey = ""
@@ -302,7 +312,7 @@ PanelKeyCatcher {
       else {
         root.settingsMessage = root.tn("clearedN", res.deleted || 0)
         // Forget the deleted topic in the History filter and reload what shows it.
-        var gone = meta ? meta.key : ""
+        var gone = typeof res.key === "string" && res.key !== "" ? res.key : (meta ? meta.key : "")
         root.knownTopics = root.knownTopics.filter(function(t) { return Model.topicKey(t) !== gone })
         if (Model.topicKey(root.historyTopic) === gone) root.historyTopic = ""
         root.statsData = null
@@ -582,13 +592,13 @@ PanelKeyCatcher {
     root.topicConfirmKey = ""
     root.settingsMessage = ""
     root.topicBusyKey = row.key
-    if (root.send({ cmd: "topic_mute", topic: row.topic, mute: !recorded }, { cmd: "topic_mute", topic: row.topic }) === "")
+    if (root.send({ cmd: "topic_mute", topic: row.key, mute: !recorded }, { cmd: "topic_mute", topic: row.topic }) === "")
       root.topicBusyKey = ""
   }
   function deleteTopicTasks(row) {
     if (root.topicConfirmKey !== row.key) { root.topicConfirmKey = row.key; root.settingsMessage = ""; return }
     root.topicConfirmKey = ""
-    root.send({ cmd: "topic_delete", topic: row.topic, confirm: true }, { cmd: "topic_delete", key: row.key })
+    root.send({ cmd: "topic_delete", topic: row.key, confirm: true }, { cmd: "topic_delete", key: row.key })
   }
   function clearHistory() {
     if (!root.confirmClear) { root.confirmClear = true; root.settingsMessage = ""; return }

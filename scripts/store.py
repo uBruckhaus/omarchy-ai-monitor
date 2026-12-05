@@ -437,10 +437,17 @@ def agent_key(name) -> str | None:
     return None
 
 
+_TOPIC_MARKUP = str.maketrans("", "", "<>&")
+
+
 def topic_key(topic) -> str:
-    """The form topics are compared in: cleaned like a stored topic (spaces collapsed,
-    capped at 60), then casefolded.  An empty topic is the default topic."""
-    return (sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC).casefold()
+    """The form topics are compared in: cleaned like a stored topic (capped at 60),
+    without < > & (the panel shows topics without them, and sends that text back),
+    spaces collapsed, casefolded and capped again (casefold can make text longer).
+    Idempotent: topic_key(topic_key(t)) == topic_key(t).  Empty is the default topic."""
+    text = (sanitize_text(topic, CAPS["topic"]) or "").translate(_TOPIC_MARKUP)
+    text = " ".join(text.split()) or DEFAULT_TOPIC
+    return text.casefold()[: CAPS["topic"]].rstrip()
 
 
 def muted_topics(config=None) -> list:
@@ -1032,7 +1039,7 @@ class Store:
             row = self._resolve(conn, work_id, owner_pid)
             self._require_open(row)
             # Switched off (also after the work started): the work and its notes go.
-            if topic_key(clean_topic or row["topic"]) in muted:
+            if topic_key(row["topic"]) in muted or (clean_topic and topic_key(clean_topic) in muted):
                 self._delete_works(conn, [row["id"]])
                 raise TopicMuted()
             active_seconds = self._live_seconds(row, now)  # fold elapsed active time
@@ -1216,8 +1223,8 @@ class Store:
             params["cutoff"] = _iso(cutoff)
         clean_topic = sanitize_text(topic, CAPS["topic"]) if topic is not None else ""
         if clean_topic:
-            where.append("COALESCE(NULLIF(topic,''), :default_topic) = :topic COLLATE NOCASE")
-            params.update(topic=clean_topic, default_topic=DEFAULT_TOPIC)
+            where.append("aim_topic_key(topic) = :topic_key")
+            params["topic_key"] = topic_key(clean_topic)
         clean_agent = sanitize_text(agent, CAPS["agent"]) if agent is not None else ""
         if clean_agent:
             where.append("agent = :agent COLLATE NOCASE")

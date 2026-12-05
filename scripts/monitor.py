@@ -1286,7 +1286,9 @@ class Monitor:
                                 str(exc) or "Could not delete the tasks.")
         label = "1 work" if deleted == 1 else f"{deleted} works"
         return self._result(req_id, "topic_delete", True, f"Deleted {label}.",
-                            deleted=_clean_int(deleted), **self._settings_payload())
+                            deleted=_clean_int(deleted),
+                            key=clean_text(store_module.topic_key(topic), STR_CAPS["key"]),
+                            **self._settings_payload())
 
     def _cmd_settings(self, req_id, params: dict) -> tuple[dict, bool]:
         """Read the settings, or write retention_days and prune right away."""

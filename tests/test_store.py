@@ -1262,6 +1262,36 @@ class MutedTopicTest(StoreTestCase):
             s.update(owner_pid=500, note="still going")
         self.assertEqual(self.counts(s), (0, 0))
 
+    def test_moving_a_muted_work_to_another_topic_still_deletes_it(self):
+        s = self.open()
+        s.start("Fix the header", topic="Website", owner_pid=500)
+        self.mute("website")
+        with self.assertRaises(store.TopicMuted):
+            s.update(owner_pid=500, topic="Garden")
+        self.assertEqual(self.counts(s), (0, 0))
+
+    def test_topics_with_markup_characters_match_what_the_panel_sends(self):
+        s = self.open()
+        s.log("Taxes", "Done.", topic="Tax & Finance")
+        # The panel shows (and sends back) topics without < > &.
+        self.mute("Tax Finance")
+        with self.assertRaises(store.TopicMuted):
+            s.log("More taxes", "Done.", topic="Tax & Finance")
+        self.assertEqual(s.delete_topic("tax finance", confirm=True), 1)
+        self.assertEqual(store.topic_key("<>"), "general")
+        s.log("A", "Done.", topic="R&D")
+        self.assertEqual([w["title"] for w in s.list(topic="RD", days=7)], ["A"])
+
+    def test_topic_key_is_idempotent_and_capped(self):
+        long_topic = "ß" * 60
+        key = store.topic_key(long_topic)
+        self.assertLessEqual(len(key), store.CAPS["topic"])
+        self.assertEqual(store.topic_key(key), key)
+        s = self.open()
+        self.mute(long_topic)
+        with self.assertRaises(store.TopicMuted):
+            s.log("Long", "Done.", topic=long_topic)
+
     def test_finish_of_a_work_whose_topic_was_muted_later_deletes_it(self):
         s = self.open()
         work = s.start("Plan the route", topic="Holiday trip")

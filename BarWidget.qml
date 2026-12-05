@@ -170,7 +170,7 @@ Ui.BarWidget {
   // moment later, outside the window's own signal handler.
   function windowClosed() {
     WindowHub.release(root)
-    Qt.callLater(function() { windowLoader.source = "" })
+    Qt.callLater(function() { if (!root.windowShown) windowLoader.source = "" })
   }
 
   // The theme's green for the "an agent is working" icon (colors.toml), as in the

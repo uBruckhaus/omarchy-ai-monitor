@@ -213,8 +213,8 @@ the clipboard (text is passed on stdin, never on a command line).
 | `~/Documents/AI Monitor/ai-monitor-<date>.md` | only when you press Save | the folder is created (or set to) 0700, the file 0600 |
 | the agent settings and rule files below, and `<file>.ai-monitor.bak` next to each | **only on Connect, Disconnect and Undo**, for that one agent | see below |
 
-Nothing else is written. Language and corners are kept in the widget's entry
-in the shell settings, which the shell itself writes. The ⓘ page's “More
+Nothing else is written. Language, corners, the panel's size and position and
+the window's size are kept in the widget's entry in the shell settings, which the shell itself writes. The ⓘ page's “More
 plugins” cards open `https://plugins.omarchy.org/…` in your browser only when
 you click one.
 
@@ -260,12 +260,14 @@ agent you act on; read while the panel is open, see above):
   `work_log`, `work_list`, `work_report`. Resources `aimonitor://active`,
   `aimonitor://recent`; prompts `finish_and_summarize`, `work_digest`.
 - **Files**:
-  - `scripts/store.py`: SQLite store (schema v2, additive migrations).
+  - `scripts/store.py`: SQLite store (schema v3, additive migrations).
   - `scripts/connect.py`: Connect, Disconnect, Undo and the copy guides.
   - `scripts/reports.py`: today, history, stats and export.
   - `scripts/monitor.py`: the panel's helper (JSON lines on stdin/stdout).
   - `BarWidget.qml`: the bar icon; it owns the one helper process.
-  - `Panel.qml`: the panel.
+  - `MonitorView.qml`: all pages, shared by the panel and the window.
+  - `Panel.qml`: the bar panel (size, position, corner grip).
+  - `MonitorWindow.qml`, `WindowHub.js`: the pop-out window (one per shell).
   - `Model.js`: the panel's pure view logic.
   - `I18n.js`: built from `~/Projects/omarchy-plugin-i18n/strings/ai_monitor.py`
     (do not edit it by hand).
