@@ -2267,12 +2267,12 @@ Panel {
                     width: (chart.width - chart.spacing * 6) / 7
                     spacing: Style.space(2)
                     Item {
-                      width: parent.width
+                      width: dayBar.width
                       height: chart.barArea
                       Column {
                         anchors.bottom: parent.bottom
                         anchors.horizontalCenter: parent.horizontalCenter
-                        width: parent.width * 0.6
+                        width: dayBar.width * 0.6
                         Repeater {
                           model: dayBar.modelData.parts.length > 0 ? dayBar.modelData.parts.slice().reverse()
                             : (dayBar.modelData.total > 0 ? [{ seconds: dayBar.modelData.total, color: root.dim }] : [])
