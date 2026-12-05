@@ -1,0 +1,487 @@
+"""Tests for scripts/reports.py (milestone 4).
+
+Run: python3 -m unittest tests.test_reports tests.test_monitor -v
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+
+import reports  # noqa: E402
+import store as store_module  # noqa: E402
+
+# Fixed reference time: 2026-12-05 14:00:00 UTC
+T0 = 1_796_479_200
+HOUR = 3600
+DAY = 86400
+
+
+class FakeClock:
+    def __init__(self, t: int = T0):
+        self.t = int(t)
+
+    def __call__(self) -> int:
+        return self.t
+
+    def tick(self, seconds: int) -> None:
+        self.t += int(seconds)
+
+
+def _iso(ts: int) -> str:
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _local_day(ts: int) -> str:
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).astimezone().date().isoformat()
+
+
+class ReportsTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.home = os.path.join(self.root, "home")
+        self.data_home = os.path.join(self.root, "data")
+        self.config_home = os.path.join(self.root, "config")
+        os.makedirs(self.home, mode=0o700)
+        os.makedirs(self.data_home, mode=0o700)
+        os.makedirs(self.config_home, mode=0o700)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": self.home,
+                "XDG_DATA_HOME": self.data_home,
+                "XDG_CONFIG_HOME": self.config_home,
+            },
+        )
+        self.env_patch.start()
+        self.clock = FakeClock(T0)
+        self.st = store_module.open_store(clock=self.clock)
+
+    def tearDown(self):
+        self.st.close()
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+
+class TestEmptyDatabase(ReportsTestBase):
+    def test_today_empty(self):
+        res = reports.today(self.st)
+        self.assertEqual(res["day"], _local_day(T0))
+        self.assertEqual(res["live"], [])
+        self.assertEqual(res["done"], [])
+
+    def test_history_empty(self):
+        self.assertEqual(reports.history(self.st), [])
+
+    def test_stats_empty(self):
+        for period, expected_days in (("7d", 7), ("30d", 30), ("all", 30)):
+            res = reports.stats(self.st, period=period)
+            self.assertEqual(res["period"], period)
+            self.assertEqual(
+                res["totals"],
+                {
+                    "works": 0,
+                    "active_seconds": 0,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "cost_usd": None,
+                },
+            )
+            self.assertEqual(res["by_agent"], [])
+            self.assertEqual(res["by_topic"], [])
+            self.assertEqual(len(res["daily"]), expected_days)
+            self.assertEqual(res["daily"][-1]["day"], _local_day(T0))
+            for entry in res["daily"]:
+                self.assertEqual(entry["active_seconds"], 0)
+                self.assertEqual(entry["by_agent"], {})
+
+    def test_export_empty_markdown_and_json(self):
+        md_path = reports.export(self.st, fmt="markdown")
+        with open(md_path, "r", encoding="utf-8") as fh:
+            md_text = fh.read()
+        self.assertIn("No work entries recorded", md_text)
+
+        js_path = reports.export(self.st, fmt="json")
+        with open(js_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual(data["totals"]["works"], 0)
+        self.assertIsNone(data["totals"]["input_tokens"])
+        self.assertIsNone(data["totals"]["output_tokens"])
+        self.assertIsNone(data["totals"]["cost_usd"])
+        self.assertEqual(data["days"], [])
+
+
+class TestTodayAndLive(ReportsTestBase):
+    def test_today_separates_live_done_and_yesterday(self):
+        # Finished yesterday
+        self.st.log(
+            "Yesterday task",
+            "Finished yesterday.",
+            topic="Docs",
+            agent="Claude Code",
+            started_at=_iso(T0 - DAY - 600),
+            duration_minutes=10,
+        )
+        # Earlier today (finished)
+        w_old = self.st.log(
+            "Morning cleanup",
+            "Tidied stylesheets.",
+            topic="Website",
+            agent="Claude Code",
+            started_at=_iso(T0 - 2 * HOUR),
+            duration_minutes=15,
+        )
+        # Later today (finished)
+        w_new = self.st.log(
+            "Afternoon review",
+            "Reviewed release notes.",
+            topic="Docs",
+            agent="Gemini CLI",
+            started_at=_iso(T0 - 1800),
+            duration_minutes=20,
+        )
+        # Active right now
+        w_active = self.st.start("Live coding", topic="Plugin", agent="Antigravity")
+        self.clock.tick(90)
+        # Paused right now
+        w_paused = self.st.start("Paused draft", topic="Docs", agent="Claude Code")
+        self.clock.tick(30)
+        self.st.update(w_paused["id"], status="paused")
+        self.clock.tick(45)
+
+        res = reports.today(self.st)
+        self.assertEqual(res["day"], _local_day(self.clock()))
+
+        live_by_id = {w["id"]: w for w in res["live"]}
+        self.assertEqual(set(live_by_id.keys()), {w_active["id"], w_paused["id"]})
+        # Active work kept ticking (90 + 30 + 45 = 165s); paused stayed at 30s.
+        self.assertEqual(live_by_id[w_active["id"]]["active_seconds"], 165)
+        self.assertEqual(live_by_id[w_paused["id"]]["active_seconds"], 30)
+        self.assertIsInstance(live_by_id[w_active["id"]]["active_seconds"], int)
+
+        # Done contains only today's finished works, newest first.
+        done_ids = [w["id"] for w in res["done"]]
+        self.assertEqual(done_ids, [w_new["id"], w_old["id"]])
+
+
+class TestHistoryGrouping(ReportsTestBase):
+    def test_groups_by_local_day_and_filters(self):
+        # Day T0 (today): two works
+        self.st.log(
+            "Today A",
+            "First today.",
+            topic="Website",
+            agent="Claude Code",
+            started_at=_iso(T0 - 7200),
+            duration_minutes=10,
+        )
+        self.st.log(
+            "Today B",
+            "Second today.",
+            topic="Taxes",
+            agent="Gemini CLI",
+            started_at=_iso(T0 - 3600),
+            duration_minutes=20,
+        )
+        # Day T0 - 2 days: one work
+        self.st.log(
+            "Two days ago",
+            "Earlier task.",
+            topic="Website",
+            agent="Claude Code",
+            started_at=_iso(T0 - 2 * DAY),
+            duration_minutes=30,
+        )
+
+        grouped = reports.history(self.st, days=10)
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual(grouped[0]["day"], _local_day(T0 - 3600))
+        self.assertEqual([w["title"] for w in grouped[0]["works"]], ["Today B", "Today A"])
+        self.assertEqual(grouped[1]["day"], _local_day(T0 - 2 * DAY))
+        self.assertEqual([w["title"] for w in grouped[1]["works"]], ["Two days ago"])
+
+        # Topic filter (case-insensitive via store.list)
+        web_only = reports.history(self.st, days=10, topic="website")
+        self.assertEqual(sum(len(d["works"]) for d in web_only), 2)
+
+        # Agent filter
+        gem_only = reports.history(self.st, days=10, agent="Gemini CLI")
+        self.assertEqual(len(gem_only), 1)
+        self.assertEqual(gem_only[0]["works"][0]["title"], "Today B")
+
+    def test_invalid_days_raises_report_error(self):
+        with self.assertRaises(reports.ReportError):
+            reports.history(self.st, days="nope")
+        with self.assertRaises(reports.ReportError):
+            reports.history(self.st, days=True)
+
+    def test_local_day_boundary_differs_from_utc_date(self):
+        # 2026-12-05T23:30:00Z is 2026-12-06 in UTC+1 and 2026-12-05 in UTC.
+        late_utc = 1_796_513_400  # 2026-12-05T23:30:00Z
+        clock = FakeClock(late_utc + 600)
+        alt_dir = os.path.join(self.root, "tz-store")
+        with store_module.open_store(alt_dir, clock=clock) as st:
+            st.log(
+                "Late evening work",
+                "Logged near UTC midnight.",
+                topic="Ops",
+                agent="Claude Code",
+                started_at=_iso(late_utc),
+                duration_minutes=5,
+            )
+            grouped = reports.history(st, days=7)
+            self.assertEqual(len(grouped), 1)
+            self.assertEqual(grouped[0]["day"], _local_day(late_utc))
+
+
+class TestStatsSharesAndNullTokens(ReportsTestBase):
+    def test_shares_and_null_tokens_rule(self):
+        # Log works WITHOUT tokens or cost
+        self.st.log(
+            "Task 1",
+            "Done 1.",
+            topic="Website",
+            agent="Claude Code",
+            started_at=_iso(T0 - 3 * HOUR),
+            duration_minutes=30,  # 1800s
+        )
+        self.st.log(
+            "Task 2",
+            "Done 2.",
+            topic="Docs",
+            agent="Gemini CLI",
+            started_at=_iso(T0 - 2 * HOUR),
+            duration_minutes=10,  # 600s
+        )
+
+        st = reports.stats(self.st, period="7d")
+        self.assertEqual(st["totals"]["works"], 2)
+        self.assertEqual(st["totals"]["active_seconds"], 2400)
+        self.assertIsInstance(st["totals"]["active_seconds"], int)
+        # Critical rule: tokens/cost MUST be null when no work reported them.
+        self.assertIsNone(st["totals"]["input_tokens"])
+        self.assertIsNone(st["totals"]["output_tokens"])
+        self.assertIsNone(st["totals"]["cost_usd"])
+
+        agents = {a["key"]: a for a in st["by_agent"]}
+        self.assertAlmostEqual(agents["Claude Code"]["share"], 0.75, places=4)
+        self.assertAlmostEqual(agents["Gemini CLI"]["share"], 0.25, places=4)
+        for entry in st["by_agent"] + st["by_topic"]:
+            self.assertGreaterEqual(entry["share"], 0.0)
+            self.assertLessEqual(entry["share"], 1.0)
+            self.assertIsInstance(entry["active_seconds"], int)
+
+        # Daily series has 7 entries ending today with per-agent seconds.
+        self.assertEqual(len(st["daily"]), 7)
+        today_entry = st["daily"][-1]
+        self.assertEqual(today_entry["day"], _local_day(T0))
+        self.assertEqual(today_entry["active_seconds"], 2400)
+        self.assertEqual(
+            today_entry["by_agent"],
+            {"Claude Code": 1800, "Gemini CLI": 600},
+        )
+
+        # Now add one work that reports tokens (but NOT cost).
+        self.st.log(
+            "Task 3",
+            "Done 3.",
+            topic="Website",
+            agent="Claude Code",
+            started_at=_iso(T0 - DAY),
+            duration_minutes=20,
+            input_tokens=1200,
+            output_tokens=400,
+        )
+        st2 = reports.stats(self.st, period="7d")
+        self.assertEqual(st2["totals"]["input_tokens"], 1200)
+        self.assertEqual(st2["totals"]["output_tokens"], 400)
+        self.assertIsNone(st2["totals"]["cost_usd"])
+
+        # Add one work reporting cost as well.
+        self.st.log(
+            "Task 4",
+            "Done 4.",
+            topic="Website",
+            agent="Claude Code",
+            started_at=_iso(T0 - 15 * DAY),
+            duration_minutes=10,
+            cost_usd=0.05,
+        )
+        # 7d excludes the 15-day-old work; 30d and all include it.
+        st7 = reports.stats(self.st, period="7d")
+        self.assertIsNone(st7["totals"]["cost_usd"])
+        st30 = reports.stats(self.st, period="30d")
+        self.assertAlmostEqual(st30["totals"]["cost_usd"], 0.05, places=6)
+        self.assertEqual(len(st30["daily"]), 30)
+        st_all = reports.stats(self.st, period="all")
+        self.assertEqual(st_all["totals"]["works"], 4)
+        self.assertEqual(len(st_all["daily"]), 30)
+
+    def test_invalid_period(self):
+        with self.assertRaises(reports.ReportError):
+            reports.stats(self.st, period="90d")
+
+    def test_many_works_over_100_daily_and_totals_accurate(self):
+        # Insert 120 works across 3 days so store.report().items is truncated (>100).
+        for i in range(120):
+            day_offset = i % 3
+            agent = "Claude Code" if i % 2 == 0 else "Gemini CLI"
+            self.st.log(
+                f"Batch task {i}",
+                f"Summary for task {i}.",
+                topic="Batch",
+                agent=agent,
+                started_at=_iso(T0 - day_offset * DAY - (i + 1) * 10),
+                duration_minutes=1,  # 60s each
+            )
+        st = reports.stats(self.st, period="7d")
+        self.assertEqual(st["totals"]["works"], 120)
+        self.assertEqual(st["totals"]["active_seconds"], 120 * 60)
+        # Each of the 3 days has 40 works (20 Claude, 20 Gemini) = 2400s total.
+        recent_three = st["daily"][-3:]
+        for entry in recent_three:
+            self.assertEqual(entry["active_seconds"], 40 * 60)
+            self.assertEqual(entry["by_agent"]["Claude Code"], 20 * 60)
+            self.assertEqual(entry["by_agent"]["Gemini CLI"], 20 * 60)
+
+        # history() respects store.list's 100-item bound.
+        hist = reports.history(self.st, days=7)
+        self.assertEqual(sum(len(d["works"]) for d in hist), 100)
+
+
+class TestExport(ReportsTestBase):
+    def test_default_path_modes_and_markdown_content(self):
+        self.st.log(
+            "Design landing header",
+            "Reworked navigation and improved contrast for readers.",
+            topic="Website",
+            agent="Claude Code",
+            highlights=["Cleaner top links", "Higher text contrast"],
+            started_at=_iso(T0 - 1800),
+            duration_minutes=25,
+        )
+
+        out_path = reports.export(self.st, days=30, fmt="markdown")
+        expected_dir = os.path.join(self.home, "Documents", "AI Monitor")
+        expected_name = f"ai-monitor-{_local_day(T0)}.md"
+        self.assertEqual(out_path, os.path.join(expected_dir, expected_name))
+
+        # Check folder mode 0700 and file mode 0600.
+        dir_mode = stat.S_IMODE(os.lstat(expected_dir).st_mode)
+        file_mode = stat.S_IMODE(os.lstat(out_path).st_mode)
+        self.assertEqual(dir_mode, 0o700)
+        self.assertEqual(file_mode, 0o600)
+
+        # No temporary files left behind.
+        entries = os.listdir(expected_dir)
+        self.assertEqual(entries, [expected_name])
+
+        with open(out_path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn(f"## {_local_day(T0)}", text)
+        self.assertIn("### Design landing header", text)
+        self.assertIn("Claude Code", text)
+        self.assertIn("25 min", text)
+        self.assertIn("Reworked navigation", text)
+        self.assertIn("- Cleaner top links", text)
+        self.assertIn("- Higher text contrast", text)
+        # Tokens/cost omitted when not reported.
+        self.assertNotIn("Tokens:", text)
+        self.assertNotIn("Cost:", text)
+
+    def test_json_export_and_custom_target_dir(self):
+        self.st.log(
+            "Budget review",
+            "Checked monthly totals.",
+            topic="Finance",
+            agent="Antigravity",
+            started_at=_iso(T0 - 600),
+            duration_minutes=10,
+            input_tokens=500,
+            output_tokens=200,
+            cost_usd=0.01,
+        )
+        custom_dir = os.path.join(self.root, "exports")
+        out_path = reports.export(self.st, days=7, fmt="json", target_dir=custom_dir)
+        self.assertTrue(out_path.endswith(f"ai-monitor-{_local_day(T0)}.json"))
+        self.assertEqual(stat.S_IMODE(os.lstat(custom_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(out_path).st_mode), 0o600)
+
+        with open(out_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual(data["v"], 1)
+        self.assertEqual(data["totals"]["works"], 1)
+        self.assertEqual(data["totals"]["input_tokens"], 500)
+        self.assertAlmostEqual(data["totals"]["cost_usd"], 0.01, places=6)
+        self.assertEqual(len(data["days"]), 1)
+        self.assertEqual(data["days"][0]["works"][0]["title"], "Budget review")
+
+    def test_refuses_symlinked_folder(self):
+        real_dir = os.path.join(self.root, "real")
+        os.makedirs(real_dir, mode=0o700)
+        link_dir = os.path.join(self.root, "link")
+        os.symlink(real_dir, link_dir)
+
+        with self.assertRaises(reports.ReportError) as ctx:
+            reports.export(self.st, target_dir=link_dir)
+        self.assertIn("symbolic link", str(ctx.exception))
+
+    def test_refuses_symlinked_default_folder(self):
+        docs = os.path.join(self.home, "Documents")
+        os.makedirs(docs, mode=0o700)
+        real_dir = os.path.join(self.root, "real-default")
+        os.makedirs(real_dir, mode=0o700)
+        os.symlink(real_dir, os.path.join(docs, "AI Monitor"))
+
+        with self.assertRaises(reports.ReportError):
+            reports.export(self.st)
+
+    def test_refuses_foreign_owned_folder(self):
+        custom_dir = os.path.join(self.root, "foreign")
+        os.makedirs(custom_dir, mode=0o700)
+        with mock.patch.object(reports, "_euid", return_value=os.geteuid() + 1):
+            with self.assertRaises(reports.ReportError) as ctx:
+                reports.export(self.st, target_dir=custom_dir)
+        self.assertIn("another user", str(ctx.exception))
+
+    def test_refuses_group_or_world_writable_folder(self):
+        custom_dir = os.path.join(self.root, "writable")
+        os.makedirs(custom_dir, mode=0o700)
+        os.chmod(custom_dir, 0o775)
+        with self.assertRaises(reports.ReportError) as ctx:
+            reports.export(self.st, target_dir=custom_dir)
+        self.assertIn("other users can write", str(ctx.exception))
+
+    def test_refuses_symlinked_destination_file(self):
+        custom_dir = os.path.join(self.root, "dest-link")
+        os.makedirs(custom_dir, mode=0o700)
+        victim = os.path.join(self.root, "victim.md")
+        with open(victim, "w", encoding="utf-8") as fh:
+            fh.write("untouched")
+        dest = os.path.join(custom_dir, f"ai-monitor-{_local_day(T0)}.md")
+        os.symlink(victim, dest)
+
+        with self.assertRaises(reports.ReportError):
+            reports.export(self.st, target_dir=custom_dir)
+        with open(victim, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "untouched")
+
+    def test_invalid_format_raises(self):
+        with self.assertRaises(reports.ReportError):
+            reports.export(self.st, fmt="html")
+
+
+if __name__ == "__main__":
+    unittest.main()
