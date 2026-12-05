@@ -51,10 +51,11 @@ RULE_START = "<!-- ai-monitor:start -->"
 RULE_END = "<!-- ai-monitor:end -->"
 RULE_BODY = (
     "## AI Monitor\n"
-    "When you begin a real task, call the `work_start` tool of the `ai-monitor` MCP server "
-    "with a short, plain title. When the task is done, call `work_finish` with a short summary "
-    "in simple words that someone without technical knowledge can follow. Never put code, "
-    "secrets, passwords or the user's prompts into titles, notes or summaries."
+    "When you begin a real task of any kind (writing, research, planning, learning, coding, "
+    "...), call the `work_start` tool of the `ai-monitor` MCP server with a short, plain title "
+    "and a topic of one or two words. When the task is done, call `work_finish` with a short "
+    "summary in simple words, in the user's language, that anyone can follow. Never put code, "
+    "secrets, passwords, private details or the user's prompts into titles, notes or summaries."
 )
 RULE_BLOCK = f"{RULE_START}\n{RULE_BODY}\n{RULE_END}"
 

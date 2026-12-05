@@ -40,12 +40,15 @@ INTERNAL_ERROR = -32603
 RESOURCE_NOT_FOUND = -32002
 
 INSTRUCTIONS = (
-    "AI Monitor keeps a readable work log for the user (titles, plain-language "
-    "summaries, times, optional token counts) in a database in the user's data folder. "
-    "Call work_start with a short plain-language title at the beginning of a real task "
-    "(skip quick questions). Use work_update for notable milestones or to pause. "
-    "At the end call work_finish with a 1-3 sentence summary a non-programmer understands: "
-    "no code, no diffs, no file paths, no secrets, no copies of the user's prompts. "
+    "AI Monitor keeps a readable log of the work the user does with AI, any kind of work: "
+    "writing, research, planning, learning, translating, office and home tasks, coding. "
+    "It stores titles, short summaries, times and token counts in the user's data folder. "
+    "Call work_start at the beginning of a real task (skip quick questions) with a short, "
+    "plain title and a topic of one or two words (for example 'Newsletter', 'Holiday trip', "
+    "'Website'). Use work_update for notable steps or to pause. "
+    "At the end call work_finish with a 1-3 sentence summary anyone understands, in the "
+    "user's language: what was done and what it is good for. No code, no file paths, no "
+    "secrets, no copies of the user's prompts or private details. "
     "For a small task that is already done, call work_log once instead."
 )
 
@@ -163,8 +166,8 @@ TOOLS = [
     {
         "name": "work_start",
         "title": "Start a work entry",
-        "description": "Start logging a real task. Give a short plain-language title "
-                       "a non-programmer understands. Returns the work id.",
+        "description": "Start logging a real task of any kind (writing, research, planning, "
+                       "coding, ...). Give a short plain title anyone understands. Returns the work id.",
         "fields": {
             "title": _s(160, "What you are going to do, in plain words."),
             "topic": _TOPIC,
@@ -200,8 +203,8 @@ TOOLS = [
     {
         "name": "work_finish",
         "title": "Finish a work entry",
-        "description": "Close an open work with a 1-3 sentence summary a non-programmer "
-                       "understands. No code, no diffs, no secrets, no prompts.",
+        "description": "Close an open work with a 1-3 sentence summary anyone "
+                       "understands. No code, no secrets, no prompts.",
         "fields": {
             "work_id": _WORK_ID,
             "summary": _s(2000, "What was accomplished, in 1-3 plain sentences."),
@@ -748,7 +751,7 @@ class MCPServer:
                 raise _ProtocolError(INVALID_PARAMS, "Invalid params: bad work_id")
             text = (
                 "Please close %s in AI Monitor. Write a friendly summary of 1-2 sentences "
-                "that someone without programming knowledge understands: what was done and "
+                "that anyone understands, in the user's language: what was done and "
                 "why it helps. Add 1-5 short highlights as plain bullets. Do not include code, "
                 "diffs, file paths, secrets or the user's prompts. Then call %s with the "
                 "summary, the highlights and the outcome (done, partial or cancelled)."
