@@ -58,7 +58,9 @@ const gBig = M.mapGeometry(900, 900, 1)
 assert.strictEqual(gBig.hubR, 56)
 assert.strictEqual(gBig.nodeD, 54)
 assert.ok(M.mapGeometry(410, 300, 2).hubR === 72, "minimums follow the shell's scale")
-for (const [w, h] of [[340, 300], [410, 300], [560, 380], [860, 585], [860, 900], [600, 1000], [300, 300]]) {
+// Wide panel: the map sits in the left pane (56 % of 680..900 px).
+for (const [w, h] of [[340, 300], [410, 300], [560, 380], [860, 585], [860, 900], [600, 1000], [300, 300],
+                      [374, 340], [496, 460], [496, 520], [374, 900]]) {
   const g = M.mapGeometry(w, h, 1)
   const label = 16
   assert.ok(g.ringR > g.hubR + g.nodeD / 2, `ring clear of the hub at ${w}x${h}`)
@@ -100,6 +102,37 @@ assert.deepStrictEqual(M.dayBlocks([], "bad", 0), [])
 const running = M.dayBlocks([{ started_at: at(10, 0), ended_at: null, agent: "claude" }], day, new Date(2026, 11, 5, 16, 0).getTime())
 assert.ok(Math.abs(running[0].to - 16 / 24) < 1e-9)
 
+// Lanes: without splitLanes all in lane 0; with it, overlapping works split in two.
+assert.ok(blocks.every(b => b.lane === 0 && b.lanes === 1))
+const laneWorks = [
+  { started_at: at(9, 0), ended_at: at(11, 0), agent: "claude" },   // A
+  { started_at: at(10, 0), ended_at: at(12, 0), agent: "goose" },   // B overlaps A
+  { started_at: at(11, 30), ended_at: at(13, 0), agent: "codex" },  // C: A has ended, B not
+  { started_at: at(14, 0), ended_at: at(15, 0), agent: "agy" },     // D: free again
+]
+const lanes = M.dayBlocks(laneWorks, day, Date.now(), true)
+assert.deepStrictEqual(lanes.map(b => b.work.agent), ["claude", "goose", "codex", "agy"])  // input order kept
+assert.deepStrictEqual(lanes.map(b => b.lane), [0, 1, 0, 0])
+assert.ok(lanes.every(b => b.lanes === 2))
+assert.deepStrictEqual(M.dayBlocks(laneWorks, day, Date.now(), false).map(b => b.lane), [0, 0, 0, 0])
+// No overlap: one lane even when splitting; back-to-back works do not overlap.
+const seq = M.dayBlocks([
+  { started_at: at(8, 0), ended_at: at(9, 0), agent: "claude" },
+  { started_at: at(9, 0), ended_at: at(10, 0), agent: "claude" },
+], day, Date.now(), true)
+assert.deepStrictEqual(seq.map(b => [b.lane, b.lanes]), [[0, 1], [0, 1]])
+// Three at once: the third takes the lane that frees up first.
+const three = M.dayBlocks([
+  { started_at: at(9, 0), ended_at: at(12, 0), agent: "claude" },
+  { started_at: at(9, 30), ended_at: at(10, 0), agent: "goose" },
+  { started_at: at(9, 45), ended_at: at(11, 0), agent: "codex" },
+], day, Date.now(), true)
+assert.deepStrictEqual(three.map(b => b.lane), [0, 1, 1])
+// Unsorted input gets the same lanes as sorted input.
+const rev = M.dayBlocks(laneWorks.slice().reverse(), day, Date.now(), true)
+assert.deepStrictEqual(rev.map(b => b.lane), [0, 0, 1, 0])
+assert.deepStrictEqual(M.dayBlocks([laneWorks[0]], day, Date.now(), true).map(b => [b.lane, b.lanes]), [[0, 1]])
+
 // Daily bars: last N days, stacked parts, max.
 const bars = M.dailyBars([
   { day: "a", active_seconds: 10, by_agent: {} },
@@ -109,6 +142,11 @@ const bars = M.dailyBars([
 assert.deepStrictEqual(bars.bars.map(b => b.day), ["b", "c"])
 assert.strictEqual(bars.max, 300)
 assert.deepStrictEqual(bars.bars[0].parts.map(p => p.agent), ["claude-code", "goose"])
+// The 30-day series of stats (30d / all) gives 30 bars; fewer days give what there is.
+const month = Array.from({ length: 30 }, (_, i) => ({ day: "d" + i, active_seconds: i * 60, by_agent: { claude: i * 60 } }))
+assert.strictEqual(M.dailyBars(month, 30).bars.length, 30)
+assert.strictEqual(M.dailyBars(month, 30).max, 29 * 60)
+assert.strictEqual(M.dailyBars(month.slice(0, 5), 30).bars.length, 5)
 
 // Filter choices: distinct, case-insensitive, merged, sorted.
 const days = [{ works: [{ topic: "Web" }, { topic: "web" }, { topic: "Api" }, { topic: "" }] }]

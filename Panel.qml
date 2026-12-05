@@ -978,6 +978,128 @@ Panel {
     }
   }
 
+  // The day from 0 to 24 h, one coloured block per work (colour = agent). On a
+  // wide panel: a taller bar, overlapping works in two lanes, 3-hour guides, the
+  // title inside blocks wide enough for it, and a click opens the work's card.
+  // `nowMs` should be root.minuteMs, so the clock tick does not rebuild the blocks.
+  component DayTimeline: Item {
+    id: timeline
+    property var works: []
+    property string day: ""
+    property real nowMs: 0
+    property bool wideMode: false
+    // Hidden pages build no blocks (a live resize would rebuild them all).
+    readonly property var blocks: timeline.visible ? Model.dayBlocks(timeline.works, timeline.day, timeline.nowMs, timeline.wideMode) : []
+    readonly property int lanes: timeline.blocks.length > 0 ? timeline.blocks[0].lanes : 1
+    readonly property real barHeight: !timeline.wideMode ? Style.space(10) : (timeline.lanes > 1 ? Style.space(28) : Style.space(22))
+    implicitHeight: track.height + tickRow.height + Style.space(2)
+    height: implicitHeight
+    Rectangle {
+      id: track
+      width: timeline.width
+      height: timeline.barHeight
+      radius: Math.min(root.corners.small, height / 2)
+      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
+      Repeater {
+        model: timeline.wideMode ? [3, 6, 9, 12, 15, 18, 21] : []
+        Rectangle {
+          required property var modelData
+          x: track ? Math.round(track.width * modelData / 24) : 0
+          width: 1
+          height: track ? track.height : 0
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
+        }
+      }
+      Repeater {
+        model: timeline.blocks
+        Rectangle {
+          id: block
+          required property var modelData
+          readonly property real laneGap: Style.space(2)
+          readonly property real laneHeight: track ? (block.modelData.lanes > 1 ? (track.height - block.laneGap) / 2 : track.height) : 0
+          x: track ? track.width * block.modelData.from : 0
+          y: block.modelData.lane * (block.laneHeight + block.laneGap)
+          width: Math.max(Style.space(2), (track ? track.width : 0) * (block.modelData.to - block.modelData.from))
+          height: block.laneHeight
+          radius: Math.min(root.corners.small, height / 2)
+          color: block.modelData.color
+          opacity: blockMouse.containsMouse ? 1 : 0.85
+          clip: true
+          Text {
+            visible: timeline.wideMode && block.width >= Style.space(56) && block.height >= implicitHeight
+            anchors.verticalCenter: parent.verticalCenter
+            x: Style.space(4)
+            width: block.width - Style.space(8)
+            textFormat: Text.PlainText
+            text: block.modelData.work.title || block.modelData.work.topic || root.t("untitled")
+            elide: Text.ElideRight
+            color: Qt.rgba(0, 0, 0, 0.85)
+            font.family: root.font
+            font.pixelSize: Style.font.caption * 0.85
+          }
+          MouseArea {
+            id: blockMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: timeline.wideMode ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: if (timeline.wideMode && block.modelData.work.id) root.toggleExpanded(block.modelData.work.id)
+          }
+          PanelToolTip {
+            visible: blockMouse.containsMouse
+            text: root.spanText(block.modelData.work) + "  " + (block.modelData.work.title || root.t("untitled"))
+              + "\n" + (block.modelData.work.agent || root.t("unknownAgent")) + " · " + root.durationText(block.modelData.work.active_seconds)
+            fontFamily: root.font
+          }
+        }
+      }
+    }
+    Item {
+      id: tickRow
+      anchors.top: track.bottom
+      anchors.topMargin: Style.space(2)
+      width: timeline.width
+      height: Math.round(Style.font.caption * 0.85) + Style.space(4)
+      Repeater {
+        model: timeline.wideMode ? [0, 3, 6, 9, 12, 15, 18, 21, 24] : [0, 6, 12, 18, 24]
+        Text {
+          required property var modelData
+          x: tickRow ? Math.max(0, Math.min(tickRow.width - implicitWidth, tickRow.width * modelData / 24 - implicitWidth / 2)) : 0
+          textFormat: Text.PlainText
+          text: String(modelData)
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.caption * 0.85
+        }
+      }
+    }
+  }
+
+  // Copy as text and Save (History: at the bottom, or in the filter line when wide).
+  component HistoryActions: Row {
+    spacing: Style.space(8)
+    Button {
+      text: root.historyCopied ? root.t("copied") : root.t("copyText")
+      iconText: root.glyph(root.historyCopied ? 0xF012C : 0xF018F)
+      bordered: true
+      radius: root.corners.control
+      foreground: root.fg
+      fontFamily: root.font
+      enabled: root.historyData.length > 0
+      tooltipText: root.t("copyTextTip")
+      onClicked: root.copyHistory()
+    }
+    Button {
+      text: root.t("save")
+      iconText: "\u{F0193}"
+      bordered: true
+      radius: root.corners.control
+      foreground: root.fg
+      fontFamily: root.font
+      tooltipText: root.tn("saveTip", root.historyDays)
+      onClicked: root.saveHistory()
+    }
+  }
+
   // A running or paused work with its live clock (Today, and the Map overview).
   component LiveCard: Rectangle {
     id: liveCard
@@ -2383,6 +2505,16 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
+              // Wide panel: today's timeline on top (running works reach up to now).
+              DayTimeline {
+                visible: root.wide && root.liveWorks.length + root.doneToday.length > 0
+                width: todayPage.width
+                works: root.liveWorks.concat(root.doneToday)
+                day: root.todayDay
+                nowMs: root.minuteMs
+                wideMode: true
+              }
+
               PanelSectionHeader { text: root.t("runningNow").toUpperCase(); foreground: root.fg; fontFamily: root.font }
               Caption {
                 visible: root.liveWorks.length === 0
@@ -2427,66 +2559,85 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
 
-              Flow {
+              // Filters; on a wide panel Copy and Save sit on the same line, right.
+              Item {
+                id: historyBar
                 width: parent.width
-                spacing: Style.space(8)
-                CompactDropdown {
-                  id: daysPicker
-                  width: fitWidth
-                  fontSize: Style.font.caption
-                  rowHeight: Style.font.caption + Style.space(12)
-                  popupRowHeight: Style.font.caption + Style.space(14)
-                  controlRadius: root.corners.control
-                  popupRadius: root.corners.radius
-                  showLabel: false
-                  fontFamily: root.font
-                  options: [7, 30, 90, 365].map(function(n) { return { value: String(n), label: root.tn("lastDays", n) } })
-                  value: String(root.historyDays)
-                  onChanged: function(picked) {
-                    root.historyDays = Number(picked)
-                    daysPicker.value = Qt.binding(function() { return String(root.historyDays) })
-                    root.exportMessage = ""
-                    root.requestHistory()
+                height: Math.max(historyFilters.implicitHeight, historyTopActions.visible ? historyTopActions.implicitHeight : 0)
+                Flow {
+                  id: historyFilters
+                  width: historyTopActions.visible ? Math.max(0, historyBar.width - historyTopActions.implicitWidth - root.colGap) : historyBar.width
+                  spacing: Style.space(8)
+                  CompactDropdown {
+                    id: daysPicker
+                    width: fitWidth
+                    fontSize: Style.font.caption
+                    rowHeight: Style.font.caption + Style.space(12)
+                    popupRowHeight: Style.font.caption + Style.space(14)
+                    controlRadius: root.corners.control
+                    popupRadius: root.corners.radius
+                    showLabel: false
+                    fontFamily: root.font
+                    options: [7, 30, 90, 365].map(function(n) { return { value: String(n), label: root.tn("lastDays", n) } })
+                    value: String(root.historyDays)
+                    onChanged: function(picked) {
+                      root.historyDays = Number(picked)
+                      daysPicker.value = Qt.binding(function() { return String(root.historyDays) })
+                      root.exportMessage = ""
+                      root.requestHistory()
+                    }
+                  }
+                  CompactDropdown {
+                    id: topicPicker
+                    width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
+                    fontSize: Style.font.caption
+                    rowHeight: Style.font.caption + Style.space(12)
+                    popupRowHeight: Style.font.caption + Style.space(14)
+                    controlRadius: root.corners.control
+                    popupRadius: root.corners.radius
+                    showLabel: false
+                    fontFamily: root.font
+                    options: [{ value: "*", label: root.t("allTopics") }]
+                      .concat(root.knownTopics.map(function(x) { return { value: x, label: x } }))
+                    value: root.historyTopic === "" ? "*" : root.historyTopic
+                    onChanged: function(picked) {
+                      root.historyTopic = picked === "*" ? "" : picked
+                      topicPicker.value = Qt.binding(function() { return root.historyTopic === "" ? "*" : root.historyTopic })
+                      root.requestHistory()
+                    }
+                  }
+                  CompactDropdown {
+                    id: agentPicker
+                    width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
+                    fontSize: Style.font.caption
+                    rowHeight: Style.font.caption + Style.space(12)
+                    popupRowHeight: Style.font.caption + Style.space(14)
+                    controlRadius: root.corners.control
+                    popupRadius: root.corners.radius
+                    showLabel: false
+                    fontFamily: root.font
+                    options: [{ value: "*", label: root.t("allAgents") }]
+                      .concat(root.knownAgents.map(function(x) { return { value: x, label: x } }))
+                    value: root.historyAgent === "" ? "*" : root.historyAgent
+                    onChanged: function(picked) {
+                      root.historyAgent = picked === "*" ? "" : picked
+                      agentPicker.value = Qt.binding(function() { return root.historyAgent === "" ? "*" : root.historyAgent })
+                      root.requestHistory()
+                    }
                   }
                 }
-                CompactDropdown {
-                  id: topicPicker
-                  width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
-                  fontSize: Style.font.caption
-                  rowHeight: Style.font.caption + Style.space(12)
-                  popupRowHeight: Style.font.caption + Style.space(14)
-                  controlRadius: root.corners.control
-                  popupRadius: root.corners.radius
-                  showLabel: false
-                  fontFamily: root.font
-                  options: [{ value: "*", label: root.t("allTopics") }]
-                    .concat(root.knownTopics.map(function(x) { return { value: x, label: x } }))
-                  value: root.historyTopic === "" ? "*" : root.historyTopic
-                  onChanged: function(picked) {
-                    root.historyTopic = picked === "*" ? "" : picked
-                    topicPicker.value = Qt.binding(function() { return root.historyTopic === "" ? "*" : root.historyTopic })
-                    root.requestHistory()
-                  }
+                HistoryActions {
+                  id: historyTopActions
+                  visible: root.wide
+                  anchors.right: parent.right
                 }
-                CompactDropdown {
-                  id: agentPicker
-                  width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
-                  fontSize: Style.font.caption
-                  rowHeight: Style.font.caption + Style.space(12)
-                  popupRowHeight: Style.font.caption + Style.space(14)
-                  controlRadius: root.corners.control
-                  popupRadius: root.corners.radius
-                  showLabel: false
-                  fontFamily: root.font
-                  options: [{ value: "*", label: root.t("allAgents") }]
-                    .concat(root.knownAgents.map(function(x) { return { value: x, label: x } }))
-                  value: root.historyAgent === "" ? "*" : root.historyAgent
-                  onChanged: function(picked) {
-                    root.historyAgent = picked === "*" ? "" : picked
-                    agentPicker.value = Qt.binding(function() { return root.historyAgent === "" ? "*" : root.historyAgent })
-                    root.requestHistory()
-                  }
-                }
+              }
+              Caption {
+                visible: root.wide && root.exportMessage !== ""
+                width: parent.width
+                wrapMode: Text.WrapAnywhere
+                text: root.exportMessage
+                color: root.exportUrgent ? Commons.Color.urgent : root.fg
               }
 
               Caption {
@@ -2540,70 +2691,21 @@ Panel {
                     }
                   }
 
-                  // The day from 0 to 24 h, one coloured block per work (colour = agent).
-                  Item {
-                    width: parent.width
-                    height: track.height + tickRow.height + Style.space(2)
-                    Rectangle {
-                      id: track
-                      width: parent.width
-                      height: Style.space(10)
-                      radius: Math.min(root.corners.small, height / 2)
-                      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
-                      Repeater {
-                        model: Model.dayBlocks(dayBlock.works, dayBlock.modelData.day, root.nowMs)
-                        Rectangle {
-                          id: block
-                          required property var modelData
-                          x: track.width * modelData.from
-                          width: Math.max(Style.space(2), track.width * (modelData.to - modelData.from))
-                          height: track.height
-                          radius: Math.min(root.corners.small, height / 2)
-                          color: modelData.color
-                          opacity: blockMouse.containsMouse ? 1 : 0.85
-                          MouseArea {
-                            id: blockMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                          }
-                          PanelToolTip {
-                            visible: blockMouse.containsMouse
-                            text: root.spanText(block.modelData.work) + "  " + (block.modelData.work.title || root.t("untitled"))
-                              + "\n" + (block.modelData.work.agent || root.t("unknownAgent")) + " · " + root.durationText(block.modelData.work.active_seconds)
-                            fontFamily: root.font
-                          }
-                        }
-                      }
-                    }
-                    Item {
-                      id: tickRow
-                      anchors.top: track.bottom
-                      anchors.topMargin: Style.space(2)
-                      width: parent.width
-                      height: Math.round(Style.font.caption * 0.85) + Style.space(4)
-                      Repeater {
-                        model: [0, 6, 12, 18, 24]
-                        Text {
-                          required property var modelData
-                          x: Math.max(0, Math.min(tickRow.width - implicitWidth, tickRow.width * modelData / 24 - implicitWidth / 2))
-                          textFormat: Text.PlainText
-                          text: String(modelData)
-                          color: root.dim
-                          font.family: root.font
-                          font.pixelSize: Style.font.caption * 0.85
-                        }
-                      }
-                    }
+                  DayTimeline {
+                    width: dayBlock.width
+                    works: dayBlock.works
+                    day: dayBlock.modelData.day
+                    nowMs: root.minuteMs
+                    wideMode: root.wide
                   }
 
-                  Repeater {
-                    model: dayBlock.works
-                    WorkCard {
-                      required property var modelData
-                      width: dayBlock.width
-                      compact: true
-                      work: modelData
-                    }
+                  WorkGrid {
+                    visible: dayBlock.works.length > 0
+                    width: dayBlock.width
+                    twoColumns: root.wide
+                    compact: !root.wide
+                    rowGap: dayBlock.spacing
+                    works: dayBlock.works
                   }
                 }
               }
@@ -2614,33 +2716,10 @@ Panel {
                 text: root.t("historyTruncated")
               }
 
-              PanelSeparator { width: parent.width; foreground: root.fg }
-              Row {
-                spacing: Style.space(8)
-                Button {
-                  text: root.historyCopied ? root.t("copied") : root.t("copyText")
-                  iconText: root.glyph(root.historyCopied ? 0xF012C : 0xF018F)
-                  bordered: true
-                  radius: root.corners.control
-                  foreground: root.fg
-                  fontFamily: root.font
-                  enabled: root.historyData.length > 0
-                  tooltipText: root.t("copyTextTip")
-                  onClicked: root.copyHistory()
-                }
-                Button {
-                  text: root.t("save")
-                  iconText: "\u{F0193}"
-                  bordered: true
-                  radius: root.corners.control
-                  foreground: root.fg
-                  fontFamily: root.font
-                  tooltipText: root.tn("saveTip", root.historyDays)
-                  onClicked: root.saveHistory()
-                }
-              }
+              PanelSeparator { visible: !root.wide; width: parent.width; foreground: root.fg }
+              HistoryActions { visible: !root.wide }
               Caption {
-                visible: root.exportMessage !== ""
+                visible: !root.wide && root.exportMessage !== ""
                 width: parent.width
                 wrapMode: Text.WrapAnywhere
                 text: root.exportMessage

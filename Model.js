@@ -133,9 +133,13 @@ function localDay(date) {
 }
 
 // Blocks on a 24-hour bar for the works of one local day ("YYYY-MM-DD"):
-// [{from, to (0..1), color, work}]. A work that crosses midnight is cut at the
-// day's edges; very short works get a visible minimum width.
-function dayBlocks(works, day, nowMs) {
+// [{from, to (0..1), color, work, lane, lanes}], in the order of `works`. A work
+// that crosses midnight is cut at the day's edges; very short works get a visible
+// minimum width. With splitLanes, works that overlap in time go into two lanes
+// (lane 0 on top, lane 1 below; lanes = 2 on every block once one needed the
+// second lane); a third overlapping work takes the lane that frees up first.
+// Without splitLanes every block has lane 0 and lanes 1.
+function dayBlocks(works, day, nowMs, splitLanes) {
   var parts = String(day || "").split("-")
   if (parts.length !== 3) return []
   var start = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])).getTime()
@@ -151,8 +155,19 @@ function dayBlocks(works, day, nowMs) {
     if (to < start || from > end) return
     var f = (from - start) / span
     var t = Math.max(f + 0.004, (to - start) / span)
-    out.push({ from: f, to: Math.min(1, t), color: agentColor(w.agent), work: w })
+    out.push({ from: f, to: Math.min(1, t), color: agentColor(w.agent), work: w, lane: 0, lanes: 1 })
   })
+  if (!splitLanes || out.length < 2) return out
+  var order = out.slice().sort(function(x, y) { return x.from - y.from || x.to - y.to })
+  var ends = [-1, -1]
+  var used = 1
+  order.forEach(function(blk) {
+    var lane = ends[0] <= blk.from ? 0 : (ends[1] <= blk.from ? 1 : (ends[1] < ends[0] ? 1 : 0))
+    blk.lane = lane
+    ends[lane] = Math.max(ends[lane], blk.to)
+    if (lane === 1) used = 2
+  })
+  out.forEach(function(blk) { blk.lanes = used })
   return out
 }
 
