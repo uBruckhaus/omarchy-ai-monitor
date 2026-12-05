@@ -119,7 +119,7 @@ House layout (`PanelHero` + gear → Settings; `PageTab`s in main view):
 5. **Orphan detection without process signalling:**
    - Never call `os.kill` on client PIDs. Check `/proc/<pid>/stat` (own UID + matching starttime) read-only to auto-close dead-server sessions.
 6. **Clean static baseline:**
-   - Zero `shell=True`/`sh -c`, zero network access in v1, zero privilege words (`sudo`/`pkexec`/`doas`/`run0`) anywhere in code, comments, tests, or README.
+   - Zero `shell=True`/`sh -c`, zero network access in v1, zero privilege-escalation tool names anywhere in code, comments, tests, or README.
 
 ### Cut for v1
 - Passive transcript scrapers & Claude/Codex lifecycle hooks (v2).
