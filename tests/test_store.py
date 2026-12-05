@@ -219,7 +219,7 @@ class MigrationTest(StoreTestCase):
         sqlite3.connect(db).close()
         os.chmod(db, 0o600)
         s = self.open(d)
-        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
         s.start("Works after migration")
 
     def test_migration_hook_runs_additive_steps_in_order(self):
@@ -227,17 +227,17 @@ class MigrationTest(StoreTestCase):
         self.open(d).close()
         seen = []
 
-        def to_3(conn):
-            seen.append(3)
+        def to_4(conn):
+            seen.append(4)
             conn.execute("ALTER TABLE works ADD COLUMN extra TEXT")
 
-        with mock.patch.dict(store.MIGRATIONS, {3: to_3}):
+        with mock.patch.dict(store.MIGRATIONS, {4: to_4}):
             conn = sqlite3.connect(os.path.join(d, "ai-monitor.sqlite3"), isolation_level=None)
             try:
-                store._migrate(conn, target=3)
-                store._migrate(conn, target=3)  # second run is a no-op
-                self.assertEqual(seen, [3])
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+                store._migrate(conn, target=4)
+                store._migrate(conn, target=4)  # second run is a no-op
+                self.assertEqual(seen, [4])
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
             finally:
                 conn.close()
         # Code for version 2 keeps working on the newer, additive schema.
@@ -644,7 +644,7 @@ class ReportTest(StoreTestCase):
         self.assertEqual([g["key"] for g in r["groups"]], ["Kitchen", "Garden"])
         r = s.report(group_by="agent")
         self.assertEqual({g["key"]: g["works"] for g in r["groups"]},
-                         {"codex": 3, "claude-code": 1})
+                         {"codex": 3, "Claude Code": 1})
         r = s.report(group_by="day", agent="codex")
         self.assertEqual(sum(g["works"] for g in r["groups"]), 3)
         self.assertEqual(r["period"]["days"], 7)
@@ -974,9 +974,10 @@ class BillingTest(StoreTestCase):
         conn.close()
         os.chmod(db, 0o600)
         s = self.open(d)
-        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(s._conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
         old = s.get("w-1")
         self.assertEqual(old["title"], "Old work")
+        self.assertEqual(old["agent"], "Claude Code")  # migration 3: client name -> readable name
         self.assertIsNone(old["billing"])
         self.billing({"claude": {"type": "local"}})
         self.assertEqual(s.start("New", agent="claude")["billing"], "local")
@@ -1171,6 +1172,25 @@ class WalVanishesTest(unittest.TestCase):
 
             with mock.patch.object(store.os, "open", side_effect=vanish):
                 self.assertFalse(store._check_db_file(path, "database file"))
+
+
+
+class AgentLabelTest(unittest.TestCase):
+    def test_known_client_names_become_readable(self):
+        self.assertEqual(store.agent_label("claude-code"), "Claude Code")
+        self.assertEqual(store.agent_label("Codex-MCP-Client"), "Codex")
+        self.assertEqual(store.agent_label("antigravity-client"), "Antigravity")
+        self.assertEqual(store.agent_label("My own agent"), "My own agent")
+        self.assertEqual(store.agent_label("claude-desktop"), "claude-desktop")
+
+    def test_start_and_log_store_the_readable_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = store.open_store(os.path.join(tmp, "d"))
+            try:
+                self.assertEqual(s.start("A", agent="claude-code")["agent"], "Claude Code")
+                self.assertEqual(s.log("B", "done", agent="codex-mcp-client")["agent"], "Codex")
+            finally:
+                s.close()
 
 
 if __name__ == "__main__":

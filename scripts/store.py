@@ -46,7 +46,7 @@ __all__ = [
 # Constants
 # --------------------------------------------------------------------------
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 APP_DIR = "ai-monitor"
 DB_NAME = "ai-monitor.sqlite3"
 CONFIG_NAME = "config.json"
@@ -112,6 +112,27 @@ AGENT_ALIASES = (
     ("codex", re.compile(r"codex", re.I)),
     ("goose", re.compile(r"goose", re.I)),
 )
+
+# MCP client names (clientInfo.name) of the known agents -> the name people know.
+# Only exact client names: anything else (an agent's own wording) stays as it is.
+CLIENT_LABELS = {
+    "claude-code": "Claude Code",
+    "codex-mcp-client": "Codex",
+    "antigravity-client": "Antigravity",
+    "gemini-cli-mcp-client": "Gemini CLI",
+    "opencode": "OpenCode",
+    "lmstudio": "LM Studio",
+    "lm-studio": "LM Studio",
+    "goose": "Goose",
+}
+
+
+def agent_label(name):
+    """The readable agent name for a known MCP client name; other names unchanged."""
+    if not isinstance(name, str):
+        return name
+    return CLIENT_LABELS.get(name.strip().lower(), name)
+
 
 _PUBLIC_COLUMNS = (
     "id", "title", "topic", "description", "summary", "status", "outcome",
@@ -638,8 +659,14 @@ def _migrate_to_2(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE works ADD COLUMN billing_plan TEXT")
 
 
+def _migrate_to_3(conn: sqlite3.Connection) -> None:
+    """Known MCP client names (e.g. "claude-code") become readable agent names."""
+    for client, label in CLIENT_LABELS.items():
+        conn.execute("UPDATE works SET agent = ? WHERE lower(agent) = ?", (label, client))
+
+
 # Additive-only migrations: version -> function bringing the schema to it.
-MIGRATIONS = {1: _migrate_to_1, 2: _migrate_to_2}
+MIGRATIONS = {1: _migrate_to_1, 2: _migrate_to_2, 3: _migrate_to_3}
 
 
 def _user_version(conn) -> int:
@@ -868,7 +895,7 @@ class Store:
                                                   casefold_dedupe=True)[:MAX_TAGS]),
             "status": "active",
             "outcome": None,
-            "agent": sanitize_text(agent, CAPS["agent"]) or None,
+            "agent": agent_label(sanitize_text(agent, CAPS["agent"])) or None,
             "model": sanitize_text(model, CAPS["model"]) or None,
             "client": sanitize_text(client, CAPS["client"]) or None,
             "language": sanitize_text(language, CAPS["language"]) or None,
@@ -1025,7 +1052,7 @@ class Store:
                 sanitize_list(tags, CAPS["tag"], MAX_TAGS, casefold_dedupe=True)[:MAX_TAGS]),
             "status": "done",
             "outcome": outcome,
-            "agent": sanitize_text(agent, CAPS["agent"]) or None,
+            "agent": agent_label(sanitize_text(agent, CAPS["agent"])) or None,
             "model": sanitize_text(model, CAPS["model"]) or None,
             "client": sanitize_text(client, CAPS["client"]) or None,
             "language": None,
