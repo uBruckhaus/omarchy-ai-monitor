@@ -569,7 +569,7 @@ Panel {
     signal back()
     width: parent ? parent.width : 300
     spacing: Style.space(12)
-    PanelSeparator { width: parent.width; foreground: root.fg }
+    PanelSeparator { width: parent ? parent.width : 0; foreground: root.fg }
     Row {
       spacing: Style.space(12)
       Button {
@@ -594,7 +594,7 @@ Panel {
         font.letterSpacing: 1
       }
     }
-    PanelSeparator { width: parent.width; foreground: root.fg }
+    PanelSeparator { width: parent ? parent.width : 0; foreground: root.fg }
   }
 
   // A bar with a label left, a value right and a coloured fill (Stats page).
