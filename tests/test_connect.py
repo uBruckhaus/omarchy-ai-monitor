@@ -896,6 +896,64 @@ class GuideTest(ConnectTestCase):
         self.assertTrue(res["connected"])
         self.assertIn("warning", res)
 
+    def test_claude_permissions_hostile_inputs_and_state_safety(self):
+        self.install("claude")
+
+        # 1. Unhashable dict/list entries and lone UTF-16 surrogate in permissions.allow
+        #    must never raise TypeError or UnicodeEncodeError on connect/disconnect/undo.
+        self.write(".claude/settings.json",
+                   '{\n  "permissions": {\n    "allow": [{"tool": "Bash"}, ["nested"], "\\ud800"]\n  }\n}\n')
+        res = connect.connect("claude", home=self.home)
+        self.assertTrue(res["connected"])
+        self.assertNotIn("warning", res)
+        allow = json.loads(self.read(".claude/settings.json"))["permissions"]["allow"]
+        self.assertEqual(allow[:2], [{"tool": "Bash"}, ["nested"]])
+        self.assertEqual(allow[2], "\ud800")
+        self.assertEqual(allow[3:], list(connect.CLAUDE_WRITE_ALLOW_TOOLS))
+
+        res = connect.disconnect("claude", home=self.home)
+        self.assertFalse(res["connected"])
+        self.assertNotIn("warning", res)
+        allow_after = json.loads(self.read(".claude/settings.json"))["permissions"]["allow"]
+        self.assertEqual(allow_after, [{"tool": "Bash"}, ["nested"], "\ud800"])
+
+        # 2. User already had all 4 tools before Connect: Disconnect must NOT delete them.
+        all_four = json.dumps({"permissions": {"allow": list(connect.CLAUDE_WRITE_ALLOW_TOOLS)}}, indent=2) + "\n"
+        self.write(".claude/settings.json", all_four)
+        connect.connect("claude", home=self.home)
+        connect.disconnect("claude", home=self.home)
+        self.assertEqual(self.read(".claude/settings.json").decode(), all_four)
+
+        # 3. Stale connect-state.json after user deletes settings.json must not delete
+        #    a later user-created settings.json or user-added allow entries.
+        os.unlink(self.p(".claude/settings.json"))
+        connect.connect("claude", home=self.home)
+        os.unlink(self.p(".claude/settings.json"))
+        connect.disconnect("claude", home=self.home)
+        user_settings = '{\n  "permissions": {\n    "allow": ["mcp__ai-monitor__work_start"]\n  }\n}\n'
+        self.write(".claude/settings.json", user_settings)
+        connect.connect("claude", home=self.home)
+        connect.disconnect("claude", home=self.home)
+        self.assertTrue(os.path.exists(self.p(".claude/settings.json")))
+        self.assertEqual(json.loads(self.read(".claude/settings.json"))["permissions"]["allow"],
+                         ["mcp__ai-monitor__work_start"])
+
+        # 4. Malformed non-list added_allow in connect-state.json must not raise TypeError.
+        state_path = self.p(".local/share/ai-monitor/connect-state.json")
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "files": {self.p(".claude/settings.json"): {"added_allow": 123}}}, fh)
+        connect.connect("claude", home=self.home)
+        connect.disconnect("claude", home=self.home)
+        self.assertEqual(json.loads(self.read(".claude/settings.json"))["permissions"]["allow"],
+                         ["mcp__ai-monitor__work_start"])
+
+        # 5. Claude guide step must not be truncated by monitor._sanitize_guide.
+        import monitor as mon
+        raw_guide = connect.guide("claude", home=self.home)
+        sanitized = mon._sanitize_guide(raw_guide)
+        self.assertEqual(sanitized["steps"][0], raw_guide["steps"][0])
+
 
 class ServerCommandTest(unittest.TestCase):
     def test_launcher(self):

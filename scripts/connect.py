@@ -506,9 +506,14 @@ def _line_indent(text: str, i: int) -> str:
 
 
 def _fmt(value, unit, indent: str) -> str:
-    if unit is None:
-        return json.dumps(value, ensure_ascii=False)
-    return json.dumps(value, indent=unit, ensure_ascii=False).replace("\n", "\n" + indent)
+    dumped = (json.dumps(value, ensure_ascii=False) if unit is None
+              else json.dumps(value, indent=unit, ensure_ascii=False).replace("\n", "\n" + indent))
+    try:
+        dumped.encode("utf-8")
+    except UnicodeEncodeError:
+        dumped = (json.dumps(value, ensure_ascii=True) if unit is None
+                  else json.dumps(value, indent=unit, ensure_ascii=True).replace("\n", "\n" + indent))
+    return dumped
 
 
 def _insert(text: str, open_i: int, members: list, close_i: int, key: str, value, unit) -> str:
@@ -844,24 +849,28 @@ def _add_permissions(spec, ctx, data) -> bool:
         flags.clear()
         if text is None or not text.strip():
             flags.update(created_file=text is None, created_container=True,
-                         created_allow=True, added_allow=list(tools))
+                         created_allow=True, added_allow=list(tools), reset_state=True)
             return json.dumps({"permissions": {"allow": tools}}, indent=2, ensure_ascii=False) + "\n"
         doc = _JsonDoc(text, "permissions", show, entry_key="allow")
         if doc.container is None:
-            flags.update(created_container=True, created_allow=True, added_allow=list(tools))
+            flags.update(created_file=False, created_container=True,
+                         created_allow=True, added_allow=list(tools), reset_state=True)
             return _insert(text, doc.open_i, doc.top, doc.close_i,
                            "permissions", {"allow": tools}, doc.unit)
         if doc.ours is None:
-            flags.update(created_allow=True, added_allow=list(tools))
+            flags.update(created_file=False, created_container=False,
+                         created_allow=True, added_allow=list(tools), reset_state=True)
             return _insert(text, doc.container.val_start, doc.inner, doc.inner_close,
                            "allow", tools, doc.unit)
         if not isinstance(doc.ours_value, list):
             raise ConnectError(f'"permissions.allow" in {show} is not a JSON list. '
                                "AI Monitor does not repair other apps' files.")
-        missing = [t for t in tools if t not in doc.ours_value]
+        existing_strs = {x for x in doc.ours_value if isinstance(x, str)}
+        missing = [t for t in tools if t not in existing_strs]
         if not missing:
             return None
         flags["added_allow"] = missing
+        flags["existing_strs"] = existing_strs
         next_allow = list(doc.ours_value) + missing
         m = doc.ours
         lead = text[m.lead_start:m.key_start]
@@ -873,16 +882,25 @@ def _add_permissions(spec, ctx, data) -> bool:
     changed = _edit(path, MAX_BYTES, ctx, transform)
     if changed:
         state = data.file_state(path)
-        for k in ("created_file", "created_container", "created_allow"):
-            if flags.get(k):
-                state[k] = True
-        prev = [x for x in state.get("added_allow", []) if isinstance(x, str)]
-        merged = list(prev)
-        for item in flags.get("added_allow", []):
-            if item not in merged:
-                merged.append(item)
-        if merged:
-            state["added_allow"] = merged
+        if flags.get("reset_state"):
+            state["created_file"] = bool(flags.get("created_file"))
+            state["created_container"] = bool(flags.get("created_container"))
+            state["created_allow"] = bool(flags.get("created_allow"))
+            state["added_allow"] = list(flags.get("added_allow", []))
+        else:
+            raw_prev = state.get("added_allow")
+            existing_strs = flags.get("existing_strs") or set()
+            prev = ([x for x in raw_prev if isinstance(x, str) and x in existing_strs]
+                    if isinstance(raw_prev, list) else [])
+            if not prev:
+                state["created_file"] = False
+                state["created_container"] = False
+                state["created_allow"] = False
+            merged = list(prev)
+            for item in flags.get("added_allow", []):
+                if item not in merged:
+                    merged.append(item)
+            state["added_allow"] = merged if merged else None
         data.set_file_state(path, state)
     return changed
 
@@ -896,10 +914,9 @@ def _remove_permissions(spec, ctx, data) -> bool:
     show = ctx.show(path)
     state = data.file_state(path)
     tracked = state.get("added_allow")
-    if isinstance(tracked, list):
-        to_remove = {x for x in tracked if isinstance(x, str)} & set(tools)
-    else:
-        to_remove = set(tools)
+    if not isinstance(tracked, list):
+        return False
+    to_remove = {x for x in tracked if isinstance(x, str)} & set(tools)
     if not to_remove:
         return False
 
@@ -912,7 +929,8 @@ def _remove_permissions(spec, ctx, data) -> bool:
         if not isinstance(doc.ours_value, list):
             raise ConnectError(f'"permissions.allow" in {show} is not a JSON list. '
                                "AI Monitor does not repair other apps' files.")
-        remaining = [item for item in doc.ours_value if item not in to_remove]
+        remaining = [item for item in doc.ours_value
+                     if not (isinstance(item, str) and item in to_remove)]
         if len(remaining) == len(doc.ours_value):
             return None
         if not remaining and state.get("created_allow"):
@@ -938,10 +956,9 @@ def _remove_permissions(spec, ctx, data) -> bool:
         return new
 
     changed = _edit(path, MAX_BYTES, ctx, transform)
-    if changed:
-        for k in ("created_file", "created_container", "created_allow", "added_allow"):
-            state.pop(k, None)
-        data.set_file_state(path, state)
+    for k in ("created_file", "created_container", "created_allow", "added_allow"):
+        state.pop(k, None)
+    data.set_file_state(path, state)
     return changed
 
 

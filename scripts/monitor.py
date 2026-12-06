@@ -131,7 +131,7 @@ STR_CAPS = {
     "error": 300,
     "problem": 300,
     "warning": 600,
-    "step": 300,
+    "step": 600,
     "snippet": 4000,
     "cmd": 32,
 }

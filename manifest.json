@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ubruckhaus.ai-monitor",
   "name": "AI Monitor",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "uBruckhaus",
   "description": "A simple diary of what your AI assistants do for you, in plain words, with no setup knowledge needed. Drag Claude Code, Antigravity, Gemini CLI, OpenCode, Copilot CLI or LM Studio onto a map, and each finished task appears with a short note: today's work, a history with a timeline, and statistics on time, tokens and payment type. Private topics stay private: switch a topic off and nothing about it is recorded. Opens from the bar or as a normal window.",
   "kinds": [

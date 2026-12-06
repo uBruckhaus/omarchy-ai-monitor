@@ -217,7 +217,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | `/proc/self/stat` | when an agent starts its AI Monitor server | the server's own start time, to tell its tasks apart |
 | file names in `~/.config/omarchy/theme-manager` and `~/.local/state/omarchy/toggles/hypr` | while the bar runs (the folders are watched) | whether the panel should be see-through (only the names `popup-glass`, `window-glassy.lua`, `window-opaque.lua`; no content) |
 | `PATH` and the agents' own folders (`~/.claude`, `~/.gemini/antigravity-cli`, `~/.config/opencode`, `~/.copilot`, `~/.lmstudio`, `~/.codex`, `~/.config/goose`) | while the panel is open | is the agent installed? |
-| every agent settings and rule file in the table below (up to 8 MiB for `~/.claude.json`, 1 MiB for the others) | **only while the panel is open** (when it opens, and at most once a minute when the panel refreshes), and on Connect, Disconnect and Undo | is the `ai-monitor` entry and the rule block there? Nothing else from these files is kept, shown or exported. |
+| every agent MCP config and rule file in the table below (up to 8 MiB for `~/.claude.json`, 1 MiB for the others) | **only while the panel is open** (when it opens, and at most once a minute when the panel refreshes), and on Connect, Disconnect and Undo | is the `ai-monitor` entry and the rule block there? Nothing else from these files is kept, shown or exported. (`~/.claude/settings.json` is not read while the panel is open; it is read and updated only on Connect, Disconnect and Undo for Claude Code.) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | on Connect, Disconnect and Undo | what the last changes were |
 
 **Files it changes, and when**
@@ -259,7 +259,9 @@ agent reads enters its context, and a hosted agent may send it to its
 provider.
 
 **Agent settings that Connect, Disconnect and Undo change** (only for the
-agent you act on; read while the panel is open, see above):
+agent you act on; MCP config and rule files are read while the panel is open,
+while `~/.claude/settings.json` is touched only on Connect, Disconnect and Undo
+for Claude Code):
 
 | Agent | MCP server entry `ai-monitor` | Short rule text |
 | --- | --- | --- |
