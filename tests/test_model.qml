@@ -42,6 +42,11 @@ Item {
             // 2. Round 3/4 (§9.2 & §11): final regex safety rule, error text, timing, emojis, lone surrogates, control set.
             const expectedTooComplex = "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class."
             check(M.REGEX_TOO_COMPLEX === expectedTooComplex, "REGEX_TOO_COMPLEX exact §11.4 text")
+            const brokenPatterns = ["(a){", "(a){3,2}", "(a)++", "((a)+", "a+b+(", "(a)*)", "(a){0101}"]
+            for (let b = 0; b < brokenPatterns.length; b++) {
+                const berr = M.validateRegex(brokenPatterns[b])
+                check(berr !== "" && berr !== M.REGEX_TOO_COMPLEX, "broken pattern says invalid: " + brokenPatterns[b] + " got " + berr)
+            }
 
             const tooComplexPatterns = [
                 "(?:ab)+", "((a|aa))+b", "(?:(?:a|aa))+b", "((a|a)){1,30}b",

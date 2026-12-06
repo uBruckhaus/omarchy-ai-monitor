@@ -131,6 +131,7 @@ function validateRegex(text) {
   var altGroupCount = 0
   var topAlts = 1
   var groupAlts = 1
+  var tooComplex = false
 
   function parseClass() {
     if (pos < n && chars[pos] === "^") pos++
@@ -231,11 +232,11 @@ function validateRegex(text) {
     }
     if (braceAdd > 0) {
       braceTotal += braceAdd
-      if (braceTotal > _REGEX_MAX_QUANT) return REGEX_TOO_COMPLEX
+      if (braceTotal > _REGEX_MAX_QUANT) tooComplex = true
     }
     if (isVariable) {
       variableCount++
-      if (variableCount > 1) return REGEX_TOO_COMPLEX
+      if (variableCount > 1) tooComplex = true
     }
     return ""
   }
@@ -269,7 +270,10 @@ function validateRegex(text) {
           if (pos >= n || chars[pos] !== ")") return "Unclosed group."
           pos++
           if (pos < n && (chars[pos] === "*" || chars[pos] === "+" || chars[pos] === "?" || chars[pos] === "{")) {
-            return REGEX_TOO_COMPLEX
+            // Quantified group: too complex (§11.1), but finish the syntax check first.
+            tooComplex = true
+            var groupQuantErr = parseQuantifier()
+            if (groupQuantErr !== "") return groupQuantErr
           }
         } else if (c === "[") {
           pos++
@@ -307,7 +311,7 @@ function validateRegex(text) {
       topAlts = alts
     } else if (alts > 1) {
       altGroupCount++
-      if (altGroupCount > 1) return REGEX_TOO_COMPLEX
+      if (altGroupCount > 1) tooComplex = true
       groupAlts = alts
     }
     return ""
@@ -316,7 +320,7 @@ function validateRegex(text) {
   var parsedErr = parseAlternation(0)
   if (parsedErr !== "") return parsedErr
   if (pos !== n) return "Unexpected ')' in pattern."
-  if (topAlts * groupAlts * (braceTotal + 1) > _REGEX_MAX_BRANCH_BUDGET) {
+  if (tooComplex || topAlts * groupAlts * (braceTotal + 1) > _REGEX_MAX_BRANCH_BUDGET) {
     return REGEX_TOO_COMPLEX
   }
   try {

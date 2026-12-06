@@ -1615,6 +1615,15 @@ class TopicGroupsTest(StoreTestCase):
         self.assertEqual(len(rep["groups"][0]["topics"]), 10)
         self.assertEqual(rep["groups"][0]["topics"][0]["topic"], "App 11")
 
+    def test_regex_broken_patterns_say_invalid_not_too_complex(self):
+        # Syntax is checked before the §11 limits, like the Dart app.
+        for p in ["(a){", "(a){3,2}", "(a)++", "((a)+", "a+b+(", "(a)*)", "(a){0101}"]:
+            ok, err = store.validate_group_regex(p)
+            self.assertFalse(ok, p)
+            self.assertNotEqual(err, store.REGEX_TOO_COMPLEX_ERROR, p)
+        for p in ["(ab)+", ".?.?x", "(a|b)(c|d)", ".{100}.{100}"]:
+            self.assertEqual(store.validate_group_regex(p), (False, store.REGEX_TOO_COMPLEX_ERROR), p)
+
     def test_regex_syntax_fixture_and_subject_folding(self):
         fixture_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

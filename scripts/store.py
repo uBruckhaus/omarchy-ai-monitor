@@ -631,6 +631,7 @@ def _parse_regex_subset(pattern: str) -> str | None:
     alt_group_count = 0
     top_alts = 1
     group_alts = 1
+    too_complex = False
 
     def parse_class() -> str | None:
         nonlocal pos
@@ -687,7 +688,7 @@ def _parse_regex_subset(pattern: str) -> str | None:
         return None
 
     def parse_quantifier() -> str | None:
-        nonlocal pos, variable_count, brace_total
+        nonlocal pos, variable_count, brace_total, too_complex
         if pos >= n:
             return None
         c = pattern[pos]
@@ -741,15 +742,15 @@ def _parse_regex_subset(pattern: str) -> str | None:
         if brace_add:
             brace_total += brace_add
             if brace_total > _REGEX_MAX_QUANT:
-                return REGEX_TOO_COMPLEX_ERROR
+                too_complex = True
         if is_variable:
             variable_count += 1
             if variable_count > 1:
-                return REGEX_TOO_COMPLEX_ERROR
+                too_complex = True
         return None
 
     def parse_alternation(depth: int) -> str | None:
-        nonlocal pos, alt_group_count, top_alts, group_alts
+        nonlocal pos, alt_group_count, top_alts, group_alts, too_complex
         if depth > 40:
             return "Pattern nesting is too deep."
         alts = 1
@@ -779,7 +780,12 @@ def _parse_regex_subset(pattern: str) -> str | None:
                         return "Unclosed group."
                     pos += 1
                     if pos < n and pattern[pos] in "*+?{":
-                        return REGEX_TOO_COMPLEX_ERROR
+                        # A quantified group is too complex (§11.1), but finish the
+                        # syntax check first so broken patterns say "not valid".
+                        too_complex = True
+                        err = parse_quantifier()
+                        if err:
+                            return err
                 elif c == "[":
                     pos += 1
                     err = parse_class()
@@ -818,7 +824,7 @@ def _parse_regex_subset(pattern: str) -> str | None:
         elif alts > 1:
             alt_group_count += 1
             if alt_group_count > 1:
-                return REGEX_TOO_COMPLEX_ERROR
+                too_complex = True
             group_alts = alts
         return None
 
@@ -827,7 +833,7 @@ def _parse_regex_subset(pattern: str) -> str | None:
         return err
     if pos != n:
         return "Unexpected ')' in pattern."
-    if top_alts * group_alts * (brace_total + 1) > _REGEX_MAX_BRANCH_BUDGET:
+    if too_complex or top_alts * group_alts * (brace_total + 1) > _REGEX_MAX_BRANCH_BUDGET:
         return REGEX_TOO_COMPLEX_ERROR
     return None
 
