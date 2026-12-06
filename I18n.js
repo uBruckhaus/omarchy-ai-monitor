@@ -420,7 +420,13 @@ var STRINGS = {
       "Topic groups saved": "Topic groups saved",
       "Unpin (use rules)": "Unpin (use rules)",
       "prev {0}": "prev {0}",
-      "{0} pinned · {1} rules": "{0} pinned · {1} rules"
+      "{0} pinned · {1} rules": "{0} pinned · {1} rules",
+      "helpGroupsTitle": "Topic groups and custom reporting",
+      "helpGroupsWhat": "Groups gather related topics into bigger areas such as Vibe coding, Mail & Office, Images & Media or PC setup & System. Every task keeps its own topic and is placed into a group automatically: first if its topic is pinned to a group, otherwise by the first matching rule in group order, and otherwise into Uncategorised.",
+      "helpGroupsManage": "Managing groups: open Settings → Topic groups to add your own groups, rename them, pick colours and symbols, reorder them (higher groups win when rules match), pin or unpin topics, and add rules matching a task’s topic, title or agent (“contains”, “is” or “matches pattern”). You can also assign a topic’s group under Settings → Topics. Deleting a group moves its topics to Uncategorised without deleting tasks, and “Reset to default grouping” restores the 8 default groups and rules. Because groups are computed when viewing, every change updates past History and Stats right away.",
+      "helpGroupsSort": "Sorting from History: each task’s topic badge shows its group colour. Click a topic badge and choose “Put into group…” to pin that topic to a group for past and future tasks. When uncategorised topics exist, the “Sort now” banner lists them all with a group picker per topic.",
+      "helpGroupsStats": "Extended reporting: both History and Stats have a group filter so every total, chart and list can focus on one group at a time. On Stats, you can switch the daily chart between colouring by agent or by group, expand “By group” to see top topics inside each group, track weekly effort in “Groups by week”, compare trends in “This period vs last” (for “All”, the last 30 days vs the 30 before), and check time and cost per agent in the “Group × agent” table.",
+      "helpGroupsExport": "Exporting and sharing: on History, Markdown and CSV exports both follow your active filters (time span, group, topic and agent). Markdown adds a “By group” breakdown; CSV exports one row per task with its group for spreadsheets. Your group setup is stored in ~/.config/ai-monitor/config.json and shared between AI Monitor apps, and connected assistants that are allowed to read history can also filter or group reports by group."
   },
   de: {
       "settings": "Einstellungen",
@@ -765,7 +771,13 @@ var STRINGS = {
       "Topic groups saved": "Themengruppen gespeichert",
       "Unpin (use rules)": "Lösen (Regeln nutzen)",
       "prev {0}": "vorher {0}",
-      "{0} pinned · {1} rules": "{0} festgelegt · {1} Regeln"
+      "{0} pinned · {1} rules": "{0} festgelegt · {1} Regeln",
+      "helpGroupsTitle": "Themengruppen und eigene Berichte",
+      "helpGroupsWhat": "Gruppen fassen verwandte Themen zu größeren Bereichen wie Vibe Coding, Mail & Büro, Bilder & Medien oder PC-Einrichtung & System zusammen. Jede Aufgabe behält ihr eigenes Thema und wird automatisch eingeordnet: zuerst, wenn ihr Thema an eine Gruppe angeheftet ist, sonst durch die erste passende Regel in Gruppenreihenfolge und andernfalls unter Nicht zugeordnet.",
+      "helpGroupsManage": "Gruppen verwalten: Unter Einstellungen → Themengruppen kannst du eigene Gruppen anlegen, umbenennen, Farben und Symbole wählen, sie sortieren (weiter oben stehende Gruppen gewinnen bei passenden Regeln), Themen anheften oder lösen und Regeln für Thema, Titel oder Agent anlegen („enthält“, „ist“ oder „passt zu Muster“). Auch unter Einstellungen → Themen lässt sich jedem Thema eine Gruppe zuweisen. Löscht du eine Gruppe, wandern ihre Themen nach Nicht zugeordnet, ohne Aufgaben zu löschen; „Standardgruppierung wiederherstellen“ bringt die 8 Standardgruppen und Regeln zurück. Da Gruppen beim Anzeigen berechnet werden, wirken sich Änderungen sofort auf Verlauf und Statistik aus.",
+      "helpGroupsSort": "Aus dem Verlauf sortieren: Das Themen-Etikett jeder Aufgabe trägt die Gruppenfarbe. Klicke darauf und wähle „In Gruppe legen …“, um das Thema für frühere und künftige Aufgaben anzuheften. Gibt es nicht zugeordnete Themen, listet das Banner „Jetzt sortieren“ alle mit einer Gruppenauswahl pro Thema auf.",
+      "helpGroupsStats": "Erweiterte Berichte: Verlauf und Statistik haben jeweils einen Gruppenfilter, damit alle Summen, Diagramme und Listen eine einzelne Gruppe zeigen können. In der Statistik kannst du das Tagesdiagramm nach Agent oder nach Gruppe einfärben, „Nach Gruppe“ aufklappen, um die wichtigsten Themen je Gruppe zu sehen, den wöchentlichen Aufwand unter „Gruppen pro Woche“ verfolgen, Trends unter „Dieser Zeitraum gegenüber dem vorigen“ vergleichen (bei „Alles“ die letzten 30 Tage gegen die 30 davor) und Zeit sowie Kosten je Agent in der Tabelle „Gruppe × Agent“ prüfen.",
+      "helpGroupsExport": "Exportieren und teilen: Im Verlauf übernehmen Markdown- und CSV-Export die aktiven Filter (Zeitraum, Gruppe, Thema und Agent). Markdown enthält einen Abschnitt „Nach Gruppe“, CSV exportiert eine Zeile pro Aufgabe samt Gruppe für Tabellenkalkulationen. Deine Gruppen liegen in ~/.config/ai-monitor/config.json, werden zwischen den AI-Monitor-Ansichten geteilt, und verbundene Assistenten mit Leserecht können Berichte ebenfalls nach Gruppen filtern oder auswerten."
   },
   fr: {
       "settings": "Réglages",
@@ -1110,7 +1122,13 @@ var STRINGS = {
       "Topic groups saved": "Groupes de sujets enregistrés",
       "Unpin (use rules)": "Désépingler (utiliser les règles)",
       "prev {0}": "avant {0}",
-      "{0} pinned · {1} rules": "{0} épinglés · {1} règles"
+      "{0} pinned · {1} rules": "{0} épinglés · {1} règles",
+      "helpGroupsTitle": "Groupes de sujets et rapports personnalisés",
+      "helpGroupsWhat": "Les groupes rassemblent des sujets proches en grands domaines tels que Vibe coding, Mail & Bureautique, Images & Médias ou Installation PC & Système. Chaque tâche garde son propre sujet et est classée automatiquement : d’abord si son sujet est épinglé à un groupe, sinon selon la première règle correspondante dans l’ordre des groupes, et sinon dans Non classé.",
+      "helpGroupsManage": "Gérer les groupes : ouvrez Paramètres → Groupes de sujets pour créer vos propres groupes, les renommer, choisir leurs couleurs et symboles, les réordonner (les groupes placés plus haut l’emportent quand plusieurs règles correspondent), épingler ou détacher des sujets et ajouter des règles sur le sujet, le titre ou l’agent (« contient », « est » ou « correspond au motif »). Vous pouvez aussi choisir le groupe d’un sujet dans Paramètres → Sujets. Supprimer un groupe place ses sujets dans Non classé sans effacer les tâches, et « Rétablir le regroupement par défaut » restaure les 8 groupes et règles d’origine. Les groupes étant calculés à l’affichage, chaque modification met aussitôt à jour l’Historique et les Statistiques.",
+      "helpGroupsSort": "Trier depuis l’Historique : le badge de sujet de chaque tâche porte la couleur de son groupe. Cliquez dessus et choisissez « Mettre dans un groupe… » pour épingler ce sujet pour les tâches passées et futures. S’il reste des sujets non classés, le bandeau « Trier maintenant » les rassemble avec un sélecteur de groupe par sujet.",
+      "helpGroupsStats": "Rapports étendus : l’Historique et les Statistiques disposent d’un filtre par groupe afin que chaque total, graphique et liste puisse cibler un seul groupe. Dans les Statistiques, vous pouvez colorer le graphique quotidien par agent ou par groupe, déplier « Par groupe » pour voir les principaux sujets de chaque groupe, suivre l’effort hebdomadaire dans « Groupes par semaine », comparer les tendances dans « Cette période et la précédente » (pour « Tout », les 30 derniers jours face aux 30 précédents) et consulter temps et coûts par agent dans le tableau « Groupe × agent ».",
+      "helpGroupsExport": "Export et partage : dans l’Historique, les exports Markdown et CSV suivent vos filtres actifs (période, groupe, sujet et agent). Markdown ajoute une section « Par groupe » ; CSV exporte une ligne par tâche avec son groupe pour les tableurs. Vos groupes sont enregistrés dans ~/.config/ai-monitor/config.json, partagés entre les applications AI Monitor, et les assistants autorisés à lire l’historique peuvent aussi filtrer ou regrouper les rapports par groupe."
   },
   es: {
       "settings": "Ajustes",
@@ -1455,7 +1473,13 @@ var STRINGS = {
       "Topic groups saved": "Grupos de temas guardados",
       "Unpin (use rules)": "Soltar (usar reglas)",
       "prev {0}": "antes {0}",
-      "{0} pinned · {1} rules": "{0} fijados · {1} reglas"
+      "{0} pinned · {1} rules": "{0} fijados · {1} reglas",
+      "helpGroupsTitle": "Grupos de temas e informes personalizados",
+      "helpGroupsWhat": "Los grupos reúnen temas relacionados en áreas amplias como Vibe coding, Correo y oficina, Imágenes y medios o Configuración del PC y sistema. Cada tarea conserva su propio tema y se clasifica automáticamente: primero si su tema está fijado a un grupo, si no por la primera regla que coincida según el orden de grupos, y si no en Sin clasificar.",
+      "helpGroupsManage": "Gestionar grupos: abre Ajustes → Grupos de temas para crear tus propios grupos, renombrarlos, elegir colores y símbolos, reordenarlos (los grupos superiores ganan cuando coinciden reglas), fijar o quitar temas y añadir reglas por tema, título o agente («contiene», «es» o «coincide con el patrón»). También puedes asignar el grupo de un tema en Ajustes → Temas. Eliminar un grupo mueve sus temas a Sin clasificar sin borrar tareas, y «Restablecer la agrupación predeterminada» devuelve los 8 grupos y reglas iniciales. Como los grupos se calculan al mostrar los datos, cada cambio actualiza al instante el Historial y las Estadísticas.",
+      "helpGroupsSort": "Ordenar desde el Historial: la etiqueta de tema de cada tarea muestra el color de su grupo. Haz clic en ella y elige «Poner en un grupo…» para fijar ese tema en tareas pasadas y futuras. Cuando haya temas sin clasificar, el aviso «Ordenar ahora» los muestra todos con un selector de grupo por tema.",
+      "helpGroupsStats": "Informes ampliados: tanto el Historial como las Estadísticas incluyen un filtro de grupo para centrar todos los totales, gráficos y listas en un solo grupo. En Estadísticas puedes cambiar el color del gráfico diario por agente o por grupo, desplegar «Por grupo» para ver los temas principales de cada grupo, seguir el esfuerzo semanal en «Grupos por semana», comparar tendencias en «Este periodo frente al anterior» (con «Todo», los últimos 30 días frente a los 30 anteriores) y revisar tiempo y coste por agente en la tabla «Grupo × agente».",
+      "helpGroupsExport": "Exportar y compartir: en el Historial, las exportaciones Markdown y CSV respetan los filtros activos (periodo, grupo, tema y agente). Markdown añade un desglose «Por grupo»; CSV exporta una fila por tarea con su grupo para hojas de cálculo. Tu configuración de grupos se guarda en ~/.config/ai-monitor/config.json, se comparte entre las aplicaciones de AI Monitor, y los asistentes con permiso para leer el historial también pueden filtrar o agrupar informes por grupo."
   },
   it: {
       "settings": "Impostazioni",
@@ -1800,7 +1824,13 @@ var STRINGS = {
       "Topic groups saved": "Gruppi di argomenti salvati",
       "Unpin (use rules)": "Sblocca (usa le regole)",
       "prev {0}": "prima {0}",
-      "{0} pinned · {1} rules": "{0} fissati · {1} regole"
+      "{0} pinned · {1} rules": "{0} fissati · {1} regole",
+      "helpGroupsTitle": "Gruppi di argomenti e report personalizzati",
+      "helpGroupsWhat": "I gruppi raccolgono argomenti affini in aree più ampie come Vibe coding, Posta e ufficio, Immagini e media o Configurazione PC e sistema. Ogni attività mantiene il proprio argomento e viene assegnata automaticamente: prima se l’argomento è fissato a un gruppo, altrimenti tramite la prima regola corrispondente nell’ordine dei gruppi, e altrimenti in Non classificato.",
+      "helpGroupsManage": "Gestire i gruppi: apri Impostazioni → Gruppi di argomenti per creare gruppi personalizzati, rinominarli, scegliere colori e simboli, riordinarli (i gruppi più in alto prevalgono quando corrispondono più regole), fissare o rimuovere argomenti e aggiungere regole su argomento, titolo o agente («contiene», «è» o «corrisponde al modello»). Puoi assegnare un gruppo anche da Impostazioni → Argomenti. Eliminare un gruppo sposta i suoi argomenti in Non classificato senza cancellare le attività, mentre «Ripristina il raggruppamento predefinito» riporta gli 8 gruppi e le regole predefinite. Poiché i gruppi sono calcolati alla lettura, ogni modifica aggiorna subito Cronologia e Statistiche.",
+      "helpGroupsSort": "Ordinare dalla Cronologia: il badge dell’argomento di ogni attività mostra il colore del suo gruppo. Fai clic sul badge e scegli «Metti in un gruppo…» per fissare quell’argomento per le attività passate e future. Quando ci sono argomenti non classificati, il banner «Ordina ora» li elenca tutti con un selettore di gruppo per ciascuno.",
+      "helpGroupsStats": "Report estesi: sia Cronologia sia Statistiche offrono un filtro per gruppo così ogni totale, grafico ed elenco può concentrarsi su un solo gruppo. In Statistiche puoi colorare il grafico giornaliero per agente o per gruppo, espandere «Per gruppo» per vedere gli argomenti principali di ogni gruppo, seguire il lavoro settimanale in «Gruppi per settimana», confrontare l’andamento in «Questo periodo rispetto al precedente» (con «Tutto», gli ultimi 30 giorni contro i 30 precedenti) e controllare tempo e costi per agente nella tabella «Gruppo × agente».",
+      "helpGroupsExport": "Esportazione e condivisione: nella Cronologia le esportazioni Markdown e CSV seguono entrambe i filtri attivi (intervallo, gruppo, argomento e agente). Markdown aggiunge la sezione «Per gruppo»; CSV esporta una riga per attività con il suo gruppo per i fogli di calcolo. I tuoi gruppi sono salvati in ~/.config/ai-monitor/config.json, condivisi tra le app di AI Monitor, e gli assistenti autorizzati a leggere la cronologia possono filtrare o raggruppare i report per gruppo."
   },
   pt: {
       "settings": "Configurações",
@@ -2145,7 +2175,13 @@ var STRINGS = {
       "Topic groups saved": "Grupos de tópicos guardados",
       "Unpin (use rules)": "Desafixar (usar regras)",
       "prev {0}": "antes {0}",
-      "{0} pinned · {1} rules": "{0} fixados · {1} regras"
+      "{0} pinned · {1} rules": "{0} fixados · {1} regras",
+      "helpGroupsTitle": "Grupos de temas e relatórios personalizados",
+      "helpGroupsWhat": "Os grupos reúnem temas relacionados em áreas maiores como Vibe coding, Correio e escritório, Imagens e multimédia ou Configuração do PC e sistema. Cada tarefa mantém o seu tema e é colocada num grupo automaticamente: primeiro se o tema estiver fixado num grupo, caso contrário pela primeira regra correspondente na ordem dos grupos e, se nada coincidir, em Sem categoria.",
+      "helpGroupsManage": "Gerir grupos: abre Definições → Grupos de temas para adicionar grupos próprios, mudar nomes, escolher cores e símbolos, reordená-los (os grupos mais acima têm prioridade quando há regras correspondentes), fixar ou soltar temas e criar regras para o tema, título ou agente («contém», «é» ou «corresponde ao padrão»). Também podes escolher o grupo de um tema em Definições → Temas. Apagar um grupo move os seus temas para Sem categoria sem apagar tarefas, e «Repor o agrupamento predefinido» devolve os 8 grupos e regras iniciais. Como os grupos são calculados ao consultar os dados, qualquer alteração atualiza de imediato o Histórico e as Estatísticas.",
+      "helpGroupsSort": "Organizar a partir do Histórico: a etiqueta de tema de cada tarefa mostra a cor do grupo. Clica na etiqueta e escolhe «Pôr num grupo…» para fixar esse tema em tarefas passadas e futuras. Quando existem temas sem categoria, a faixa «Organizar agora» lista todos com um seletor de grupo por tema.",
+      "helpGroupsStats": "Relatórios alargados: tanto o Histórico como as Estatísticas têm um filtro de grupo para que cada total, gráfico e lista possa focar-se num único grupo. Nas Estatísticas podes alternar a cor do gráfico diário por agente ou por grupo, expandir «Por grupo» para ver os principais temas de cada grupo, acompanhar o esforço semanal em «Grupos por semana», comparar tendências em «Este período face ao anterior» (em «Tudo», os últimos 30 dias face aos 30 anteriores) e ver tempo e custo por agente na tabela «Grupo × agente».",
+      "helpGroupsExport": "Exportar e partilhar: no Histórico, as exportações Markdown e CSV seguem os filtros ativos (período, grupo, tema e agente). O Markdown inclui uma secção «Por grupo» e o CSV exporta uma linha por tarefa com o respetivo grupo para folhas de cálculo. A tua configuração de grupos fica em ~/.config/ai-monitor/config.json, é partilhada entre as apps do AI Monitor, e os assistentes autorizados a ler o histórico também podem filtrar ou agrupar relatórios por grupo."
   },
   nl: {
       "settings": "Instellingen",
@@ -2490,7 +2526,13 @@ var STRINGS = {
       "Topic groups saved": "Onderwerpgroepen opgeslagen",
       "Unpin (use rules)": "Losmaken (regels gebruiken)",
       "prev {0}": "eerder {0}",
-      "{0} pinned · {1} rules": "{0} vastgezet · {1} regels"
+      "{0} pinned · {1} rules": "{0} vastgezet · {1} regels",
+      "helpGroupsTitle": "Onderwerpgroepen en eigen rapportages",
+      "helpGroupsWhat": "Groepen bundelen verwante onderwerpen in grotere categorieën zoals Vibe coding, Mail & kantoor, Afbeeldingen & media of Pc-installatie & systeem. Elke taak behoudt haar eigen onderwerp en wordt automatisch ingedeeld: eerst als het onderwerp aan een groep is vastgezet, anders via de eerste passende regel in groepsvolgorde, en anders onder Niet ingedeeld.",
+      "helpGroupsManage": "Groepen beheren: open Instellingen → Onderwerpgroepen om eigen groepen toe te voegen, te hernoemen, kleuren en symbolen te kiezen, ze te ordenen (hogere groepen winnen wanneer regels overeenkomen), onderwerpen vast of los te zetten en regels te maken op onderwerp, titel of agent (‘bevat’, ‘is’ of ‘past bij patroon’). Je kunt ook bij Instellingen → Onderwerpen direct een groep kiezen. Een groep verwijderen verplaatst haar onderwerpen naar Niet ingedeeld zonder taken te wissen, en ‘Standaardindeling herstellen’ zet de 8 standaardgroepen en regels terug. Omdat groepen bij het bekijken worden berekend, werkt elke wijziging direct door in Geschiedenis en Statistieken.",
+      "helpGroupsSort": "Indelen vanuit Geschiedenis: het onderwerplabel van elke taak toont de groepskleur. Klik op het label en kies ‘In groep plaatsen…’ om dat onderwerp voor eerdere en toekomstige taken vast te zetten. Als er niet-ingedeelde onderwerpen zijn, toont de balk ‘Nu indelen’ ze allemaal met een groepskeuze per onderwerp.",
+      "helpGroupsStats": "Uitgebreide rapportages: zowel Geschiedenis als Statistieken hebben een groepsfilter zodat alle totalen, grafieken en lijsten op één groep kunnen focussen. In Statistieken kun je de daggrafiek per agent of per groep kleuren, ‘Per groep’ uitklappen om de belangrijkste onderwerpen per groep te zien, wekelijkse inzet volgen in ‘Groepen per week’, trends vergelijken in ‘Deze periode tegenover de vorige’ (bij ‘Alles’ de laatste 30 dagen tegenover de 30 daarvoor) en tijd en kosten per agent bekijken in de tabel ‘Groep × agent’.",
+      "helpGroupsExport": "Exporteren en delen: in Geschiedenis volgen zowel Markdown- als CSV-export je actieve filters (periode, groep, onderwerp en agent). Markdown voegt een overzicht ‘Per groep’ toe; CSV exporteert één rij per taak met de groep voor spreadsheets. Je groepsindeling staat in ~/.config/ai-monitor/config.json, wordt gedeeld tussen de AI Monitor-apps, en verbonden assistenten met leesrechten kunnen rapportages ook per groep filteren of groeperen."
   },
   pl: {
       "settings": "Ustawienia",
@@ -2848,7 +2890,13 @@ var STRINGS = {
       "Topic groups saved": "Zapisano grupy tematów",
       "Unpin (use rules)": "Odepnij (użyj reguł)",
       "prev {0}": "wcześniej {0}",
-      "{0} pinned · {1} rules": "przypięte: {0} · reguły: {1}"
+      "{0} pinned · {1} rules": "przypięte: {0} · reguły: {1}",
+      "helpGroupsTitle": "Grupy tematów i własne raporty",
+      "helpGroupsWhat": "Grupy łączą powiązane tematy w większe obszary, takie jak Vibe coding, Poczta i biuro, Obrazy i multimedia czy Konfiguracja PC i system. Każde zadanie zachowuje swój temat i trafia do grupy automatycznie: najpierw jeśli temat jest przypięty do grupy, inaczej według pierwszej pasującej reguły w kolejności grup, a w pozostałych przypadkach do Bez kategorii.",
+      "helpGroupsManage": "Zarządzanie grupami: otwórz Ustawienia → Grupy tematów, aby dodawać własne grupy, zmieniać ich nazwy, wybierać kolory i symbole, ustalać kolejność (wyższe grupy mają pierwszeństwo przy dopasowaniu reguł), przypinać lub odpinać tematy i dodawać reguły dla tematu, tytułu lub agenta („zawiera”, „to” lub „pasuje do wzorca”). Grupę tematu możesz też wybrać w Ustawienia → Tematy. Usunięcie grupy przenosi jej tematy do Bez kategorii bez usuwania zadań, a „Przywróć domyślne grupowanie” przywraca 8 domyślnych grup i reguł. Ponieważ grupy są obliczane przy wyświetlaniu, każda zmiana od razu aktualizuje Historię i Statystyki.",
+      "helpGroupsSort": "Porządkowanie w Historii: etykieta tematu każdego zadania ma kolor jego grupy. Kliknij ją i wybierz „Przenieś do grupy…”, aby przypiąć temat dla wcześniejszych i przyszłych zadań. Gdy są tematy bez kategorii, pasek „Uporządkuj teraz” pokazuje je wszystkie z wyborem grupy dla każdego tematu.",
+      "helpGroupsStats": "Rozszerzone raporty: Historia i Statystyki mają filtr grup, dzięki czemu wszystkie sumy, wykresy i listy mogą skupić się na jednej grupie. W Statystykach możesz kolorować wykres dzienny według agenta lub grupy, rozwinąć „Według grupy”, aby zobaczyć główne tematy w grupie, śledzić tygodnie w „Grupy według tygodni”, porównywać trendy w „Ten okres a poprzedni” (dla „Wszystko”: ostatnie 30 dni wobec poprzednich 30) oraz sprawdzić czas i koszty na agenta w tabeli „Grupa × agent”.",
+      "helpGroupsExport": "Eksport i współdzielenie: w Historii eksport Markdown i CSV uwzględniają aktywne filtry (okres, grupę, temat i agenta). Markdown dodaje podział „Według grupy”, a CSV zapisuje jeden wiersz na zadanie wraz z grupą dla arkuszy kalkulacyjnych. Konfiguracja grup jest zapisana w ~/.config/ai-monitor/config.json, współdzielona między aplikacjami AI Monitor, a połączoni asystenci z uprawnieniem odczytu historii mogą także filtrować lub grupować raporty według grup."
   }
 }
 

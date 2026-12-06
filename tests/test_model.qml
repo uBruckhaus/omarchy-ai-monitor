@@ -117,6 +117,23 @@ Item {
                 }
             }
 
+            // Help section for topic groups & custom reporting exists in all 8 languages.
+            const helpGroupKeys = [
+                "helpGroupsTitle", "helpGroupsWhat", "helpGroupsManage",
+                "helpGroupsSort", "helpGroupsStats", "helpGroupsExport"
+            ]
+            for (let k = 0; k < helpGroupKeys.length; k++) {
+                const key = helpGroupKeys[k]
+                const enText = I18n.tr("en", key)
+                check(typeof enText === "string" && enText.length > 0 && enText !== key,
+                      "I18n en has " + key)
+                for (let l = 1; l < langs.length; l++) {
+                    const trText = I18n.tr(langs[l], key)
+                    check(typeof trText === "string" && trText.length > 0 && trText !== key && trText !== enText,
+                          "I18n " + langs[l] + " translated " + key)
+                }
+            }
+
             const ctrls = [
                 "\x00", "\x1f", "\x7f", "\x9f",
                 "\u200b", "\u200e", "\u200f",

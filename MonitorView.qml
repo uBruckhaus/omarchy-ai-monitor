@@ -2173,6 +2173,12 @@ PanelKeyCatcher {
                       root.t("helpResize"), root.t("helpMove"), root.t("helpWindow")]
             }
             HelpSection {
+              title: root.t("helpGroupsTitle")
+              lines: [root.t("helpGroupsWhat"), root.t("helpGroupsManage"),
+                      root.t("helpGroupsSort"), root.t("helpGroupsStats"),
+                      root.t("helpGroupsExport")]
+            }
+            HelpSection {
               title: root.t("helpOffTitle")
               lines: [root.t("helpOff1"), root.t("helpOff2"), root.t("helpOff3")]
             }
