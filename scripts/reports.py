@@ -559,13 +559,17 @@ def _build_group_agent(store, days, rep_group: dict,
 def _build_group_trend(store, days, rep_group: dict, group_filter: str | None,
                        group_meta: dict[str, dict]) -> list[dict]:
     if days is None:
-        return []
-    rep_double = store.report(days=days * 2, group_by="group", group=group_filter)
+        trend_days = 30
+        rep_curr = store.report(days=trend_days, group_by="group", group=group_filter)
+    else:
+        trend_days = days
+        rep_curr = rep_group
+    rep_double = store.report(days=trend_days * 2, group_by="group", group=group_filter)
     curr_secs: dict[str, int] = {}
     double_secs: dict[str, int] = {}
     meta_seen: dict[str, dict] = {}
 
-    for grp in rep_group.get("groups") or []:
+    for grp in rep_curr.get("groups") or []:
         gid = str(grp.get("id") or "")
         if not gid:
             continue

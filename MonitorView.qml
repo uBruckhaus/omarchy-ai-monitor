@@ -793,7 +793,11 @@ PanelKeyCatcher {
     if (root.ruleDraftText.length === 0) return ""
     if (root.ruleDraftMatch === "regex") {
       var err = Model.validateRegex(root.ruleDraftText)
-      return err !== "" ? root.tx("Invalid regular expression") + ": " + err : ""
+      if (err === "") return ""
+      if (err === Model.REGEX_TOO_COMPLEX || err === "Pattern must be at most 80 characters.") {
+        return root.tx(err)
+      }
+      return root.tx("Invalid regular expression") + ": " + root.tx(err)
     }
     var cleaned = Model.cleanRuleText(root.ruleDraftText)
     if (Model.codePointLength(cleaned) > 80) return root.tx("Pattern must be at most 80 characters.")
@@ -4972,7 +4976,13 @@ PanelKeyCatcher {
               visible: groupExtraGrid.hasTrend
               width: groupExtraGrid.cellWidth
               spacing: Style.space(5)
-              PanelSectionHeader { text: root.tx("This period vs last").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+              PanelSectionHeader {
+                text: (root.statsPeriod === "all"
+                  ? root.tx("This period vs last (last 30 days)")
+                  : root.tx("This period vs last")).toUpperCase()
+                foreground: root.fg
+                fontFamily: root.font
+              }
               Repeater {
                 model: root.statsView.group_trend || []
                 Item {

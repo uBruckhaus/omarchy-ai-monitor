@@ -562,9 +562,11 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
         self.assertEqual([r["group"] for r in only_mail["group_agent"]], ["mail"])
         self.assertEqual([t["id"] for t in only_mail["group_trend"]], ["mail"])
 
-        # "all" period has no previous period -> empty group_trend
+        # "all" period compares the last 30 days vs the 30 days before (§10), matching "30d"
+        st_30 = reports.stats(self.st, period="30d")
         st_all = reports.stats(self.st, period="all")
-        self.assertEqual(st_all["group_trend"], [])
+        self.assertEqual(st_all["group_trend"], st_30["group_trend"])
+        self.assertGreater(len(st_all["group_trend"]), 0)
 
     def test_markdown_by_group_and_csv_export_with_formula_guard(self):
         import csv
@@ -750,6 +752,86 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
         self.assertEqual(parsed[0]["title"], raw_title)
         self.assertEqual(parsed[0]["topic"], "'" + raw_topic)
         self.assertEqual(parsed[0]["agent"], "'" + raw_agent)
+
+    def test_round4_stats_all_group_trend_last_30_vs_prev_30(self):
+        # §10: for range "all", group_trend compares the last 30 days (same boundaries as 30d)
+        # with the 30 days before that, with the same fields/sorting and group filter applied.
+        # Within last 30 days:
+        self.st.log("Recent app", "Done", topic="Maprisma App", agent="Claude Code",
+                    started_at=_iso(T0 - 5 * DAY), duration_minutes=40)
+        self.st.log("Recent mail", "Done", topic="Email", agent="Claude Code",
+                    started_at=_iso(T0 - 20 * DAY), duration_minutes=15)
+        # Active work (counted in current 30d window):
+        self.st.start("Active site", topic="Website", agent="Claude Code")
+        # Previous 30 days (31..60 days ago):
+        self.st.log("Prev code", "Done", topic="Script", agent="Claude Code",
+                    started_at=_iso(T0 - 35 * DAY), duration_minutes=25)
+        self.st.log("Prev trip", "Done", topic="Holiday trip", agent="Claude Code",
+                    started_at=_iso(T0 - 50 * DAY), duration_minutes=30)
+        # Older than 60 days (included in all-time totals/by_group, excluded from 30d trend):
+        self.st.log("Old lights", "Done", topic="Home Assistant", agent="Claude Code",
+                    started_at=_iso(T0 - 90 * DAY), duration_minutes=50)
+        self.st.log("Very old code", "Done", topic="Website", agent="Claude Code",
+                    started_at=_iso(T0 - 95 * DAY), duration_minutes=60)
+
+        # Single SQL query still holds for period="all"
+        calls = []
+        orig_read = self.st._read
+        def counting_read(sql, params=()):
+            calls.append(sql)
+            return orig_read(sql, params)
+        with mock.patch.object(self.st, "_read", side_effect=counting_read):
+            st_all = reports.stats(self.st, period="all")
+        self.assertEqual(len(calls), 1)
+
+        st_30 = reports.stats(self.st, period="30d")
+        # All-time totals/by_group include the 90+ day old works
+        all_groups = {g["id"]: g for g in st_all["by_group"]}
+        self.assertIn("home", all_groups)
+        self.assertEqual(all_groups["home"]["seconds"], 50 * 60)
+        self.assertEqual(all_groups["coding"]["seconds"], (40 + 25 + 60) * 60)
+
+        # Trend for "all" matches "30d" identically (same boundaries, fields, sorting)
+        self.assertEqual(st_all["group_trend"], st_30["group_trend"])
+        trend = {t["id"]: t for t in st_all["group_trend"]}
+        self.assertEqual(set(trend.keys()), {"coding", "mail", "personal"})
+        self.assertNotIn("home", trend)
+        self.assertEqual(trend["coding"]["current_seconds"], 40 * 60)
+        self.assertEqual(trend["coding"]["previous_seconds"], 25 * 60)
+        self.assertEqual(trend["coding"]["delta_seconds"], 15 * 60)
+        self.assertEqual(trend["mail"]["current_seconds"], 15 * 60)
+        self.assertEqual(trend["mail"]["previous_seconds"], 0)
+        self.assertEqual(trend["mail"]["delta_seconds"], 15 * 60)
+        self.assertEqual(trend["personal"]["current_seconds"], 0)
+        self.assertEqual(trend["personal"]["previous_seconds"], 30 * 60)
+        self.assertEqual(trend["personal"]["delta_seconds"], -30 * 60)
+        # Sorting: max(curr, prev) desc -> coding (40m), personal (30m), mail (15m)
+        self.assertEqual([t["id"] for t in st_all["group_trend"]], ["coding", "personal", "mail"])
+
+        # Group filter applies to "all" trend too
+        all_personal = reports.stats(self.st, period="all", group="personal")
+        thirty_personal = reports.stats(self.st, period="30d", group="personal")
+        self.assertEqual(all_personal["group_trend"], thirty_personal["group_trend"])
+        self.assertEqual([t["id"] for t in all_personal["group_trend"]], ["personal"])
+
+        # Group with works only >60 days ago has empty trend when filtered
+        all_home = reports.stats(self.st, period="all", group="home")
+        self.assertEqual(all_home["totals"]["works"], 1)
+        self.assertEqual(all_home["group_trend"], [])
+
+        # Fallback path without stats_data (_build_group_trend) also computes 30d vs prev 30d for "all"
+        class _ReportOnlyStore:
+            def __init__(self, inner):
+                self._inner = inner
+            def report(self, **kw):
+                return self._inner.report(**kw)
+            def list(self, **kw):
+                return self._inner.list(**kw)
+
+        fallback_all = reports.stats(_ReportOnlyStore(self.st), period="all")
+        self.assertEqual(fallback_all["group_trend"], st_all["group_trend"])
+        fallback_personal = reports.stats(_ReportOnlyStore(self.st), period="all", group="personal")
+        self.assertEqual(fallback_personal["group_trend"], all_personal["group_trend"])
 
 
 if __name__ == "__main__":

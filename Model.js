@@ -109,8 +109,10 @@ function cleanRuleText(text) {
 var _REGEX_SHORTHANDS = "dsDS"
 var _REGEX_ESCAPED_PUNCT = ".\\()[]{}*+?|^$/"
 var _REGEX_MAX_QUANT = 100
+var _REGEX_MAX_BRANCH_BUDGET = 200
+var REGEX_TOO_COMPLEX = "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class."
 
-// Shared Dart/Python regex subset validator (docs/TOPIC-GROUPS.md §8.6, §9.1, §9.2).
+// Shared Dart/Python regex subset validator (docs/TOPIC-GROUPS.md §8.6, §9.2, §11).
 function validateRegex(text) {
   if (typeof text !== "string" || text.length === 0) return "Pattern must not be empty."
   var s = text
@@ -124,7 +126,11 @@ function validateRegex(text) {
   }
 
   var pos = 0
-  var unboundedCount = 0
+  var variableCount = 0
+  var braceTotal = 0
+  var altGroupCount = 0
+  var topAlts = 1
+  var groupAlts = 1
 
   function parseClass() {
     if (pos < n && chars[pos] === "^") pos++
@@ -177,133 +183,142 @@ function validateRegex(text) {
   }
 
   function parseQuantifier() {
-    if (pos >= n) return { has: false, err: "" }
+    if (pos >= n) return ""
     var c = chars[pos]
-    var isUnbounded = false
-    if (c === "*" || c === "+") {
+    var isVariable = false
+    var braceAdd = 0
+    if (c === "*" || c === "+" || c === "?") {
       pos++
-      isUnbounded = true
-    } else if (c === "?") {
-      pos++
+      isVariable = true
     } else if (c === "{") {
       pos++
       var start = pos
       while (pos < n && chars[pos] >= "0" && chars[pos] <= "9") pos++
-      if (pos === start || pos - start > 3) return { has: false, err: "Invalid quantifier." }
+      if (pos === start || pos - start > 3) return "Invalid quantifier."
       var lo = Number(chars.slice(start, pos).join(""))
-      if (lo > _REGEX_MAX_QUANT) return { has: false, err: "Quantifier exceeds 100." }
+      if (lo > _REGEX_MAX_QUANT) return "Quantifier exceeds 100."
       if (pos < n && chars[pos] === ",") {
         pos++
         if (pos < n && chars[pos] === "}") {
           pos++
-          isUnbounded = true
+          isVariable = true
+          braceAdd = lo
         } else {
           var mStart = pos
           while (pos < n && chars[pos] >= "0" && chars[pos] <= "9") pos++
           if (pos === mStart || pos - mStart > 3 || pos >= n || chars[pos] !== "}") {
-            return { has: false, err: "Invalid quantifier." }
+            return "Invalid quantifier."
           }
           var hi = Number(chars.slice(mStart, pos).join(""))
-          if (hi > _REGEX_MAX_QUANT) return { has: false, err: "Quantifier exceeds 100." }
-          if (hi < lo) return { has: false, err: "Quantifier range is out of order." }
+          if (hi > _REGEX_MAX_QUANT) return "Quantifier exceeds 100."
+          if (hi < lo) return "Quantifier range is out of order."
           pos++
+          isVariable = hi > lo
+          braceAdd = hi
         }
       } else if (pos < n && chars[pos] === "}") {
         pos++
+        braceAdd = lo
       } else {
-        return { has: false, err: "Invalid quantifier." }
+        return "Invalid quantifier."
       }
     } else {
-      return { has: false, err: "" }
+      return ""
     }
     if (pos < n && chars[pos] === "?") pos++
     if (pos < n && (chars[pos] === "*" || chars[pos] === "+" || chars[pos] === "?" || chars[pos] === "{")) {
-      return { has: true, err: "Possessive or chained quantifiers are not supported." }
+      return "Possessive or chained quantifiers are not supported."
     }
-    if (isUnbounded) {
-      unboundedCount++
-      if (unboundedCount > 1) return { has: true, err: "At most one unbounded quantifier is allowed." }
+    if (braceAdd > 0) {
+      braceTotal += braceAdd
+      if (braceTotal > _REGEX_MAX_QUANT) return REGEX_TOO_COMPLEX
     }
-    return { has: true, err: "" }
+    if (isVariable) {
+      variableCount++
+      if (variableCount > 1) return REGEX_TOO_COMPLEX
+    }
+    return ""
   }
 
   function parseAlternation(depth) {
-    if (depth > 40) return { has: false, hasAlt: false, err: "Pattern nesting is too deep." }
-    var anyQuant = false
-    var anyAlt = false
+    if (depth > 40) return "Pattern nesting is too deep."
+    var alts = 1
     while (true) {
       while (pos < n && chars[pos] !== "|" && chars[pos] !== ")") {
         var c = chars[pos]
         if (c === "^" || c === "$") {
           pos++
           if (pos < n && (chars[pos] === "*" || chars[pos] === "+" || chars[pos] === "?" || chars[pos] === "{")) {
-            return { has: false, hasAlt: false, err: "Anchors cannot be quantified." }
+            return "Anchors cannot be quantified."
           }
         } else if (c === ".") {
           pos++
           var qDot = parseQuantifier()
-          if (qDot.err !== "") return { has: false, hasAlt: false, err: qDot.err }
-          anyQuant = anyQuant || qDot.has
+          if (qDot !== "") return qDot
         } else if (c === "(") {
           pos++
           if (pos < n && chars[pos] === "?") {
             if (pos + 1 < n && chars[pos + 1] === ":") {
               pos += 2
             } else {
-              return { has: false, hasAlt: false, err: "Only (?:...) non-capturing groups are supported." }
+              return "Only (?:...) non-capturing groups are supported."
             }
           }
-          var inner = parseAlternation(depth + 1)
-          if (inner.err !== "") return { has: false, hasAlt: false, err: inner.err }
-          if (pos >= n || chars[pos] !== ")") return { has: false, hasAlt: false, err: "Unclosed group." }
+          var innerErr = parseAlternation(depth + 1)
+          if (innerErr !== "") return innerErr
+          if (pos >= n || chars[pos] !== ")") return "Unclosed group."
           pos++
-          var qGrp = parseQuantifier()
-          if (qGrp.err !== "") return { has: false, hasAlt: false, err: qGrp.err }
-          if (qGrp.has && inner.has) return { has: false, hasAlt: false, err: "Nested quantifiers are not allowed." }
-          if (qGrp.has && inner.hasAlt) return { has: false, hasAlt: false, err: "Quantified groups cannot contain alternation." }
-          anyQuant = anyQuant || inner.has || qGrp.has
-          anyAlt = anyAlt || inner.hasAlt
+          if (pos < n && (chars[pos] === "*" || chars[pos] === "+" || chars[pos] === "?" || chars[pos] === "{")) {
+            return REGEX_TOO_COMPLEX
+          }
         } else if (c === "[") {
           pos++
           var clsErr = parseClass()
-          if (clsErr !== "") return { has: false, hasAlt: false, err: clsErr }
+          if (clsErr !== "") return clsErr
           var qCls = parseQuantifier()
-          if (qCls.err !== "") return { has: false, hasAlt: false, err: qCls.err }
-          anyQuant = anyQuant || qCls.has
+          if (qCls !== "") return qCls
         } else if (c === "\\") {
           pos++
-          if (pos >= n) return { has: false, hasAlt: false, err: "Trailing backslash." }
+          if (pos >= n) return "Trailing backslash."
           var esc = chars[pos++]
           if (_REGEX_SHORTHANDS.indexOf(esc) < 0 && _REGEX_ESCAPED_PUNCT.indexOf(esc) < 0) {
-            return { has: false, hasAlt: false, err: "Unsupported escape \\" + esc + "." }
+            return "Unsupported escape \\" + esc + "."
           }
           var qEsc = parseQuantifier()
-          if (qEsc.err !== "") return { has: false, hasAlt: false, err: qEsc.err }
-          anyQuant = anyQuant || qEsc.has
+          if (qEsc !== "") return qEsc
         } else if (c === "*" || c === "+" || c === "?" || c === "{" || c === "}") {
-          return { has: false, hasAlt: false, err: "Unexpected '" + c + "'." }
+          return "Unexpected '" + c + "'."
         } else if (c === "]") {
-          return { has: false, hasAlt: false, err: "Unescaped ']' is not allowed." }
+          return "Unescaped ']' is not allowed."
         } else {
           pos++
           var qLit = parseQuantifier()
-          if (qLit.err !== "") return { has: false, hasAlt: false, err: qLit.err }
-          anyQuant = anyQuant || qLit.has
+          if (qLit !== "") return qLit
         }
       }
       if (pos < n && chars[pos] === "|") {
-        anyAlt = true
+        alts++
         pos++
         continue
       }
       break
     }
-    return { has: anyQuant, hasAlt: anyAlt, err: "" }
+    if (depth === 0) {
+      topAlts = alts
+    } else if (alts > 1) {
+      altGroupCount++
+      if (altGroupCount > 1) return REGEX_TOO_COMPLEX
+      groupAlts = alts
+    }
+    return ""
   }
 
-  var parsed = parseAlternation(0)
-  if (parsed.err !== "") return parsed.err
+  var parsedErr = parseAlternation(0)
+  if (parsedErr !== "") return parsedErr
   if (pos !== n) return "Unexpected ')' in pattern."
+  if (topAlts * groupAlts * (braceTotal + 1) > _REGEX_MAX_BRANCH_BUDGET) {
+    return REGEX_TOO_COMPLEX
+  }
   try {
     new RegExp(s, "iu")
     return ""

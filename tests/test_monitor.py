@@ -1882,6 +1882,51 @@ class TestMonitorTopicGroups(MonitorTestBase):
         self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
         self.assertIn("Model.js (QML): all checks passed", proc.stdout + proc.stderr)
 
+    def test_round4_regex_too_complex_and_all_stats_trend_command(self):
+        # §11.4 error surfaced by add_topic_group_rule, and §10 stats period="all" trend via monitor command.
+        now = int(time.time())
+        DAY = 86400
+        with store_module.open_store(self.data_dir) as st:
+            st.log("Recent app", "Done", topic="Maprisma App", agent="Claude Code",
+                   started_at=store_module._iso(now - 5 * DAY), duration_minutes=30)
+            st.log("Prev mail", "Done", topic="Email", agent="Claude Code",
+                   started_at=store_module._iso(now - 40 * DAY), duration_minutes=20)
+            st.log("Old home", "Done", topic="Home Assistant", agent="Claude Code",
+                   started_at=store_module._iso(now - 90 * DAY), duration_minutes=45)
+
+        mon = self._mon()
+        try:
+            g_res, _e, _q = mon.handle_command({"cmd": "topic_group_add", "id": "g1", "name": "Dev"})
+            self.assertTrue(g_res["ok"], g_res)
+            gid = g_res["group_id"]
+
+            for bad in (".?" * 26 + "!", "(ab){2}", "a{0,100}" * 4 + "b", "(a|b)(c|d)", r"\d{60}\d{60}", "(?:a|b|c).*.{99}!"):
+                res, emit, _q = mon.handle_command({
+                    "cmd": "topic_group_rule_add", "id": "rbad",
+                    "group_id": gid, "field": "title", "match": "regex", "text": bad,
+                })
+                self.assertFalse(res["ok"])
+                self.assertFalse(emit)
+                self.assertEqual(res["message"], store_module.REGEX_TOO_COMPLEX_ERROR)
+
+            res_all, _e, _q = mon.handle_command({"cmd": "stats", "id": "s1", "period": "all"})
+            res_30, _e, _q = mon.handle_command({"cmd": "stats", "id": "s2", "period": "30d"})
+            self.assertTrue(res_all["ok"], res_all)
+            self.assertTrue(res_30["ok"], res_30)
+            self.assertEqual(res_all["stats"]["group_trend"], res_30["stats"]["group_trend"])
+            trend_ids = [t["id"] for t in res_all["stats"]["group_trend"]]
+            self.assertIn("coding", trend_ids)
+            self.assertIn("mail", trend_ids)
+            self.assertNotIn("home", trend_ids)
+
+            res_filtered, _e, _q = mon.handle_command(
+                {"cmd": "stats", "id": "s3", "period": "all", "group": "mail"}
+            )
+            self.assertTrue(res_filtered["ok"], res_filtered)
+            self.assertEqual([t["id"] for t in res_filtered["stats"]["group_trend"]], ["mail"])
+        finally:
+            mon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -193,3 +193,49 @@ node tests/test_model.js
 - QML offscreen JS suite (`qml6 tests/test_model.qml`): **all checks passed (43 `regex_syntax` cases, §9.1/§9.2/§9.4/§9.5 checks)**.
 - Node JS suite (`node tests/test_model.js`): **all checks passed**.
 - QML static check (`qmllint`): **0 errors** (exit code 0; `tests/test_model.qml` has 0 warnings).
+
+---
+
+## Round 4
+
+Implemented both Round 4 spec additions from `docs/TOPIC-GROUPS.md`: **§11 Regex safety, final rule** (including §11.1–§11.7) and **§10 Stats "all": This period vs last**, with 8-language strings and regression + timing tests.
+
+### Part A — §11 Regex safety, final rule
+
+- **`scripts/store.py` (`_parse_regex_subset`, `REGEX_TOO_COMPLEX_ERROR`) and `Model.js` (`validateRegex`, `REGEX_TOO_COMPLEX`):**
+  - Quantifiers are now accepted **only** after a single atom (literal character, allowed escape, character class `[...]`, or `.`). Any quantifier after a group `(...)` / `(?:...)` — including fixed counts such as `(ab){2}` — is refused immediately with §11.4's error message (`"Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class."`).
+  - Replaced unbounded-quantifier counting and removed the now-unnecessary nested-quantifier (`any_quant`) and quantified-group-alternation (`any_alt`) tracking with a single `variable_count` limit: at most **one** variable quantifier (`?`, `*`, `+`, `{n,}`, or `{n,m}` with `n < m`; an optional lazy `?` belongs to that same quantifier; fixed `{n}` and `{n,n}` do not count).
+  - Kept 1–3 digit brace numbers `≤ 100` with `n ≤ m` (§11.3), and implemented §11.5–§11.7 identically in Python and JS: at most one group containing `|` (`(a|b)(c|d)` refused; top-level `|` stays allowed), sum of all brace counts `≤ 100` (`{n}`/`{n,}` add `n`, `{n,m}` adds `m`), and branch budget `top_alts × group_alts × (brace_total + 1) ≤ 200`.
+- **UI & i18n (`MonitorView.qml`, `I18n.js`, `docs/TOPIC-GROUPS-strings.txt`):**
+  - Added `"Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class."` in all 8 languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`) in `I18n.js` and added it to `docs/TOPIC-GROUPS-strings.txt`.
+  - Updated `MonitorView.qml`'s `ruleDraftError` so `Model.REGEX_TOO_COMPLEX` (and the 80-char error) is translated directly through `root.tx(...)` without prepending a duplicate prefix.
+
+### Part B — §10 Stats "all": This period vs last
+
+- **`scripts/store.py` (`Store.stats_data`) and `scripts/reports.py` (`_build_group_trend`):**
+  - For `period == "all"`, `group_trend` is no longer empty: it compares the **last 30 days** (`now - 30 * 86400`, matching the exact boundaries of `period == "30d"`, including open works) against the **30 days before that** (`[now - 60 * 86400, now - 30 * 86400)`), with the same fields, sorting, and `group` filter, while still computing all `period == "all"` series in a single SQL query and one pass.
+  - Updated the `_build_group_trend()` fallback in `scripts/reports.py` (used for custom stores without `stats_data`) identically.
+  - Neither Markdown export nor MCP `work_report` renders a trend section today, so they were left unchanged per §10.
+- **UI & i18n (`MonitorView.qml`, `I18n.js`, `docs/TOPIC-GROUPS-strings.txt`):**
+  - Updated the Stats trend section header in `MonitorView.qml` to show `root.tx("This period vs last (last 30 days)").toUpperCase()` when `statsPeriod === "all"` (and `root.tx("This period vs last").toUpperCase()` for `7d`/`30d`).
+  - Added `"This period vs last (last 30 days)"` in all 8 languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`) in `I18n.js` and `docs/TOPIC-GROUPS-strings.txt`.
+
+### Test Results (Round 4)
+
+```sh
+umask 0022
+python3 -m unittest discover -s tests
+QT_QPA_PLATFORM=offscreen QML_XHR_ALLOW_FILE_READ=1 QT_FORCE_STDERR_LOGGING=1 qml6 tests/test_model.qml
+node tests/test_model.js
+/usr/lib/qt6/bin/qmllint MonitorView.qml BarWidget.qml tests/test_model.qml
+```
+
+- Python unit tests: **312 tests, OK** (0 failures, 0 errors):
+  - `tests/test_store.py`: runs all **72** `docs/topic_groups_cases.json` `regex_syntax` entries, checks exact §11.4 error text for all §11.1–§11.7 refusal categories, verifies fixed `{n}`/`{n,n}` and lazy `?`, and times worst accepted patterns on a 200-char subject (e.g. `(a|a|...×20).*a{9}!` ~5.8 ms, `[^!]*[a-z]{100}!` ~3.2 ms, `(?:a|a).*.{99}!` ~0.16 ms — all well under 50 ms).
+  - `tests/test_reports.py`: verifies `period="all"` `group_trend` matches `period="30d"` identically (last 30d vs previous 30d, excludes >60d works from trend while keeping them in all-time totals/by_group, respects `group` filter, remains single-query, and matches in the `_build_group_trend` fallback).
+  - `tests/test_monitor.py`: verifies `topic_group_rule_add` returns `REGEX_TOO_COMPLEX_ERROR`, `stats` with `period="all"` returns 30d-vs-prev-30d `group_trend` (with and without `group` filter), and invokes `qml6 tests/test_model.qml`.
+- QML offscreen JS suite (`qml6 tests/test_model.qml`): **all checks passed** (all 72 `regex_syntax` fixture cases, §11.1–§11.7 checks, worst-case timing, and 8-language `I18n.js` verification for both new strings).
+- Cross-check between Python `store.validate_group_regex` and `Model.validateRegex`: **123 patterns, 0 mismatches**.
+- Node JS suite (`node tests/test_model.js`): **all checks passed**.
+- QML static check (`qmllint MonitorView.qml BarWidget.qml tests/test_model.qml`): **0 errors** (exit code 0; `tests/test_model.qml` has 0 warnings).
+- Strings catalog: all 68 strings in `docs/TOPIC-GROUPS-strings.txt` verified against `MonitorView.qml` (0 missing).

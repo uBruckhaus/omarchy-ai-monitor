@@ -1623,7 +1623,7 @@ class TopicGroupsTest(StoreTestCase):
         with open(fixture_path, "r", encoding="utf-8") as fh:
             fixture = json.load(fh)
         syntax_cases = fixture["regex_syntax"]
-        self.assertGreaterEqual(len(syntax_cases), 20)
+        self.assertGreaterEqual(len(syntax_cases), 55)
         for entry in syntax_cases:
             with self.subTest(pattern=entry["pattern"]):
                 ok, _err = store.validate_group_regex(entry["pattern"])
@@ -1780,19 +1780,20 @@ class TopicGroupsTest(StoreTestCase):
         self.assertEqual(m3.group_of({"topic": "x", "title": "", "agent": ""}), "g-bbbbbbbb")
 
     def test_round3_runaway_regex_and_control_set(self):
-        # §9.1: runaway regexes refused (quantified group with |, >1 unbounded quantifier, >3 brace digits)
+        # §9.1/§11: runaway regexes refused (quantified groups, >1 variable quantifier, >3 brace digits)
         for bad in (
             "(a|a)*b", "(a|aa)*c", "((a|b))+", "(?:a(b|c)){2}", "(a|b)?",
             ".*.*.*.*.*x", ".*x.+", "a{2,}b*", "v\\d+\\.\\d+", "a+b|c+d",
             "a{0005}", "a{1,0100}", "a{0001,2}",
+            "^v\\d{1,3}\\.\\d+", r"(a\|b)*",
         ):
             with self.subTest(bad=bad):
                 ok, _err = store.validate_group_regex(bad)
                 self.assertFalse(ok, f"expected refusal for {bad!r}")
 
         for good in (
-            "(gimp|krita) .*", "^v\\d{1,3}\\.\\d+", "a{005}", "a{1,100}",
-            "[a|b]*", r"(a\|b)*", "🚀", "[😀-🙏]", "🚀" * 80,
+            "(gimp|krita) .*", "^v\\d+", "a{005}", "a{1,100}",
+            "[a|b]*", "🚀", "[😀-🙏]", "🚀" * 80,
         ):
             with self.subTest(good=good):
                 ok, err = store.validate_group_regex(good)
@@ -1855,6 +1856,98 @@ class TopicGroupsTest(StoreTestCase):
         st_data = s.stats_data(period="7d")
         self.assertEqual(st_data["by_topic"][0]["key"], raw_stored)
         self.assertEqual(st_data["by_group"][0]["topics"][0]["topic"], raw_stored)
+
+    def test_round4_regex_safety_final_rule_and_timing(self):
+        import re
+        import time
+
+        expected_err = (
+            "Too complex: use at most one ?, *, + or {n,m}, "
+            "and only after a single character or class."
+        )
+        self.assertEqual(store.REGEX_TOO_COMPLEX_ERROR, expected_err)
+
+        # §11.1–§11.7: group quantifiers, >1 variable quantifier, >1 '|' group, brace total >100, branch budget >200.
+        too_complex_cases = [
+            "(?:ab)+",
+            "((a|aa))+b",
+            "(?:(?:a|aa))+b",
+            "((a|a)){1,30}b",
+            "(ab){2}",
+            "(ab){1,1}",
+            "(a)?",
+            ".?" * 26 + "!",
+            "a?" * 24 + "b",
+            ".*.{0,100}.{0,100}!",
+            "a{0,100}" * 4 + "b",
+            r"\D{0,100}" * 4 + "#",
+            "a?b?",
+            r"^v\d{1,3}\.\d+",
+            "a{1,2}b{1,2}",
+            "a+|b+",
+            "a??b?",
+            "(a|b)(c|d)",
+            "(?:a|b)x(?:c|d)",
+            "((a|b)|c)",
+            "(a|a)" * 15 + ".*!",
+            ".*.{100}.{100}!",
+            r"\d{60}\d{60}",
+            "(?:a|b|c).*.{99}!",
+            "(?:" + "|".join(["a"] * 32) + ").*.{50}!",
+            "a|b|c|(?:d|e).{40}",
+        ]
+        for pat in too_complex_cases:
+            with self.subTest(refused=pat):
+                ok, err = store.validate_group_regex(pat)
+                self.assertFalse(ok, f"expected refusal for {pat!r}")
+                self.assertEqual(err, expected_err, f"unexpected error for {pat!r}: {err!r}")
+
+        # Fixed {n} and {n,n} don't count; lazy '?' belongs to its quantifier; <=1 '|' group; brace total <=100; budget <=200.
+        accepted_cases = [
+            r"^v\d+",
+            "photo|image",
+            "photo|image|picture",
+            "(gimp|krita) .*",
+            "(a|b)x|c|d",
+            "x{3}y{2}z*",
+            "a{3,3}b{2,2}c+",
+            "a{3}?b{2}c?",
+            "[a-c]x{2,3}?",
+            "a+?",
+            "a??",
+            "[a-z]{2,5}",
+            "fix(ed|es) bug",
+            r"a\d{4}-\d{2}",
+            "x{100}",
+            r"\d{50}\d{50}",
+            "[^!]*[a-z]{100}!",
+            "(?:a|a).*.{99}!",
+        ]
+        for pat in accepted_cases:
+            with self.subTest(accepted=pat):
+                ok, err = store.validate_group_regex(pat)
+                self.assertTrue(ok, f"expected acceptance for {pat!r}, got {err!r}")
+
+        # Timing test: worst accepted patterns on a 200-char subject stay well under 50 ms.
+        subject = "a" * 200
+        worst_patterns = [
+            "(?:a|a).*.{99}!",
+            "(a|aa).*.{99}!",
+            "[^!]*[a-z]{100}!",
+            ".*" + ("a" * 77) + "!",
+            "a{0,50}a{50}b",
+            "(a|aa|aaa|aaaa).*a{49}!",
+            "(" + "|".join(["a"] * 20) + ").*a{9}!",
+        ]
+        for pat in worst_patterns:
+            with self.subTest(timed=pat):
+                ok, err = store.validate_group_regex(pat)
+                self.assertTrue(ok, f"expected acceptance for {pat!r}, got {err!r}")
+                compiled = re.compile(pat, re.IGNORECASE)
+                t0 = time.perf_counter()
+                self.assertIsNone(compiled.search(subject))
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 50.0, f"{pat!r} took {elapsed_ms:.2f} ms")
 
 
 if __name__ == "__main__":

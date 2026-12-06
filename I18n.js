@@ -360,7 +360,9 @@ var STRINGS = {
       "readHistoryHint": "When on, every connected assistant can read the titles and summaries of all tasks, also those of other assistants, and may send them to its provider (for example an online AI service). Off: assistants can only write their own notes. Switched on, it counts the next time an assistant starts.",
       "readHistoryReally": "Really allow reading?",
       "readHistoryConfirmHint": "Click again to allow it. Every connected assistant can then read the titles and summaries of all tasks and may send them to its provider.",
-      "helpReadBack": "Reading back: connected assistants can only write their own notes. In Settings → Assistants may read the history you can let them read all tasks; they may then send them to their provider (for example an online AI service)."
+      "helpReadBack": "Reading back: connected assistants can only write their own notes. In Settings → Assistants may read the history you can let them read all tasks; they may then send them to their provider (for example an online AI service).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.",
+      "This period vs last (last 30 days)": "This period vs last (last 30 days)"
   },
   de: {
       "settings": "Einstellungen",
@@ -645,7 +647,9 @@ var STRINGS = {
       "readHistoryHint": "Ist es an, kann jeder verbundene Assistent die Titel und Zusammenfassungen aller Aufgaben lesen, auch die anderer Assistenten, und sie an seinen Anbieter senden (zum Beispiel einen Online-KI-Dienst). Aus: Assistenten können nur ihre eigenen Notizen schreiben. Eingeschaltet gilt es ab dem nächsten Start eines Assistenten.",
       "readHistoryReally": "Lesen wirklich erlauben?",
       "readHistoryConfirmHint": "Klick noch einmal, um es zu erlauben. Jeder verbundene Assistent kann dann die Titel und Zusammenfassungen aller Aufgaben lesen und an seinen Anbieter senden.",
-      "helpReadBack": "Zurücklesen: Verbundene Assistenten können nur ihre eigenen Notizen schreiben. Unter Einstellungen → Assistenten dürfen den Verlauf lesen kannst du ihnen erlauben, alle Aufgaben zu lesen; sie können sie dann an ihren Anbieter senden (zum Beispiel einen Online-KI-Dienst)."
+      "helpReadBack": "Zurücklesen: Verbundene Assistenten können nur ihre eigenen Notizen schreiben. Unter Einstellungen → Assistenten dürfen den Verlauf lesen kannst du ihnen erlauben, alle Aufgaben zu lesen; sie können sie dann an ihren Anbieter senden (zum Beispiel einen Online-KI-Dienst).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Zu komplex: verwende höchstens ein ?, *, + oder {n,m}, und nur nach einem einzelnen Zeichen oder einer Klasse.",
+      "This period vs last (last 30 days)": "Dieser Zeitraum vs. letzter (letzte 30 Tage)"
   },
   fr: {
       "settings": "Réglages",
@@ -930,7 +934,9 @@ var STRINGS = {
       "readHistoryHint": "Activé, chaque assistant connecté peut lire les titres et résumés de toutes les tâches, aussi celles des autres assistants, et peut les envoyer à son fournisseur (par exemple un service d'IA en ligne). Désactivé : les assistants peuvent seulement écrire leurs propres notes. Une fois activé, cela compte au prochain démarrage d'un assistant.",
       "readHistoryReally": "Vraiment autoriser la lecture ?",
       "readHistoryConfirmHint": "Cliquez encore pour l'autoriser. Chaque assistant connecté pourra alors lire les titres et résumés de toutes les tâches et les envoyer à son fournisseur.",
-      "helpReadBack": "Relire : les assistants connectés peuvent seulement écrire leurs propres notes. Dans Réglages → Les assistants peuvent lire l'historique, vous pouvez leur permettre de lire toutes les tâches ; ils peuvent alors les envoyer à leur fournisseur (par exemple un service d'IA en ligne)."
+      "helpReadBack": "Relire : les assistants connectés peuvent seulement écrire leurs propres notes. Dans Réglages → Les assistants peuvent lire l'historique, vous pouvez leur permettre de lire toutes les tâches ; ils peuvent alors les envoyer à leur fournisseur (par exemple un service d'IA en ligne).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Trop complexe : utilisez au plus un ?, *, + ou {n,m}, et uniquement après un seul caractère ou une classe.",
+      "This period vs last (last 30 days)": "Cette période vs la précédente (30 derniers jours)"
   },
   es: {
       "settings": "Ajustes",
@@ -1215,7 +1221,9 @@ var STRINGS = {
       "readHistoryHint": "Activado, cada asistente conectado puede leer los títulos y resúmenes de todas las tareas, también los de otros asistentes, y puede enviarlos a su proveedor (por ejemplo, un servicio de IA en línea). Desactivado: los asistentes solo pueden escribir sus propias notas. Al activarlo, cuenta desde el próximo inicio de un asistente.",
       "readHistoryReally": "¿De verdad permitir la lectura?",
       "readHistoryConfirmHint": "Haz clic otra vez para permitirlo. Cada asistente conectado podrá leer los títulos y resúmenes de todas las tareas y enviarlos a su proveedor.",
-      "helpReadBack": "Leer de vuelta: los asistentes conectados solo pueden escribir sus propias notas. En Ajustes → Los asistentes pueden leer el historial puedes dejar que lean todas las tareas; entonces pueden enviarlas a su proveedor (por ejemplo, un servicio de IA en línea)."
+      "helpReadBack": "Leer de vuelta: los asistentes conectados solo pueden escribir sus propias notas. En Ajustes → Los asistentes pueden leer el historial puedes dejar que lean todas las tareas; entonces pueden enviarlas a su proveedor (por ejemplo, un servicio de IA en línea).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Demasiado complejo: usa como máximo un ?, *, + o {n,m}, y solo después de un solo carácter o una clase.",
+      "This period vs last (last 30 days)": "Este período vs. anterior (últimos 30 días)"
   },
   it: {
       "settings": "Impostazioni",
@@ -1500,7 +1508,9 @@ var STRINGS = {
       "readHistoryHint": "Se attivo, ogni assistente collegato può leggere i titoli e i riassunti di tutte le attività, anche quelle di altri assistenti, e può inviarli al suo fornitore (per esempio un servizio di IA online). Disattivo: gli assistenti possono solo scrivere le proprie note. Una volta attivato, vale dal prossimo avvio di un assistente.",
       "readHistoryReally": "Consentire davvero la lettura?",
       "readHistoryConfirmHint": "Fai clic di nuovo per consentirlo. Ogni assistente collegato potrà allora leggere i titoli e i riassunti di tutte le attività e inviarli al suo fornitore.",
-      "helpReadBack": "Rilettura: gli assistenti collegati possono solo scrivere le proprie note. In Impostazioni → Gli assistenti possono leggere la cronologia puoi permettere loro di leggere tutte le attività; potranno allora inviarle al loro fornitore (per esempio un servizio di IA online)."
+      "helpReadBack": "Rilettura: gli assistenti collegati possono solo scrivere le proprie note. In Impostazioni → Gli assistenti possono leggere la cronologia puoi permettere loro di leggere tutte le attività; potranno allora inviarle al loro fornitore (per esempio un servizio di IA online).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Troppo complesso: usa al massimo un ?, *, + o {n,m}, e solo dopo un singolo carattere o una classe.",
+      "This period vs last (last 30 days)": "Questo periodo vs. precedente (ultimi 30 giorni)"
   },
   pt: {
       "settings": "Configurações",
@@ -1785,7 +1795,9 @@ var STRINGS = {
       "readHistoryHint": "Com esta opção ativa, cada assistente ligado pode ler os títulos e resumos de todas as tarefas, também os de outros assistentes, e pode enviá-los ao seu fornecedor (por exemplo, um serviço de IA online). Desativada: os assistentes só podem escrever as suas próprias notas. Depois de ativada, conta a partir do próximo arranque de um assistente.",
       "readHistoryReally": "Permitir mesmo a leitura?",
       "readHistoryConfirmHint": "Clica outra vez para o permitir. Cada assistente ligado poderá então ler os títulos e resumos de todas as tarefas e enviá-los ao seu fornecedor.",
-      "helpReadBack": "Ler de volta: os assistentes ligados só podem escrever as suas próprias notas. Em Configurações → Os assistentes podem ler o histórico podes deixá-los ler todas as tarefas; podem então enviá-las ao seu fornecedor (por exemplo, um serviço de IA online)."
+      "helpReadBack": "Ler de volta: os assistentes ligados só podem escrever as suas próprias notas. Em Configurações → Os assistentes podem ler o histórico podes deixá-los ler todas as tarefas; podem então enviá-las ao seu fornecedor (por exemplo, um serviço de IA online).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Demasiado complexo: usa no máximo um ?, *, + ou {n,m}, e apenas após um único caractere ou uma classe.",
+      "This period vs last (last 30 days)": "Este período vs. anterior (últimos 30 dias)"
   },
   nl: {
       "settings": "Instellingen",
@@ -2070,7 +2082,9 @@ var STRINGS = {
       "readHistoryHint": "Staat het aan, dan kan elke verbonden assistent de titels en samenvattingen van alle taken lezen, ook die van andere assistenten, en ze naar zijn aanbieder sturen (bijvoorbeeld een online AI-dienst). Uit: assistenten kunnen alleen hun eigen notities schrijven. Aangezet geldt het vanaf de volgende start van een assistent.",
       "readHistoryReally": "Lezen echt toestaan?",
       "readHistoryConfirmHint": "Klik nog eens om het toe te staan. Elke verbonden assistent kan dan de titels en samenvattingen van alle taken lezen en naar zijn aanbieder sturen.",
-      "helpReadBack": "Teruglezen: verbonden assistenten kunnen alleen hun eigen notities schrijven. Bij Instellingen → Assistenten mogen de geschiedenis lezen kun je ze alle taken laten lezen; ze kunnen die dan naar hun aanbieder sturen (bijvoorbeeld een online AI-dienst)."
+      "helpReadBack": "Teruglezen: verbonden assistenten kunnen alleen hun eigen notities schrijven. Bij Instellingen → Assistenten mogen de geschiedenis lezen kun je ze alle taken laten lezen; ze kunnen die dan naar hun aanbieder sturen (bijvoorbeeld een online AI-dienst).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Te complex: gebruik hoogstens één ?, *, + of {n,m}, en alleen na een enkel teken of een klasse.",
+      "This period vs last (last 30 days)": "Deze periode vs. vorige (laatste 30 dagen)"
   },
   pl: {
       "settings": "Ustawienia",
@@ -2368,7 +2382,9 @@ var STRINGS = {
       "readHistoryHint": "Gdy włączone, każdy połączony asystent może czytać tytuły i podsumowania wszystkich zadań, także innych asystentów, i może wysyłać je do swojego dostawcy (na przykład internetowej usługi AI). Wyłączone: asystenci mogą tylko zapisywać własne notatki. Po włączeniu działa od następnego uruchomienia asystenta.",
       "readHistoryReally": "Naprawdę pozwolić na czytanie?",
       "readHistoryConfirmHint": "Kliknij jeszcze raz, aby na to pozwolić. Każdy połączony asystent będzie wtedy mógł czytać tytuły i podsumowania wszystkich zadań i wysyłać je do swojego dostawcy.",
-      "helpReadBack": "Odczyt: połączeni asystenci mogą tylko zapisywać własne notatki. W Ustawienia → Asystenci mogą czytać historię możesz pozwolić im czytać wszystkie zadania; mogą je wtedy wysyłać do swojego dostawcy (na przykład internetowej usługi AI)."
+      "helpReadBack": "Odczyt: połączeni asystenci mogą tylko zapisywać własne notatki. W Ustawienia → Asystenci mogą czytać historię możesz pozwolić im czytać wszystkie zadania; mogą je wtedy wysyłać do swojego dostawcy (na przykład internetowej usługi AI).",
+      "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.": "Zbyt złożone: użyj co najwyżej jednego ?, *, + lub {n,m}, i tylko po pojedynczym znaku lub klasie.",
+      "This period vs last (last 30 days)": "Ten okres vs. poprzedni (ostatnie 30 dni)"
   }
 }
 

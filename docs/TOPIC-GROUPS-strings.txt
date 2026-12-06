@@ -44,6 +44,7 @@ Regex
 Match text
 Pattern must be at most 80 characters.
 Invalid regular expression
+Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class.
 Group
 Put into group…
 Always assign this topic to:
@@ -60,6 +61,7 @@ By group
 Colour by:
 Groups by week
 This period vs last
+This period vs last (last 30 days)
 No change
 prev {0}
 Group × agent

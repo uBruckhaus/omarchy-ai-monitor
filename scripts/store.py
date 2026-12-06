@@ -53,6 +53,7 @@ __all__ = [
     "MAX_GROUP_RULES",
     "EXPORT_LIMIT",
     "clean_group_name",
+    "REGEX_TOO_COMPLEX_ERROR",
     "validate_group_regex",
     "default_topic_groups",
     "topic_groups_version_unknown",
@@ -609,14 +610,27 @@ def _clean_rule_text(value) -> str:
     return " ".join(text.split())
 
 
+REGEX_TOO_COMPLEX_ERROR = (
+    "Too complex: use at most one ?, *, + or {n,m}, "
+    "and only after a single character or class."
+)
+
+
+_REGEX_MAX_BRANCH_BUDGET = 200
+
+
 def _parse_regex_subset(pattern: str) -> str | None:
-    """Validate pattern against the §8.6/§9.1 shared Dart/Python regex subset.
+    """Validate pattern against the §8.6/§11 shared Dart/Python regex subset.
 
     Returns None when valid, or an error message string when invalid.
     """
     n = len(pattern)
     pos = 0
-    unbounded_count = 0
+    variable_count = 0
+    brace_total = 0
+    alt_group_count = 0
+    top_alts = 1
+    group_alts = 1
 
     def parse_class() -> str | None:
         nonlocal pos
@@ -672,150 +686,154 @@ def _parse_regex_subset(pattern: str) -> str | None:
         pos += 1
         return None
 
-    def parse_quantifier() -> tuple[bool, str | None]:
-        nonlocal pos, unbounded_count
+    def parse_quantifier() -> str | None:
+        nonlocal pos, variable_count, brace_total
         if pos >= n:
-            return False, None
+            return None
         c = pattern[pos]
-        is_unbounded = False
-        if c in "*+":
+        is_variable = False
+        brace_add = 0
+        if c in "*+?":
             pos += 1
-            is_unbounded = True
-        elif c == "?":
-            pos += 1
+            is_variable = True
         elif c == "{":
             pos += 1
             start = pos
             while pos < n and "0" <= pattern[pos] <= "9":
                 pos += 1
             if pos == start or pos - start > 3:
-                return False, "Invalid quantifier."
+                return "Invalid quantifier."
             lo = int(pattern[start:pos])
             if lo > _REGEX_MAX_QUANT:
-                return False, f"Quantifier exceeds {_REGEX_MAX_QUANT}."
+                return f"Quantifier exceeds {_REGEX_MAX_QUANT}."
             if pos < n and pattern[pos] == ",":
                 pos += 1
                 if pos < n and pattern[pos] == "}":
                     pos += 1
-                    is_unbounded = True
+                    is_variable = True
+                    brace_add = lo
                 else:
                     m_start = pos
                     while pos < n and "0" <= pattern[pos] <= "9":
                         pos += 1
                     if pos == m_start or pos - m_start > 3 or pos >= n or pattern[pos] != "}":
-                        return False, "Invalid quantifier."
+                        return "Invalid quantifier."
                     hi = int(pattern[m_start:pos])
                     if hi > _REGEX_MAX_QUANT:
-                        return False, f"Quantifier exceeds {_REGEX_MAX_QUANT}."
+                        return f"Quantifier exceeds {_REGEX_MAX_QUANT}."
                     if hi < lo:
-                        return False, "Quantifier range is out of order."
+                        return "Quantifier range is out of order."
                     pos += 1
+                    is_variable = hi > lo
+                    brace_add = hi
             elif pos < n and pattern[pos] == "}":
                 pos += 1
+                brace_add = lo
             else:
-                return False, "Invalid quantifier."
+                return "Invalid quantifier."
         else:
-            return False, None
+            return None
 
         if pos < n and pattern[pos] == "?":
             pos += 1
         if pos < n and pattern[pos] in "*+?{":
-            return True, "Possessive or chained quantifiers are not supported."
-        if is_unbounded:
-            unbounded_count += 1
-            if unbounded_count > 1:
-                return True, "At most one unbounded quantifier is allowed."
-        return True, None
+            return "Possessive or chained quantifiers are not supported."
+        if brace_add:
+            brace_total += brace_add
+            if brace_total > _REGEX_MAX_QUANT:
+                return REGEX_TOO_COMPLEX_ERROR
+        if is_variable:
+            variable_count += 1
+            if variable_count > 1:
+                return REGEX_TOO_COMPLEX_ERROR
+        return None
 
-    def parse_alternation(depth: int) -> tuple[bool, bool, str | None]:
-        nonlocal pos
+    def parse_alternation(depth: int) -> str | None:
+        nonlocal pos, alt_group_count, top_alts, group_alts
         if depth > 40:
-            return False, False, "Pattern nesting is too deep."
-        any_quant = False
-        any_alt = False
+            return "Pattern nesting is too deep."
+        alts = 1
         while True:
             while pos < n and pattern[pos] not in "|)":
                 c = pattern[pos]
                 if c in "^$":
                     pos += 1
                     if pos < n and pattern[pos] in "*+?{":
-                        return False, False, "Anchors cannot be quantified."
+                        return "Anchors cannot be quantified."
                 elif c == ".":
                     pos += 1
-                    q, err = parse_quantifier()
+                    err = parse_quantifier()
                     if err:
-                        return False, False, err
-                    any_quant = any_quant or q
+                        return err
                 elif c == "(":
                     pos += 1
                     if pos < n and pattern[pos] == "?":
                         if pos + 1 < n and pattern[pos + 1] == ":":
                             pos += 2
                         else:
-                            return False, False, "Only (?:...) non-capturing groups are supported."
-                    inner_q, inner_alt, err = parse_alternation(depth + 1)
+                            return "Only (?:...) non-capturing groups are supported."
+                    err = parse_alternation(depth + 1)
                     if err:
-                        return False, False, err
+                        return err
                     if pos >= n or pattern[pos] != ")":
-                        return False, False, "Unclosed group."
+                        return "Unclosed group."
                     pos += 1
-                    q, err = parse_quantifier()
-                    if err:
-                        return False, False, err
-                    if q and inner_q:
-                        return False, False, "Nested quantifiers are not allowed."
-                    if q and inner_alt:
-                        return False, False, "Quantified groups cannot contain alternation."
-                    any_quant = any_quant or inner_q or q
-                    any_alt = any_alt or inner_alt
+                    if pos < n and pattern[pos] in "*+?{":
+                        return REGEX_TOO_COMPLEX_ERROR
                 elif c == "[":
                     pos += 1
                     err = parse_class()
                     if err:
-                        return False, False, err
-                    q, err = parse_quantifier()
+                        return err
+                    err = parse_quantifier()
                     if err:
-                        return False, False, err
-                    any_quant = any_quant or q
+                        return err
                 elif c == "\\":
                     pos += 1
                     if pos >= n:
-                        return False, False, "Trailing backslash."
+                        return "Trailing backslash."
                     esc = pattern[pos]
                     pos += 1
                     if esc not in _REGEX_ALLOWED_SHORTHANDS and esc not in _REGEX_ALLOWED_ESCAPED_PUNCT:
-                        return False, False, f"Unsupported escape \\{esc}."
-                    q, err = parse_quantifier()
+                        return f"Unsupported escape \\{esc}."
+                    err = parse_quantifier()
                     if err:
-                        return False, False, err
-                    any_quant = any_quant or q
+                        return err
                 elif c in "*+?{}":
-                    return False, False, f"Unexpected '{c}'."
+                    return f"Unexpected '{c}'."
                 elif c == "]":
-                    return False, False, "Unescaped ']' is not allowed."
+                    return "Unescaped ']' is not allowed."
                 else:
                     pos += 1
-                    q, err = parse_quantifier()
+                    err = parse_quantifier()
                     if err:
-                        return False, False, err
-                    any_quant = any_quant or q
+                        return err
             if pos < n and pattern[pos] == "|":
-                any_alt = True
+                alts += 1
                 pos += 1
                 continue
             break
-        return any_quant, any_alt, None
+        if depth == 0:
+            top_alts = alts
+        elif alts > 1:
+            alt_group_count += 1
+            if alt_group_count > 1:
+                return REGEX_TOO_COMPLEX_ERROR
+            group_alts = alts
+        return None
 
-    _has_q, _has_alt, err = parse_alternation(0)
+    err = parse_alternation(0)
     if err is not None:
         return err
     if pos != n:
         return "Unexpected ')' in pattern."
+    if top_alts * group_alts * (brace_total + 1) > _REGEX_MAX_BRANCH_BUDGET:
+        return REGEX_TOO_COMPLEX_ERROR
     return None
 
 
 def validate_group_regex(pattern) -> tuple[bool, str | None]:
-    """Validate a regex rule pattern against the §8.6 shared subset (1..80 chars, no control chars)."""
+    """Validate a regex rule pattern against the §8.6/§11 shared subset (1..80 chars, no control chars)."""
     if not isinstance(pattern, str) or not pattern:
         return False, "Pattern must not be empty."
     if len(pattern) > GROUP_RULE_TEXT_CAP:
@@ -2287,7 +2305,9 @@ class Store:
 
         now = self._now()
         cutoff_iso = _iso(now - days * 86400) if days is not None else None
-        prev_cutoff_iso = _iso(now - days * 2 * 86400) if days is not None else None
+        trend_days = days if days is not None else 30
+        trend_cutoff_iso = _iso(now - trend_days * 86400)
+        trend_prev_cutoff_iso = _iso(now - trend_days * 2 * 86400)
         daily_cutoff_iso = _iso(now - daily_days * 86400)
         today_date = _dt.datetime.fromtimestamp(int(now), tz=_dt.timezone.utc).astimezone().date()
         calendar_days = [
@@ -2348,7 +2368,8 @@ class Store:
         per_day_group: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
         per_week: dict[str, dict[str, int]] = {}
         ga_cells: dict[tuple[str, str], dict] = {}
-        prev_group_secs: dict[str, int] = {}
+        trend_curr_secs: dict[str, int] = {}
+        trend_prev_secs: dict[str, int] = {}
 
         for r in rows:
             gid = matcher.group_of(r)
@@ -2358,7 +2379,8 @@ class Store:
             is_open = r["status"] in ("active", "paused")
             ref_iso = r["ended_at"] or r["updated_at"] or ""
             in_current = (cutoff_iso is None) or is_open or (ref_iso >= cutoff_iso)
-            in_prev = (cutoff_iso is not None) and (not is_open) and (prev_cutoff_iso <= ref_iso < cutoff_iso)
+            in_trend_curr = is_open or (ref_iso >= trend_cutoff_iso)
+            in_trend_prev = (not is_open) and (trend_prev_cutoff_iso <= ref_iso < trend_cutoff_iso)
             in_daily = is_open or (ref_iso >= daily_cutoff_iso)
 
             agent_name = r["agent"] if r["agent"] else "unknown"
@@ -2372,8 +2394,10 @@ class Store:
                     dg = per_day_group[local_day]
                     dg[gid] = dg.get(gid, 0) + secs
 
-            if in_prev:
-                prev_group_secs[gid] = prev_group_secs.get(gid, 0) + secs
+            if in_trend_curr:
+                trend_curr_secs[gid] = trend_curr_secs.get(gid, 0) + secs
+            if in_trend_prev:
+                trend_prev_secs[gid] = trend_prev_secs.get(gid, 0) + secs
 
             if not in_current:
                 continue
@@ -2564,26 +2588,25 @@ class Store:
             })
 
         group_trend = []
-        if days is not None:
-            for gid in set(group_totals) | set(prev_group_secs):
-                curr = group_totals.get(gid, 0)
-                prev = prev_group_secs.get(gid, 0)
-                if curr == 0 and prev == 0:
-                    continue
-                meta = group_meta.get(gid, group_display({"id": gid}))
-                group_trend.append({
-                    "id": gid,
-                    "name": meta["name"],
-                    "color": meta["color"],
-                    "icon": meta["icon"],
-                    "current_seconds": curr,
-                    "previous_seconds": prev,
-                    "delta_seconds": curr - prev,
-                })
-            group_trend.sort(
-                key=lambda r: (-max(r["current_seconds"], r["previous_seconds"]),
-                               -abs(r["delta_seconds"]), r["id"])
-            )
+        for gid in set(trend_curr_secs) | set(trend_prev_secs):
+            curr = trend_curr_secs.get(gid, 0)
+            prev = trend_prev_secs.get(gid, 0)
+            if curr == 0 and prev == 0:
+                continue
+            meta = group_meta.get(gid, group_display({"id": gid}))
+            group_trend.append({
+                "id": gid,
+                "name": meta["name"],
+                "color": meta["color"],
+                "icon": meta["icon"],
+                "current_seconds": curr,
+                "previous_seconds": prev,
+                "delta_seconds": curr - prev,
+            })
+        group_trend.sort(
+            key=lambda r: (-max(r["current_seconds"], r["previous_seconds"]),
+                           -abs(r["delta_seconds"]), r["id"])
+        )
 
         return {
             "period": period,

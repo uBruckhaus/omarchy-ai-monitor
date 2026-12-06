@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, REGEX_TOO_COMPLEX, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -175,25 +175,40 @@ assert.strictEqual(M.GROUP_ICONS.length, 16)
 assert.ok(M.groupIconGlyph("code").length > 0)
 assert.strictEqual(M.groupIconGlyph("unknown-icon"), M.groupIconGlyph("folder"))
 
-// Shared regex subset fixture (docs/topic_groups_cases.json regex_syntax, §8.6, §9.1, §9.2).
+// Shared regex subset fixture (docs/topic_groups_cases.json regex_syntax, §8.6, §9.2, §11).
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "docs", "topic_groups_cases.json"), "utf8"))
-assert.ok(Array.isArray(fixture.regex_syntax) && fixture.regex_syntax.length >= 40)
+assert.ok(Array.isArray(fixture.regex_syntax) && fixture.regex_syntax.length >= 55)
 for (const entry of fixture.regex_syntax) {
   const err = M.validateRegex(entry.pattern)
   assert.strictEqual(err === "", entry.ok, `regex_syntax ${JSON.stringify(entry.pattern)} expected ok=${entry.ok}, got err=${JSON.stringify(err)}`)
 }
 assert.notStrictEqual(M.validateRegex("a".repeat(81)), "")
 
-// Round 3 (§9.1, §9.2): runaway regexes, emojis, lone surrogates, code point length, control set.
-for (const bad of ["(a|a)*b", "(a|aa)*c", "((a|b))+", "(?:a(b|c)){2}", ".*.*.*.*.*x", ".*x.+", "a{2,}b*", "v\\d+\\.\\d+", "a{0005}", "a{1,0100}", "[🙏-😀]"]) {
+// Round 4 (§11.1–§11.7, §9.2): final regex safety rule, error text, timing, emojis, lone surrogates, code point length.
+const expectedTooComplex = "Too complex: use at most one ?, *, + or {n,m}, and only after a single character or class."
+assert.strictEqual(M.REGEX_TOO_COMPLEX, expectedTooComplex)
+for (const bad of ["(?:ab)+", "((a|aa))+b", "(ab){2}", "(ab){1,1}", "(a)?", "(a|a)*b", "(a|aa)*c", "(a\\|b)*", ".?".repeat(26) + "!", "a{0,100}".repeat(4) + "b", "a?b?", "^v\\d{1,3}\\.\\d+", "v\\d+\\.\\d+", ".*.*.*.*.*x", ".*x.+", "a{2,}b*", "a+|b+", "(a|b)(c|d)", "(?:a|b)x(?:c|d)", "((a|b)|c)", "(a|a)".repeat(15) + ".*!", ".*.{100}.{100}!", "\\d{60}\\d{60}", "(?:a|b|c).*.{99}!", "(?:" + Array(32).fill("a").join("|") + ").*.{50}!", "a|b|c|(?:d|e).{40}"]) {
+  assert.strictEqual(M.validateRegex(bad), expectedTooComplex, `expected §11.4 refusal for ${bad}`)
+}
+for (const bad of ["a{0005}", "a{1,0100}", "[🙏-😀]"]) {
   assert.notStrictEqual(M.validateRegex(bad), "", `expected refusal for ${bad}`)
 }
-for (const good of ["(gimp|krita) .*", "^v\\d{1,3}\\.\\d+", "a{005}", "[a|b]*", "(a\\|b)*", "🚀", "[😀-🙏]", "🚀".repeat(80)]) {
+for (const good of ["(gimp|krita) .*", "^v\\d+", "photo|image|picture", "(a|b)x|c|d", "x{3}y{2}z*", "a{3,3}b{2,2}c+", "a{3}?b{2}c?", "[a-c]x{2,3}?", "a+?", "a??", "fix(ed|es) bug", "a\\d{4}-\\d{2}", "x{100}", "\\d{50}\\d{50}", "[^!]*[a-z]{100}!", "(?:a|a).*.{99}!", "a{005}", "[a|b]*", "🚀", "[😀-🙏]", "🚀".repeat(80)]) {
   assert.strictEqual(M.validateRegex(good), "", `expected acceptance for ${good}`)
 }
 assert.notStrictEqual(M.validateRegex("🚀".repeat(81)), "")
 assert.strictEqual(M.codePointLength("🚀".repeat(80)), 80)
 assert.strictEqual(M.codePointLength("🚀"), 1)
+
+// Worst accepted patterns on a 200-char subject stay fast.
+const subj200 = "a".repeat(200)
+for (const pat of ["(?:a|a).*.{99}!", "(a|aa).*.{99}!", "[^!]*[a-z]{100}!", ".*" + "a".repeat(77) + "!", "a{0,50}a{50}b", "(a|aa|aaa|aaaa).*a{49}!", "(" + Array(20).fill("a").join("|") + ").*a{9}!"]) {
+  assert.strictEqual(M.validateRegex(pat), "")
+  const rx = new RegExp(pat, "iu")
+  const t0 = performance.now()
+  assert.strictEqual(rx.test(subj200), false)
+  assert.ok(performance.now() - t0 < 200, `${pat} exceeded 200 ms`)
+}
 
 // Lone surrogates and §9.2 control/format characters refused in regex, folded to space in cleanRuleText.
 for (const ch of ["\x00", "\x1f", "\x7f", "\x9f", "\u200b", "\u200e", "\u200f", "\u2028", "\u2029", "\u202a", "\u202e", "\u2060", "\u2066", "\u2069", "\ufeff", "\ufff9", "\ufffb", "\ud800", "\ud83d", "\udfff"]) {
