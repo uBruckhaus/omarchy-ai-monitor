@@ -1810,6 +1810,78 @@ class TestMonitorTopicGroups(MonitorTestBase):
         finally:
             mon.close()
 
+    def test_rule_update_requires_matching_old_rule(self):
+        # §9.4: topic_group_rule_update carries old {field, match, text} and is refused
+        # when missing or when the rule at that index changed elsewhere.
+        mon = self._mon()
+        try:
+            add_res, _e, _q = mon.handle_command({
+                "cmd": "topic_group_add", "id": "a1", "name": "Dev", "color": "#4dd6c8", "icon": "code",
+            })
+            self.assertTrue(add_res["ok"], add_res)
+            gid = add_res["group_id"]
+
+            r1 = {"field": "topic", "match": "contains", "text": "alpha"}
+            r2 = {"field": "title", "match": "is", "text": "beta"}
+            for i, r in enumerate((r1, r2)):
+                res, _e, _q = mon.handle_command({"cmd": "topic_group_rule_add", "id": f"ra{i}", "group_id": gid, **r})
+                self.assertTrue(res["ok"], res)
+
+            # Missing old_rule is refused
+            no_old, emit, _q = mon.handle_command({
+                "cmd": "topic_group_rule_update", "id": "u0",
+                "group_id": gid, "index": 0, "field": "topic", "match": "contains", "text": "alpha2",
+            })
+            self.assertFalse(no_old["ok"])
+            self.assertFalse(emit)
+
+            # Matching old_rule succeeds
+            ok_res, emit, _q = mon.handle_command({
+                "cmd": "topic_group_rule_update", "id": "u1",
+                "group_id": gid, "index": 0, "field": "topic", "match": "contains", "text": "alpha2",
+                "old_rule": r1,
+            })
+            self.assertTrue(ok_res["ok"], ok_res)
+            self.assertTrue(emit)
+            cfg_now = self._read_cfg()
+            grp = next(g for g in cfg_now["topic_groups"]["groups"] if g["id"] == gid)
+            self.assertEqual(grp["rules"][0]["text"], "alpha2")
+
+            # Simulate an outside edit (other app changes rule 0 to "gamma" / deletes rule 0)
+            grp["rules"] = [r2]
+            with open(self._cfg_path(), "w", encoding="utf-8") as fh:
+                json.dump(cfg_now, fh)
+            os.chmod(self._cfg_path(), 0o600)
+
+            # Updating index 0 with stale old_rule (alpha2) is refused and does not overwrite r2
+            stale_res, emit, _q = mon.handle_command({
+                "cmd": "topic_group_rule_update", "id": "u2",
+                "group_id": gid, "index": 0, "field": "topic", "match": "contains", "text": "alpha3",
+                "old_rule": {"field": "topic", "match": "contains", "text": "alpha2"},
+            })
+            self.assertFalse(stale_res["ok"])
+            self.assertFalse(emit)
+            cfg_after = self._read_cfg()
+            grp_after = next(g for g in cfg_after["topic_groups"]["groups"] if g["id"] == gid)
+            self.assertEqual(grp_after["rules"], [r2])
+        finally:
+            mon.close()
+
+    def test_qml_model_offscreen_suite(self):
+        import shutil
+        qml_bin = shutil.which("qml6") or ("/usr/lib/qt6/bin/qml" if os.path.exists("/usr/lib/qt6/bin/qml") else None)
+        if not qml_bin:
+            self.skipTest("qml6 not installed")
+        qml_test = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_model.qml")
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env["QML_XHR_ALLOW_FILE_READ"] = "1"
+        # Without a terminal Qt may log to the journal; the result line must reach stderr.
+        env["QT_FORCE_STDERR_LOGGING"] = "1"
+        proc = subprocess.run([qml_bin, qml_test], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("Model.js (QML): all checks passed", proc.stdout + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, groupIconGlyph, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, signature, topicKey})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -175,16 +175,35 @@ assert.strictEqual(M.GROUP_ICONS.length, 16)
 assert.ok(M.groupIconGlyph("code").length > 0)
 assert.strictEqual(M.groupIconGlyph("unknown-icon"), M.groupIconGlyph("folder"))
 
-// Shared regex subset fixture (docs/topic_groups_cases.json regex_syntax, §8.6).
+// Shared regex subset fixture (docs/topic_groups_cases.json regex_syntax, §8.6, §9.1, §9.2).
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "docs", "topic_groups_cases.json"), "utf8"))
-assert.ok(Array.isArray(fixture.regex_syntax) && fixture.regex_syntax.length >= 20)
+assert.ok(Array.isArray(fixture.regex_syntax) && fixture.regex_syntax.length >= 40)
 for (const entry of fixture.regex_syntax) {
   const err = M.validateRegex(entry.pattern)
   assert.strictEqual(err === "", entry.ok, `regex_syntax ${JSON.stringify(entry.pattern)} expected ok=${entry.ok}, got err=${JSON.stringify(err)}`)
 }
 assert.notStrictEqual(M.validateRegex("a".repeat(81)), "")
 
-// Signature changes on any topic_groups content change (rule text/match/field, pinned topic, custom flag).
+// Round 3 (§9.1, §9.2): runaway regexes, emojis, lone surrogates, code point length, control set.
+for (const bad of ["(a|a)*b", "(a|aa)*c", "((a|b))+", "(?:a(b|c)){2}", ".*.*.*.*.*x", ".*x.+", "a{2,}b*", "v\\d+\\.\\d+", "a{0005}", "a{1,0100}", "[🙏-😀]"]) {
+  assert.notStrictEqual(M.validateRegex(bad), "", `expected refusal for ${bad}`)
+}
+for (const good of ["(gimp|krita) .*", "^v\\d{1,3}\\.\\d+", "a{005}", "[a|b]*", "(a\\|b)*", "🚀", "[😀-🙏]", "🚀".repeat(80)]) {
+  assert.strictEqual(M.validateRegex(good), "", `expected acceptance for ${good}`)
+}
+assert.notStrictEqual(M.validateRegex("🚀".repeat(81)), "")
+assert.strictEqual(M.codePointLength("🚀".repeat(80)), 80)
+assert.strictEqual(M.codePointLength("🚀"), 1)
+
+// Lone surrogates and §9.2 control/format characters refused in regex, folded to space in cleanRuleText.
+for (const ch of ["\x00", "\x1f", "\x7f", "\x9f", "\u200b", "\u200e", "\u200f", "\u2028", "\u2029", "\u202a", "\u202e", "\u2060", "\u2066", "\u2069", "\ufeff", "\ufff9", "\ufffb", "\ud800", "\ud83d", "\udfff"]) {
+  assert.notStrictEqual(M.validateRegex("a" + ch + "b"), "", `expected ctrl refusal for U+${ch.charCodeAt(0).toString(16)}`)
+  assert.strictEqual(M.cleanRuleText("smart" + ch + "home"), "smart home")
+}
+assert.strictEqual(M.cleanRuleText("\u200b\u202e\ufeff"), "")
+assert.strictEqual(M.cleanRuleText("  🚀\u200b🚀  "), "🚀 🚀")
+
+// Signature & topicGroupsSignature change on any topic_groups content change (rule text/match/field, pinned topic, custom flag).
 const sgBase = {
   today: { day: "2026-12-06", live: [], done: [] },
   stats7: { totals: { works: 1 } },
@@ -194,14 +213,18 @@ const sgBase = {
 }
 const sgSame = JSON.parse(JSON.stringify(sgBase))
 assert.strictEqual(M.signature(sgBase), M.signature(sgSame))
+assert.strictEqual(M.topicGroupsSignature(sgBase), M.topicGroupsSignature(sgSame))
 const sgRuleText = JSON.parse(JSON.stringify(sgBase)); sgRuleText.topic_groups[0].rules[0].text = "bar"
 assert.notStrictEqual(M.signature(sgBase), M.signature(sgRuleText))
+assert.notStrictEqual(M.topicGroupsSignature(sgBase), M.topicGroupsSignature(sgRuleText))
 const sgRuleMatch = JSON.parse(JSON.stringify(sgBase)); sgRuleMatch.topic_groups[0].rules[0].match = "is"
 assert.notStrictEqual(M.signature(sgBase), M.signature(sgRuleMatch))
 const sgPinSwap = JSON.parse(JSON.stringify(sgBase)); sgPinSwap.topic_groups[0].topics[0] = { id: "62", key: "beta" }
 assert.notStrictEqual(M.signature(sgBase), M.signature(sgPinSwap))
 const sgCustom = JSON.parse(JSON.stringify(sgBase)); sgCustom.topic_groups_custom = false
 assert.notStrictEqual(M.signature(sgBase), M.signature(sgCustom))
+assert.notStrictEqual(M.topicGroupsSignature(sgBase), M.topicGroupsSignature(sgCustom))
+assert.strictEqual(M.topicGroupsSignature({}), "")
 
 const gbars = M.dailyBars([
   { day: "2026-12-05", active_seconds: 600, by_agent: { claude: 600 }, by_group: { coding: 400, mail: 200 } },

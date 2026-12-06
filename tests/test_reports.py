@@ -720,6 +720,37 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
         self.assertGreaterEqual(len(res["group_agent"]), 2)
         self.assertGreaterEqual(len(res["group_trend"]), 2)
 
+    def test_round3_csv_cells_keep_stored_values_verbatim(self):
+        import csv
+        import io
+        # §9.3: CSV cells keep stored values as they are (no format-char stripping, no \r -> \n),
+        # applying only the formula guard and RFC 4180 quoting.
+        raw_title = "Line1\rLine2\r\nLine3\nzw\u200bsp\u202erlo\ufeffbom"
+        raw_topic = "=smart\u200bhome\rtopic"
+        raw_agent = "+agent\r\u2060bot"
+        rendered = reports._render_csv(
+            [{
+                "started_at": "2026-12-06T10:00:00Z",
+                "ended_at": "2026-12-06T10:05:00Z",
+                "title": raw_title,
+                "topic": raw_topic,
+                "group": "uncategorised",
+                "agent": raw_agent,
+                "model": None,
+                "active_seconds": 300,
+                "input_tokens": None,
+                "output_tokens": None,
+                "cost_usd": 0.05,
+                "outcome": "done",
+            }],
+            reports._group_meta_map()[0],
+        )
+        parsed = list(csv.DictReader(io.StringIO(rendered, newline="")))
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["title"], raw_title)
+        self.assertEqual(parsed[0]["topic"], "'" + raw_topic)
+        self.assertEqual(parsed[0]["agent"], "'" + raw_agent)
+
 
 if __name__ == "__main__":
     unittest.main()

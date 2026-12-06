@@ -1779,6 +1779,83 @@ class TopicGroupsTest(StoreTestCase):
         self.assertIsNot(m1, m3)
         self.assertEqual(m3.group_of({"topic": "x", "title": "", "agent": ""}), "g-bbbbbbbb")
 
+    def test_round3_runaway_regex_and_control_set(self):
+        # §9.1: runaway regexes refused (quantified group with |, >1 unbounded quantifier, >3 brace digits)
+        for bad in (
+            "(a|a)*b", "(a|aa)*c", "((a|b))+", "(?:a(b|c)){2}", "(a|b)?",
+            ".*.*.*.*.*x", ".*x.+", "a{2,}b*", "v\\d+\\.\\d+", "a+b|c+d",
+            "a{0005}", "a{1,0100}", "a{0001,2}",
+        ):
+            with self.subTest(bad=bad):
+                ok, _err = store.validate_group_regex(bad)
+                self.assertFalse(ok, f"expected refusal for {bad!r}")
+
+        for good in (
+            "(gimp|krita) .*", "^v\\d{1,3}\\.\\d+", "a{005}", "a{1,100}",
+            "[a|b]*", r"(a\|b)*", "🚀", "[😀-🙏]", "🚀" * 80,
+        ):
+            with self.subTest(good=good):
+                ok, err = store.validate_group_regex(good)
+                self.assertTrue(ok, f"expected acceptance for {good!r}, got {err!r}")
+
+        ok_81, _err = store.validate_group_regex("🚀" * 81)
+        self.assertFalse(ok_81)
+
+        # §9.2: exact shared control-character set (refused in regex, folded to space in contains/is & items)
+        ctrl_samples = [
+            "\x00", "\x1f", "\x7f", "\x9f",
+            "\u200b", "\u200e", "\u200f",
+            "\u2028", "\u2029", "\u202a", "\u202e",
+            "\u2060", "\u2066", "\u2069",
+            "\ufeff", "\ufff9", "\ufffb",
+            "\ud800", "\udfff",
+        ]
+        for ch in ctrl_samples:
+            with self.subTest(cp=f"U+{ord(ch):04X}"):
+                ok, _err = store.validate_group_regex(f"a{ch}b")
+                self.assertFalse(ok)
+                self.assertEqual(store._clean_rule_text(f"smart{ch}home"), "smart home")
+                self.assertEqual(store._fold_text(f"Smart{ch}Home"), "smart home")
+
+        # Item title/agent folding uses the exact same control set (§9.2)
+        groups = store.clean_topic_groups({
+            "version": 1,
+            "groups": [{
+                "id": "a", "name": "A", "topics": [],
+                "rules": [
+                    {"field": "title", "match": "contains", "text": "smart\u200bhome"},
+                    {"field": "agent", "match": "is", "text": "claude\u202ecode"},
+                    {"field": "topic", "match": "contains", "text": "🚀" * 80},
+                    {"field": "topic", "match": "contains", "text": "🚀" * 81},
+                ],
+            }],
+        })
+        self.assertEqual(len(groups[0]["rules"]), 3)  # 81-emoji rule dropped, 80-emoji rule kept
+        self.assertEqual(store.group_of({"topic": "x", "title": "Smart\u2060Home", "agent": "x"}, groups), "a")
+        self.assertEqual(store.group_of({"topic": "x", "title": "smarthome", "agent": "x"}, groups), "uncategorised")
+        self.assertEqual(store.group_of({"topic": "x", "title": "x", "agent": "Claude\ufeffCode"}, groups), "a")
+
+    def test_round3_report_and_stats_use_stored_topic_verbatim(self):
+        # §9.3: topic/group report rows and stats use the stored topic as it is (no re-sanitizing)
+        s = self.open()
+        w = s.log("Stored topic check", "Done", topic="Placeholder",
+                  started_at=store._iso(T0 - 600), duration_minutes=15)
+        raw_stored = "  My\u200b  Topic  "
+        with s._lock, s._tx() as conn:
+            conn.execute("UPDATE works SET topic = ? WHERE id = ?", (raw_stored, w["id"]))
+
+        rep_topic = s.report(days=7, group_by="topic")
+        self.assertEqual(len(rep_topic["groups"]), 1)
+        self.assertEqual(rep_topic["groups"][0]["key"], raw_stored)
+
+        rep_group = s.report(days=7, group_by="group")
+        self.assertEqual(len(rep_group["groups"]), 1)
+        self.assertEqual(rep_group["groups"][0]["topics"][0]["topic"], raw_stored)
+
+        st_data = s.stats_data(period="7d")
+        self.assertEqual(st_data["by_topic"][0]["key"], raw_stored)
+        self.assertEqual(st_data["by_group"][0]["topics"][0]["topic"], raw_stored)
+
 
 if __name__ == "__main__":
     unittest.main()

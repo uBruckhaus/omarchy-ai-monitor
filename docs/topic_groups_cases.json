@@ -431,7 +431,7 @@
     },
     {
       "pattern": "v\\d+\\.\\d+",
-      "ok": true
+      "ok": false
     },
     {
       "pattern": "[a-c]x{2,3}?",

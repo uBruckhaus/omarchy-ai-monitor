@@ -144,3 +144,52 @@ node tests/test_model.js
 - JavaScript unit tests (`tests/test_model.js`): **all checks passed** (including all 26 `regex_syntax` fixture cases and full `Model.signature` content-change checks).
 - QML static check (`qmllint`): **0 errors** (exit code 0; only expected shell-provided `qs.Commons`/`qs.Ui` import warnings).
 - Strings catalog: all 66 strings in `docs/TOPIC-GROUPS-strings.txt` verified against `MonitorView.qml` (0 missing).
+
+---
+
+## Round 3
+
+Verified all 6 second-review findings and implemented every §9 Round 3 decision across Python, `Model.js`, and `MonitorView.qml`.
+
+### Findings Verified & Fixed
+
+1. **HIGH — Runaway regexes (§9.1):**
+   - Verified: `store._parse_regex_subset` and `Model.validateRegex` accepted quantified groups containing `|` (`(a|a)*b`, `(a|aa)*c`, `((a|b))+`), multiple unbounded quantifiers (`.*.*.*.*.*x`, `.*x.+`, `a{2,}b*`), and >3-digit brace counts (`a{0005}`, `a{1,0100}`).
+   - Fixed: updated both `scripts/store.py` (`_parse_regex_subset`) and `Model.js` (`validateRegex`) to refuse quantified groups containing `|` (including nested alternations), refuse more than one unbounded quantifier (`*`, `+`, `{n,}`) across the whole pattern, and restrict brace numbers to 1–3 digits (`<= 100`).
+2. **MEDIUM — Shared control-character set & code-point length (§9.2):**
+   - Verified: `scripts/store.py` already used the exact §9.2 control-character set (`_RULE_CTRL_RE`) for `_clean_rule_text`, `_fold_text` (both rule text and item `title`/`agent`), and `validate_group_regex`, with code-point `len()`. However, `MonitorView.qml` (`ruleDraftError`, `saveRule`, Save button `enabled`, and `maximumLength: 80`) used UTF-16 `.length` and `\s+` without replacing the §9.2 control/format characters.
+   - Fixed: added `codePointLength()` and `cleanRuleText()` in `Model.js` using the exact §9.2 control-character set (including lone surrogates), and wired `MonitorView.qml` (`ruleDraftError`, `saveRule`, Save button `enabled`, `maximumLength: 160`) to use them.
+3. **MEDIUM — `Model.js` emoji refusal & UTF-16 length (§9.2):**
+   - Verified: `Model.js` had `\ud800-\udfff` in `_REGEX_CTRL` without `/u`, counted UTF-16 code units (`s.length > 80`), and indexed character-class ranges by UTF-16 code units (which also broke astral ranges like `[😀-🙏]`).
+   - Important Qt6 QV4 finding: testing directly under `qml6` revealed that Qt6's QV4 engine has bugs in both `/[\ud800-\udfff]/u` (still matches valid surrogate pairs like `🚀`) and `Array.from("🚀").length` (returns `2`).
+   - Fixed: implemented explicit UTF-16 surrogate-pair decoding (`_codePoints()`) and `_isRuleCtrl(cp)` in `Model.js`, iterating `validateRegex` over Unicode code points (`cps`/`chars`). This handles emojis (`🚀`, `[😀-🙏]`, 80 vs 81 emojis) and lone surrogates identically in both Qt6 QV4 (`qml6` / Quickshell) and Node/V8.
+4. **MEDIUM — Stale editors on outside changes & old-rule CAS (§9.4):**
+   - Verified: `MonitorView.qml` kept `editingGroupId`/`editingRuleIndex` open when `topic_groups` changed from outside, and `topic_group_rule_update` overwrote `rules[index]` without checking the old rule.
+   - Fixed: added `Model.topicGroupsSignature()` and `closeTopicGroupEditors()` in `MonitorView.qml`; `onSnapshotChanged` and `handleResult` close open group/rule editors whenever `topic_groups` changes from outside (or another view, or after a failed stale update), while keeping the group editor open for this view's own successful edits. `startEditRule()` captures `editingRuleOld = {field, match, text}` and `saveRule()` sends `old_rule` on `topic_group_rule_update`; `scripts/monitor.py` (`update_topic_group_rule`) requires `old_rule` and refuses the update under the config lock when the rule at `index` differs.
+5. **LOW — Sticky `topicGroupsCustom` fallback (§9.5):**
+   - Verified: `MonitorView.qml` used `root.snapshot.topic_groups_custom === true || root.topicGroupsCustomFallback`, keeping `topicGroupsCustom` stuck `true` after a reset when the fallback had been `true`.
+   - Fixed: changed to `typeof root.snapshot.topic_groups_custom === "boolean" ? root.snapshot.topic_groups_custom : root.topicGroupsCustomFallback` so the snapshot value is always authoritative when present.
+6. **LOW — Verbatim CSV cells & stored topic in report/stats rows (§9.3):**
+   - Verified: `scripts/reports.py` (`_csv_cell`) stripped `_CONTROL_MULTI` and converted `\r` to `\n`, and `scripts/store.py` (`Store.report()` and `Store.stats_data()`) ran `sanitize_text(r["topic"], CAPS["topic"])` on stored topics.
+   - Fixed: `_csv_cell` now keeps stored string values verbatim (only applying the spreadsheet formula guard and RFC 4180 quoting), and `Store.report()` / `Store.stats_data()` use `r["topic"]` as stored (falling back to `DEFAULT_TOPIC` only when empty/null).
+
+### Skipped Findings
+
+- None — all 6 review findings held on code inspection and were fixed.
+
+### Test Results (Round 3)
+
+Added regression tests for every finding across `tests/test_store.py`, `tests/test_reports.py`, `tests/test_monitor.py`, `tests/test_model.js`, and a new Qt6 offscreen QML test runner `tests/test_model.qml` (also invoked from `tests/test_monitor.py` via `qml6`, so `Model.js` and the full 43-entry `docs/topic_groups_cases.json` `regex_syntax` fixture are verified directly in Qt6's QV4 engine without requiring `node`).
+
+```sh
+umask 0022
+python3 -m unittest discover -s tests
+QT_QPA_PLATFORM=offscreen QML_XHR_ALLOW_FILE_READ=1 qml6 tests/test_model.qml
+node tests/test_model.js
+/usr/lib/qt6/bin/qmllint MonitorView.qml BarWidget.qml tests/test_model.qml
+```
+
+- Python unit tests: **309 tests, OK** (0 failures, 0 errors; includes all `docs/topic_groups_cases.json` cases, all 43 `regex_syntax` entries, and the offscreen `qml6 tests/test_model.qml` suite).
+- QML offscreen JS suite (`qml6 tests/test_model.qml`): **all checks passed (43 `regex_syntax` cases, §9.1/§9.2/§9.4/§9.5 checks)**.
+- Node JS suite (`node tests/test_model.js`): **all checks passed**.
+- QML static check (`qmllint`): **0 errors** (exit code 0; `tests/test_model.qml` has 0 warnings).

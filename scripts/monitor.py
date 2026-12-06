@@ -1148,10 +1148,27 @@ def add_topic_group_rule(group_id: str, field: str, match: str, text: str) -> li
     return saved
 
 
-def update_topic_group_rule(group_id: str, index: int, field: str, match: str, text: str) -> list[dict]:
+def update_topic_group_rule(
+    group_id: str,
+    index: int,
+    field: str,
+    match: str,
+    text: str,
+    old_rule: dict | None = None,
+) -> list[dict]:
     rule = _validate_rule_strict({"field": field, "match": match, "text": text})
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         raise SettingsError("Invalid rule index.")
+    if (not isinstance(old_rule, dict)
+            or not isinstance(old_rule.get("field"), str)
+            or not isinstance(old_rule.get("match"), str)
+            or not isinstance(old_rule.get("text"), str)):
+        raise SettingsError("Original rule is required to update a rule.")
+    expected = {
+        "field": old_rule["field"],
+        "match": old_rule["match"],
+        "text": old_rule["text"],
+    }
     saved: list[dict] = []
 
     def change(data):
@@ -1162,6 +1179,11 @@ def update_topic_group_rule(group_id: str, index: int, field: str, match: str, t
             raise SettingsError("Unknown topic group.")
         if index >= len(target["rules"]):
             raise SettingsError("Unknown rule index.")
+        current = target["rules"][index]
+        if (current.get("field") != expected["field"]
+                or current.get("match") != expected["match"]
+                or current.get("text") != expected["text"]):
+            raise SettingsError("Rule changed elsewhere. Review the updated rules and try again.")
         target["rules"][index] = rule
         data["topic_groups"] = {"version": 1, "groups": groups}
         saved[:] = groups
@@ -1940,8 +1962,12 @@ class Monitor:
                 gid = params.get("group_id")
                 if not isinstance(gid, str) or not gid:
                     raise SettingsError("group_id is required.")
+                old_rule = params.get("old_rule")
+                if old_rule is None and "old" in params:
+                    old_rule = params.get("old")
                 update_topic_group_rule(
-                    gid, params.get("index"), params.get("field"), params.get("match"), params.get("text")
+                    gid, params.get("index"), params.get("field"), params.get("match"), params.get("text"),
+                    old_rule=old_rule,
                 )
                 msg = "Updated rule."
             elif cmd == "topic_group_rule_delete":

@@ -54,33 +54,90 @@ function groupIconGlyph(name) {
   return GROUP_ICON_GLYPHS[String(name || "")] || GROUP_ICON_GLYPHS.folder
 }
 
-var _REGEX_CTRL = /[\x00-\x1f\x7f-\x9f\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffb\ud800-\udfff]/
+// Decode a JS string into Unicode code points (valid surrogate pairs -> single
+// astral code point 0x10000..0x10FFFF; lone surrogates stay 0xD800..0xDFFF).
+// Done explicitly rather than via Array.from() or /[\ud800-\udfff]/u because
+// Qt6 QV4's Array.from and surrogate-range /u regexes miscount surrogate pairs.
+function _codePoints(s) {
+  var out = []
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      var next = s.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out.push(((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000)
+        i++
+        continue
+      }
+    }
+    out.push(c)
+  }
+  return out
+}
+
+// Shared §9.2 control-character set (plus lone surrogates, 0xD800..0xDFFF).
+function _isRuleCtrl(cp) {
+  if (cp <= 0x001f) return true
+  if (cp >= 0x007f && cp <= 0x009f) return true
+  if (cp >= 0xd800 && cp <= 0xdfff) return true
+  if (cp === 0x200b || cp === 0x200e || cp === 0x200f) return true
+  if (cp === 0x2028 || cp === 0x2029) return true
+  if (cp >= 0x202a && cp <= 0x202e) return true
+  if (cp === 0x2060) return true
+  if (cp >= 0x2066 && cp <= 0x2069) return true
+  if (cp === 0xfeff) return true
+  if (cp >= 0xfff9 && cp <= 0xfffb) return true
+  return false
+}
+
+function codePointLength(text) {
+  if (typeof text !== "string" || text.length === 0) return 0
+  return _codePoints(text).length
+}
+
+function cleanRuleText(text) {
+  if (typeof text !== "string" || text.length === 0) return ""
+  var cps = _codePoints(text)
+  var parts = []
+  for (var i = 0; i < cps.length; i++) {
+    var cp = cps[i]
+    parts.push(_isRuleCtrl(cp) ? " " : String.fromCodePoint(cp))
+  }
+  return parts.join("").replace(/\s+/g, " ").trim()
+}
+
 var _REGEX_SHORTHANDS = "dsDS"
 var _REGEX_ESCAPED_PUNCT = ".\\()[]{}*+?|^$/"
 var _REGEX_MAX_QUANT = 100
 
-// Shared Dart/Python regex subset validator (docs/TOPIC-GROUPS.md §8.6).
+// Shared Dart/Python regex subset validator (docs/TOPIC-GROUPS.md §8.6, §9.1, §9.2).
 function validateRegex(text) {
   if (typeof text !== "string" || text.length === 0) return "Pattern must not be empty."
   var s = text
-  if (s.length > 80) return "Pattern must be at most 80 characters."
-  if (_REGEX_CTRL.test(s)) return "Pattern contains unsupported characters."
+  var cps = _codePoints(s)
+  var n = cps.length
+  if (n > 80) return "Pattern must be at most 80 characters."
+  var chars = []
+  for (var i = 0; i < n; i++) {
+    if (_isRuleCtrl(cps[i])) return "Pattern contains unsupported characters."
+    chars.push(String.fromCodePoint(cps[i]))
+  }
 
-  var n = s.length
   var pos = 0
+  var unboundedCount = 0
 
   function parseClass() {
-    if (pos < n && s[pos] === "^") pos++
+    if (pos < n && chars[pos] === "^") pos++
     var count = 0
-    while (pos < n && s[pos] !== "]") {
-      var c = s[pos]
+    while (pos < n && chars[pos] !== "]") {
+      var c = chars[pos]
       var isSingle = true
       var startCode = -1
       if (c === "[") return "POSIX classes and nested brackets are not supported."
       if (c === "\\") {
         pos++
         if (pos >= n) return "Trailing backslash in character class."
-        var esc = s[pos++]
+        var esc = chars[pos++]
         if (_REGEX_SHORTHANDS.indexOf(esc) >= 0) {
           isSingle = false
         } else if (_REGEX_ESCAPED_PUNCT.indexOf(esc) >= 0) {
@@ -89,31 +146,31 @@ function validateRegex(text) {
           return "Unsupported escape \\" + esc + "."
         }
       } else {
-        startCode = s.charCodeAt(pos++)
+        startCode = cps[pos++]
       }
       count++
-      if (pos < n && s[pos] === "-" && pos + 1 < n && s[pos + 1] !== "]") {
+      if (pos < n && chars[pos] === "-" && pos + 1 < n && chars[pos + 1] !== "]") {
         if (!isSingle) return "Invalid range in character class."
         pos++
-        var ec = s[pos]
+        var ec = chars[pos]
         var endCode = -1
         if (ec === "[") return "POSIX classes and nested brackets are not supported."
         if (ec === "\\") {
           pos++
           if (pos >= n) return "Trailing backslash in character class."
-          var esc2 = s[pos++]
+          var esc2 = chars[pos++]
           if (_REGEX_ESCAPED_PUNCT.indexOf(esc2) >= 0) {
             endCode = esc2.charCodeAt(0)
           } else {
             return "Invalid range endpoint in character class."
           }
         } else {
-          endCode = s.charCodeAt(pos++)
+          endCode = cps[pos++]
         }
         if (startCode > endCode) return "Character range is out of order."
       }
     }
-    if (pos >= n || s[pos] !== "]") return "Unclosed character class."
+    if (pos >= n || chars[pos] !== "]") return "Unclosed character class."
     if (count === 0) return "Empty character class is not allowed."
     pos++
     return ""
@@ -121,30 +178,37 @@ function validateRegex(text) {
 
   function parseQuantifier() {
     if (pos >= n) return { has: false, err: "" }
-    var c = s[pos]
-    if (c === "*" || c === "+" || c === "?") {
+    var c = chars[pos]
+    var isUnbounded = false
+    if (c === "*" || c === "+") {
+      pos++
+      isUnbounded = true
+    } else if (c === "?") {
       pos++
     } else if (c === "{") {
       pos++
       var start = pos
-      while (pos < n && s[pos] >= "0" && s[pos] <= "9") pos++
-      if (pos === start) return { has: false, err: "Invalid quantifier." }
-      var lo = Number(s.slice(start, pos))
+      while (pos < n && chars[pos] >= "0" && chars[pos] <= "9") pos++
+      if (pos === start || pos - start > 3) return { has: false, err: "Invalid quantifier." }
+      var lo = Number(chars.slice(start, pos).join(""))
       if (lo > _REGEX_MAX_QUANT) return { has: false, err: "Quantifier exceeds 100." }
-      if (pos < n && s[pos] === ",") {
+      if (pos < n && chars[pos] === ",") {
         pos++
-        if (pos < n && s[pos] === "}") {
+        if (pos < n && chars[pos] === "}") {
           pos++
+          isUnbounded = true
         } else {
           var mStart = pos
-          while (pos < n && s[pos] >= "0" && s[pos] <= "9") pos++
-          if (pos === mStart || pos >= n || s[pos] !== "}") return { has: false, err: "Invalid quantifier." }
-          var hi = Number(s.slice(mStart, pos))
+          while (pos < n && chars[pos] >= "0" && chars[pos] <= "9") pos++
+          if (pos === mStart || pos - mStart > 3 || pos >= n || chars[pos] !== "}") {
+            return { has: false, err: "Invalid quantifier." }
+          }
+          var hi = Number(chars.slice(mStart, pos).join(""))
           if (hi > _REGEX_MAX_QUANT) return { has: false, err: "Quantifier exceeds 100." }
           if (hi < lo) return { has: false, err: "Quantifier range is out of order." }
           pos++
         }
-      } else if (pos < n && s[pos] === "}") {
+      } else if (pos < n && chars[pos] === "}") {
         pos++
       } else {
         return { has: false, err: "Invalid quantifier." }
@@ -152,81 +216,89 @@ function validateRegex(text) {
     } else {
       return { has: false, err: "" }
     }
-    if (pos < n && s[pos] === "?") pos++
-    if (pos < n && (s[pos] === "*" || s[pos] === "+" || s[pos] === "?" || s[pos] === "{")) {
+    if (pos < n && chars[pos] === "?") pos++
+    if (pos < n && (chars[pos] === "*" || chars[pos] === "+" || chars[pos] === "?" || chars[pos] === "{")) {
       return { has: true, err: "Possessive or chained quantifiers are not supported." }
+    }
+    if (isUnbounded) {
+      unboundedCount++
+      if (unboundedCount > 1) return { has: true, err: "At most one unbounded quantifier is allowed." }
     }
     return { has: true, err: "" }
   }
 
   function parseAlternation(depth) {
-    if (depth > 40) return { has: false, err: "Pattern nesting is too deep." }
+    if (depth > 40) return { has: false, hasAlt: false, err: "Pattern nesting is too deep." }
     var anyQuant = false
+    var anyAlt = false
     while (true) {
-      while (pos < n && s[pos] !== "|" && s[pos] !== ")") {
-        var c = s[pos]
+      while (pos < n && chars[pos] !== "|" && chars[pos] !== ")") {
+        var c = chars[pos]
         if (c === "^" || c === "$") {
           pos++
-          if (pos < n && (s[pos] === "*" || s[pos] === "+" || s[pos] === "?" || s[pos] === "{")) {
-            return { has: false, err: "Anchors cannot be quantified." }
+          if (pos < n && (chars[pos] === "*" || chars[pos] === "+" || chars[pos] === "?" || chars[pos] === "{")) {
+            return { has: false, hasAlt: false, err: "Anchors cannot be quantified." }
           }
         } else if (c === ".") {
           pos++
           var qDot = parseQuantifier()
-          if (qDot.err !== "") return { has: false, err: qDot.err }
+          if (qDot.err !== "") return { has: false, hasAlt: false, err: qDot.err }
           anyQuant = anyQuant || qDot.has
         } else if (c === "(") {
           pos++
-          if (pos < n && s[pos] === "?") {
-            if (pos + 1 < n && s[pos + 1] === ":") {
+          if (pos < n && chars[pos] === "?") {
+            if (pos + 1 < n && chars[pos + 1] === ":") {
               pos += 2
             } else {
-              return { has: false, err: "Only (?:...) non-capturing groups are supported." }
+              return { has: false, hasAlt: false, err: "Only (?:...) non-capturing groups are supported." }
             }
           }
           var inner = parseAlternation(depth + 1)
-          if (inner.err !== "") return { has: false, err: inner.err }
-          if (pos >= n || s[pos] !== ")") return { has: false, err: "Unclosed group." }
+          if (inner.err !== "") return { has: false, hasAlt: false, err: inner.err }
+          if (pos >= n || chars[pos] !== ")") return { has: false, hasAlt: false, err: "Unclosed group." }
           pos++
           var qGrp = parseQuantifier()
-          if (qGrp.err !== "") return { has: false, err: qGrp.err }
-          if (qGrp.has && inner.has) return { has: false, err: "Nested quantifiers are not allowed." }
+          if (qGrp.err !== "") return { has: false, hasAlt: false, err: qGrp.err }
+          if (qGrp.has && inner.has) return { has: false, hasAlt: false, err: "Nested quantifiers are not allowed." }
+          if (qGrp.has && inner.hasAlt) return { has: false, hasAlt: false, err: "Quantified groups cannot contain alternation." }
           anyQuant = anyQuant || inner.has || qGrp.has
+          anyAlt = anyAlt || inner.hasAlt
         } else if (c === "[") {
           pos++
           var clsErr = parseClass()
-          if (clsErr !== "") return { has: false, err: clsErr }
+          if (clsErr !== "") return { has: false, hasAlt: false, err: clsErr }
           var qCls = parseQuantifier()
-          if (qCls.err !== "") return { has: false, err: qCls.err }
+          if (qCls.err !== "") return { has: false, hasAlt: false, err: qCls.err }
           anyQuant = anyQuant || qCls.has
         } else if (c === "\\") {
           pos++
-          if (pos >= n) return { has: false, err: "Trailing backslash." }
-          var esc = s[pos++]
+          if (pos >= n) return { has: false, hasAlt: false, err: "Trailing backslash." }
+          var esc = chars[pos++]
           if (_REGEX_SHORTHANDS.indexOf(esc) < 0 && _REGEX_ESCAPED_PUNCT.indexOf(esc) < 0) {
-            return { has: false, err: "Unsupported escape \\" + esc + "." }
+            return { has: false, hasAlt: false, err: "Unsupported escape \\" + esc + "." }
           }
           var qEsc = parseQuantifier()
-          if (qEsc.err !== "") return { has: false, err: qEsc.err }
+          if (qEsc.err !== "") return { has: false, hasAlt: false, err: qEsc.err }
           anyQuant = anyQuant || qEsc.has
         } else if (c === "*" || c === "+" || c === "?" || c === "{" || c === "}") {
-          return { has: false, err: "Unexpected '" + c + "'." }
+          return { has: false, hasAlt: false, err: "Unexpected '" + c + "'." }
         } else if (c === "]") {
-          return { has: false, err: "Unescaped ']' is not allowed." }
+          return { has: false, hasAlt: false, err: "Unescaped ']' is not allowed." }
         } else {
           pos++
           var qLit = parseQuantifier()
-          if (qLit.err !== "") return { has: false, err: qLit.err }
+          if (qLit.err !== "") return { has: false, hasAlt: false, err: qLit.err }
           anyQuant = anyQuant || qLit.has
         }
       }
-      if (pos < n && s[pos] === "|") {
+      if (pos < n && chars[pos] === "|") {
+        anyAlt = true
         pos++
         continue
       }
       break
     }
-    return { has: anyQuant, err: "" }
+    return { has: anyQuant, hasAlt: anyAlt, err: "" }
   }
 
   var parsed = parseAlternation(0)
@@ -476,6 +548,11 @@ function _hashStr(str) {
   return h1.toString(16) + ":" + h2.toString(16) + ":" + str.length
 }
 
+function topicGroupsSignature(obj) {
+  if (!obj || !Array.isArray(obj.topic_groups)) return ""
+  return _hashStr(JSON.stringify([obj.topic_groups, obj.topic_groups_custom === true]))
+}
+
 // Changes only when works start, finish or vanish (not when a clock runs on), or
 // when any content of topic_groups changes, so a snapshot that answers one of our
 // own commands does not trigger a new request.
@@ -483,8 +560,6 @@ function signature(snapshot) {
   var today = (snapshot && snapshot.today) || {}
   var ids = function(list) { return (list || []).map(function(w) { return w.id + ":" + w.status }).join(",") }
   var totals = ((snapshot && snapshot.stats7) || {}).totals || {}
-  var tgroups = (snapshot && snapshot.topic_groups !== undefined)
-    ? _hashStr(JSON.stringify([snapshot.topic_groups, snapshot.topic_groups_custom === true]))
-    : ""
+  var tgroups = topicGroupsSignature(snapshot)
   return [today.day || "", ids(today.live), ids(today.done), totals.works || 0, tgroups].join("|")
 }

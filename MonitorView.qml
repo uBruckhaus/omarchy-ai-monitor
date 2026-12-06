@@ -99,7 +99,9 @@ PanelKeyCatcher {
 
   // ------------------------------------------------------------------ topic groups data
   readonly property var topicGroups: Array.isArray(root.snapshot.topic_groups) ? root.snapshot.topic_groups : root.topicGroupsFallback
-  readonly property bool topicGroupsCustom: root.snapshot.topic_groups_custom === true || root.topicGroupsCustomFallback
+  readonly property bool topicGroupsCustom: typeof root.snapshot.topic_groups_custom === "boolean"
+    ? root.snapshot.topic_groups_custom
+    : root.topicGroupsCustomFallback
   property var topicGroupsFallback: []
   property bool topicGroupsCustomFallback: false
   property var topicGroupMap: ({})
@@ -178,6 +180,15 @@ PanelKeyCatcher {
   // Track when an inline TextInput has focus so 1-4 / ? / Backspace stay in the input.
   property bool textInputActive: false
 
+  function closeTopicGroupEditors() {
+    root.addingGroup = false
+    root.editingGroupId = ""
+    root.confirmDeleteGroupId = ""
+    root.confirmResetGroups = false
+    root.addingRuleForGroup = ""
+    root.editingRuleIndex = -1
+    root.editingRuleOld = null
+  }
   // Back to the main page's state when the host closes (the panel).
   function resetState() {
     root.settingsOpen = false
@@ -188,12 +199,7 @@ PanelKeyCatcher {
     root.guideOpen = false
     root.sortNowOpen = false
     root.cardGroupPickerId = ""
-    root.addingGroup = false
-    root.editingGroupId = ""
-    root.confirmDeleteGroupId = ""
-    root.confirmResetGroups = false
-    root.addingRuleForGroup = ""
-    root.editingRuleIndex = -1
+    root.closeTopicGroupEditors()
   }
   function setPage(name) {
     root.page = name
@@ -231,6 +237,7 @@ PanelKeyCatcher {
       if (root.editingRuleIndex >= 0 || root.addingRuleForGroup !== "") {
         root.editingRuleIndex = -1
         root.addingRuleForGroup = ""
+        root.editingRuleOld = null
         return
       }
       if (root.editingGroupId !== "") { root.editingGroupId = ""; return }
@@ -259,7 +266,15 @@ PanelKeyCatcher {
   // History and Stats are asked for when their page shows and when works start,
   // finish or vanish (not on every snapshot: each command answer brings one).
   property string lastSignature: ""
+  property string lastTopicGroupsSig: ""
   onSnapshotChanged: {
+    var tgSig = Model.topicGroupsSignature(root.snapshot)
+    if (tgSig !== "") {
+      if (root.lastTopicGroupsSig !== "" && tgSig !== root.lastTopicGroupsSig) {
+        root.closeTopicGroupEditors()
+      }
+      root.lastTopicGroupsSig = tgSig
+    }
     var sig = Model.signature(root.snapshot)
     if (sig === root.lastSignature) return
     root.lastSignature = sig
@@ -375,6 +390,13 @@ PanelKeyCatcher {
       if (res.topic_group_map && typeof res.topic_group_map === "object") root.topicGroupMap = res.topic_group_map
       if (Array.isArray(res.topic_groups)) root.topicGroupsFallback = res.topic_groups
       if (typeof res.topic_groups_custom === "boolean") root.topicGroupsCustomFallback = res.topic_groups_custom
+      const settingsTgSig = Model.topicGroupsSignature(res)
+      if (settingsTgSig !== "") {
+        if (root.lastTopicGroupsSig !== "" && settingsTgSig !== root.lastTopicGroupsSig) {
+          root.closeTopicGroupEditors()
+        }
+        root.lastTopicGroupsSig = settingsTgSig
+      }
       if (!meta || meta.read) return  // the widget's own read at start, or the Topics list
       root.settingsUrgent = !res.ok
       root.settingsMessage = !res.ok ? res.message || ""
@@ -387,6 +409,13 @@ PanelKeyCatcher {
       if (Array.isArray(res.topic_groups)) root.topicGroupsFallback = res.topic_groups
       if (typeof res.topic_groups_custom === "boolean") root.topicGroupsCustomFallback = res.topic_groups_custom
       if (Array.isArray(res.uncategorised_topics)) root.uncategorisedTopics = res.uncategorised_topics
+      const resTgSig = Model.topicGroupsSignature(res)
+      if (resTgSig !== "") {
+        if (root.lastTopicGroupsSig !== "" && resTgSig !== root.lastTopicGroupsSig) {
+          if (!meta || !res.ok || cmd === "topic_groups") root.closeTopicGroupEditors()
+        }
+        root.lastTopicGroupsSig = resTgSig
+      }
       if (res.ok && cmd !== "topic_groups") {
         root.statsData = null
         if (root.page === "history") root.requestHistory()
@@ -412,6 +441,7 @@ PanelKeyCatcher {
       if (res.ok && (cmd === "topic_group_rule_add" || cmd === "topic_group_rule_update" || cmd === "topic_group_rule_delete")) {
         root.addingRuleForGroup = ""
         root.editingRuleIndex = -1
+        root.editingRuleOld = null
       }
       return
     }
@@ -755,6 +785,7 @@ PanelKeyCatcher {
   property bool confirmResetGroups: false
   property string addingRuleForGroup: ""
   property int editingRuleIndex: -1
+  property var editingRuleOld: null
   property string ruleDraftField: "topic"
   property string ruleDraftMatch: "contains"
   property string ruleDraftText: ""
@@ -764,8 +795,8 @@ PanelKeyCatcher {
       var err = Model.validateRegex(root.ruleDraftText)
       return err !== "" ? root.tx("Invalid regular expression") + ": " + err : ""
     }
-    var cleaned = root.ruleDraftText.replace(/\s+/g, " ").trim()
-    if (cleaned.length > 80) return root.tx("Pattern must be at most 80 characters.")
+    var cleaned = Model.cleanRuleText(root.ruleDraftText)
+    if (Model.codePointLength(cleaned) > 80) return root.tx("Pattern must be at most 80 characters.")
     return ""
   }
   function openAddGroup() {
@@ -788,6 +819,7 @@ PanelKeyCatcher {
     root.confirmDeleteGroupId = ""
     root.addingRuleForGroup = ""
     root.editingRuleIndex = -1
+    root.editingRuleOld = null
     if (root.editingGroupId === g.id) { root.editingGroupId = ""; return }
     root.editingGroupId = g.id
     root.editGroupName = g.raw_name !== "" ? g.raw_name : root.groupDisplayName(g)
@@ -834,6 +866,7 @@ PanelKeyCatcher {
   function startAddRule(gid) {
     root.addingRuleForGroup = gid
     root.editingRuleIndex = -1
+    root.editingRuleOld = null
     root.ruleDraftField = "topic"
     root.ruleDraftMatch = "contains"
     root.ruleDraftText = ""
@@ -844,14 +877,22 @@ PanelKeyCatcher {
     root.ruleDraftField = rule.field || "topic"
     root.ruleDraftMatch = rule.match || "contains"
     root.ruleDraftText = rule.text || ""
+    root.editingRuleOld = {
+      field: root.ruleDraftField,
+      match: root.ruleDraftMatch,
+      text: root.ruleDraftText
+    }
   }
   function saveRule(gid) {
-    var empty = root.ruleDraftMatch === "regex" ? root.ruleDraftText.length === 0 : root.ruleDraftText.trim() === ""
+    var empty = root.ruleDraftMatch === "regex"
+      ? root.ruleDraftText.length === 0
+      : Model.cleanRuleText(root.ruleDraftText) === ""
     if (empty || root.ruleDraftError !== "") return
     root.settingsMessage = ""
     if (root.editingRuleIndex >= 0) {
       root.send({ cmd: "topic_group_rule_update", group_id: gid, index: root.editingRuleIndex,
-                  field: root.ruleDraftField, match: root.ruleDraftMatch, text: root.ruleDraftText },
+                  field: root.ruleDraftField, match: root.ruleDraftMatch, text: root.ruleDraftText,
+                  old_rule: root.editingRuleOld },
                 { cmd: "topic_group_rule_update", groupId: gid })
     } else {
       root.send({ cmd: "topic_group_rule_add", group_id: gid,
@@ -863,6 +904,7 @@ PanelKeyCatcher {
     if (root.addingRuleForGroup === gid && root.editingRuleIndex >= 0) {
       root.addingRuleForGroup = ""
       root.editingRuleIndex = -1
+      root.editingRuleOld = null
     }
     root.settingsMessage = ""
     root.send({ cmd: "topic_group_rule_delete", group_id: gid, index: idx },
@@ -3139,7 +3181,7 @@ PanelKeyCatcher {
                             width: parent.width
                             text: root.ruleDraftText
                             placeholder: root.tx("Match text")
-                            maximumLength: 80
+                            maximumLength: 160
                             onEdited: function(v) { root.ruleDraftText = v }
                             onAccepted: root.saveRule(groupCard.modelData.id)
                           }
@@ -3158,7 +3200,7 @@ PanelKeyCatcher {
                               fontSize: Style.font.caption
                               foreground: root.fg
                               fontFamily: root.font
-                              enabled: (root.ruleDraftMatch === "regex" ? root.ruleDraftText.length > 0 : root.ruleDraftText.trim() !== "") && root.ruleDraftError === ""
+                              enabled: (root.ruleDraftMatch === "regex" ? root.ruleDraftText.length > 0 : Model.cleanRuleText(root.ruleDraftText) !== "") && root.ruleDraftError === ""
                               onClicked: root.saveRule(groupCard.modelData.id)
                             }
                             Button {
@@ -3168,7 +3210,7 @@ PanelKeyCatcher {
                               fontSize: Style.font.caption
                               foreground: root.dim
                               fontFamily: root.font
-                              onClicked: { root.addingRuleForGroup = ""; root.editingRuleIndex = -1 }
+                              onClicked: { root.addingRuleForGroup = ""; root.editingRuleIndex = -1; root.editingRuleOld = null }
                             }
                           }
                         }

@@ -610,12 +610,13 @@ def _clean_rule_text(value) -> str:
 
 
 def _parse_regex_subset(pattern: str) -> str | None:
-    """Validate pattern against the §8.6 shared Dart/Python regex subset.
+    """Validate pattern against the §8.6/§9.1 shared Dart/Python regex subset.
 
     Returns None when valid, or an error message string when invalid.
     """
     n = len(pattern)
     pos = 0
+    unbounded_count = 0
 
     def parse_class() -> str | None:
         nonlocal pos
@@ -672,18 +673,22 @@ def _parse_regex_subset(pattern: str) -> str | None:
         return None
 
     def parse_quantifier() -> tuple[bool, str | None]:
-        nonlocal pos
+        nonlocal pos, unbounded_count
         if pos >= n:
             return False, None
         c = pattern[pos]
-        if c in "*+?":
+        is_unbounded = False
+        if c in "*+":
+            pos += 1
+            is_unbounded = True
+        elif c == "?":
             pos += 1
         elif c == "{":
             pos += 1
             start = pos
             while pos < n and "0" <= pattern[pos] <= "9":
                 pos += 1
-            if pos == start:
+            if pos == start or pos - start > 3:
                 return False, "Invalid quantifier."
             lo = int(pattern[start:pos])
             if lo > _REGEX_MAX_QUANT:
@@ -692,11 +697,12 @@ def _parse_regex_subset(pattern: str) -> str | None:
                 pos += 1
                 if pos < n and pattern[pos] == "}":
                     pos += 1
+                    is_unbounded = True
                 else:
                     m_start = pos
                     while pos < n and "0" <= pattern[pos] <= "9":
                         pos += 1
-                    if pos == m_start or pos >= n or pattern[pos] != "}":
+                    if pos == m_start or pos - m_start > 3 or pos >= n or pattern[pos] != "}":
                         return False, "Invalid quantifier."
                     hi = int(pattern[m_start:pos])
                     if hi > _REGEX_MAX_QUANT:
@@ -715,25 +721,30 @@ def _parse_regex_subset(pattern: str) -> str | None:
             pos += 1
         if pos < n and pattern[pos] in "*+?{":
             return True, "Possessive or chained quantifiers are not supported."
+        if is_unbounded:
+            unbounded_count += 1
+            if unbounded_count > 1:
+                return True, "At most one unbounded quantifier is allowed."
         return True, None
 
-    def parse_alternation(depth: int) -> tuple[bool, str | None]:
+    def parse_alternation(depth: int) -> tuple[bool, bool, str | None]:
         nonlocal pos
         if depth > 40:
-            return False, "Pattern nesting is too deep."
+            return False, False, "Pattern nesting is too deep."
         any_quant = False
+        any_alt = False
         while True:
             while pos < n and pattern[pos] not in "|)":
                 c = pattern[pos]
                 if c in "^$":
                     pos += 1
                     if pos < n and pattern[pos] in "*+?{":
-                        return False, "Anchors cannot be quantified."
+                        return False, False, "Anchors cannot be quantified."
                 elif c == ".":
                     pos += 1
                     q, err = parse_quantifier()
                     if err:
-                        return False, err
+                        return False, False, err
                     any_quant = any_quant or q
                 elif c == "(":
                     pos += 1
@@ -741,57 +752,61 @@ def _parse_regex_subset(pattern: str) -> str | None:
                         if pos + 1 < n and pattern[pos + 1] == ":":
                             pos += 2
                         else:
-                            return False, "Only (?:...) non-capturing groups are supported."
-                    inner_q, err = parse_alternation(depth + 1)
+                            return False, False, "Only (?:...) non-capturing groups are supported."
+                    inner_q, inner_alt, err = parse_alternation(depth + 1)
                     if err:
-                        return False, err
+                        return False, False, err
                     if pos >= n or pattern[pos] != ")":
-                        return False, "Unclosed group."
+                        return False, False, "Unclosed group."
                     pos += 1
                     q, err = parse_quantifier()
                     if err:
-                        return False, err
+                        return False, False, err
                     if q and inner_q:
-                        return False, "Nested quantifiers are not allowed."
+                        return False, False, "Nested quantifiers are not allowed."
+                    if q and inner_alt:
+                        return False, False, "Quantified groups cannot contain alternation."
                     any_quant = any_quant or inner_q or q
+                    any_alt = any_alt or inner_alt
                 elif c == "[":
                     pos += 1
                     err = parse_class()
                     if err:
-                        return False, err
+                        return False, False, err
                     q, err = parse_quantifier()
                     if err:
-                        return False, err
+                        return False, False, err
                     any_quant = any_quant or q
                 elif c == "\\":
                     pos += 1
                     if pos >= n:
-                        return False, "Trailing backslash."
+                        return False, False, "Trailing backslash."
                     esc = pattern[pos]
                     pos += 1
                     if esc not in _REGEX_ALLOWED_SHORTHANDS and esc not in _REGEX_ALLOWED_ESCAPED_PUNCT:
-                        return False, f"Unsupported escape \\{esc}."
+                        return False, False, f"Unsupported escape \\{esc}."
                     q, err = parse_quantifier()
                     if err:
-                        return False, err
+                        return False, False, err
                     any_quant = any_quant or q
                 elif c in "*+?{}":
-                    return False, f"Unexpected '{c}'."
+                    return False, False, f"Unexpected '{c}'."
                 elif c == "]":
-                    return False, "Unescaped ']' is not allowed."
+                    return False, False, "Unescaped ']' is not allowed."
                 else:
                     pos += 1
                     q, err = parse_quantifier()
                     if err:
-                        return False, err
+                        return False, False, err
                     any_quant = any_quant or q
             if pos < n and pattern[pos] == "|":
+                any_alt = True
                 pos += 1
                 continue
             break
-        return any_quant, None
+        return any_quant, any_alt, None
 
-    _has_q, err = parse_alternation(0)
+    _has_q, _has_alt, err = parse_alternation(0)
     if err is not None:
         return err
     if pos != n:
@@ -2108,7 +2123,7 @@ class Store:
             b_acc = billing_map.setdefault((b_key, b_plan), empty_acc())
             add_acc(b_acc, secs, itok, otok, cost)
 
-            raw_topic = sanitize_text(r["topic"], CAPS["topic"]) or DEFAULT_TOPIC
+            raw_topic = r["topic"] if r["topic"] else DEFAULT_TOPIC
             tkey = topic_key(r["topic"])
             recency = (r["started_at"] or "", int(r["_rowid"] or 0))
 
@@ -2373,7 +2388,7 @@ class Store:
             b_plan = (r["billing_plan"] or None) if b_key == "subscription" else None
             add_acc(billing_map.setdefault((b_key, b_plan), empty_acc()), secs, itok, otok, cost)
 
-            raw_topic = sanitize_text(r["topic"], CAPS["topic"]) or DEFAULT_TOPIC
+            raw_topic = r["topic"] if r["topic"] else DEFAULT_TOPIC
             tkey = topic_key(r["topic"])
             recency = (r["started_at"] or "", int(r["_rowid"] or 0))
 

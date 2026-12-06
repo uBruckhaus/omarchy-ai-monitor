@@ -221,6 +221,8 @@ group id. Both test suites run it, so Dart and Python assign identically.
    U+2028, U+2029, U+202A–U+202E, U+2060, U+2066–U+2069, U+FEFF, U+FFF9–U+FFFB
    and lone surrogates. `contains`/`is`: each such char → space before folding;
    `regex`: refused if it has one. Length is counted in code points (emoji = 1).
+   The same set → space also applies when folding item values (topic key aside,
+   `title`/`agent`) before matching.
 3. **CSV cells** are the stored values as they are (only the formula guard and
    RFC 4180 quoting); topic/group report rows use the stored topic as it is.
 4. **Editors and outside changes (adds to §8.15):** when `topic_groups` changes

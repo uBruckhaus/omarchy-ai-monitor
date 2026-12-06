@@ -954,7 +954,7 @@ def _format_cost_decimal(value) -> str:
 
 
 def _csv_cell(value) -> str:
-    """Format one CSV cell with spreadsheet formula injection guard, keeping newlines (§8.12)."""
+    """Format one CSV cell with stored value as-is and formula injection guard (§9.3)."""
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -964,8 +964,7 @@ def _csv_cell(value) -> str:
     elif isinstance(value, float):
         text = _format_cost_decimal(value)
     else:
-        text = str(value).replace("\r\n", "\n").replace("\r", "\n")
-        text = _CONTROL_MULTI.sub("", text)
+        text = str(value)
     if text and text[0] in ("=", "+", "-", "@"):
         text = "'" + text
     return text
