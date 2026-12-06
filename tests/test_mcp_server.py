@@ -1053,9 +1053,11 @@ class TopicGroupsMcpTests(unittest.TestCase):
     def test_version_and_schemas(self):
         self.assertEqual(mcp_server.SERVER_VERSION, "0.2.0")
         defs = {t["name"]: t for t in mcp_server.tool_definitions(read_history=True)}
-        # Read tools expose group / group_by="group"
+        # Read tools expose group (maxLength 32) / group_by="group"
         self.assertIn("group", defs["work_list"]["inputSchema"]["properties"])
+        self.assertEqual(defs["work_list"]["inputSchema"]["properties"]["group"]["maxLength"], 32)
         self.assertIn("group", defs["work_report"]["inputSchema"]["properties"])
+        self.assertEqual(defs["work_report"]["inputSchema"]["properties"]["group"]["maxLength"], 32)
         self.assertIn("group", defs["work_report"]["inputSchema"]["properties"]["group_by"]["enum"])
         # Write tools do NOT gain any group parameter
         for wname in ("work_start", "work_update", "work_finish", "work_log"):
@@ -1101,6 +1103,40 @@ class TopicGroupsMcpTests(unittest.TestCase):
                                                    "arguments": {"title": "Build widget"}}))
         self.assertFalse(r3["result"]["isError"])
         self.assertNotIn("group", r3["result"]["structuredContent"])
+
+    def test_mcp_group_validation_round2(self):
+        store = FakeStore()
+        custom_groups = [{"id": "g-12345678", "name": "Custom"}, {"id": "coding", "name": ""}]
+        srv = mcp_server.MCPServer(
+            lambda _d=None: store,
+            store_error=FakeStoreError,
+            history_allowed=lambda: True,
+            topic_groups_fn=lambda: custom_groups,
+        )
+        srv.startup()
+
+        # Empty string -> no filter (None)
+        r_empty = srv.handle_message(rpc("tools/call", {"name": "work_list", "arguments": {"group": ""}}))
+        self.assertFalse(r_empty["result"]["isError"], r_empty)
+        self.assertIsNone(store.calls[-1][2]["group"])
+
+        # Custom group id accepted verbatim
+        r_custom = srv.handle_message(rpc("tools/call", {"name": "work_report", "arguments": {"group": "g-12345678"}}))
+        self.assertFalse(r_custom["result"]["isError"], r_custom)
+        self.assertEqual(store.calls[-2][2]["group"], "g-12345678")
+
+        # Uppercase is NOT lowercased -> unknown id -> tool error
+        r_upper = srv.handle_message(rpc("tools/call", {"name": "work_list", "arguments": {"group": "CODING"}}))
+        self.assertTrue(r_upper["result"]["isError"])
+
+        # Unknown id -> tool error on both work_list and work_report
+        for tool_name in ("work_list", "work_report"):
+            r_unk = srv.handle_message(rpc("tools/call", {"name": tool_name, "arguments": {"group": "nope"}}))
+            self.assertTrue(r_unk["result"]["isError"], tool_name)
+
+        # > 32 chars -> tool error
+        r_long = srv.handle_message(rpc("tools/call", {"name": "work_list", "arguments": {"group": "a" * 33}}))
+        self.assertTrue(r_long["result"]["isError"])
 
 
 if __name__ == "__main__":

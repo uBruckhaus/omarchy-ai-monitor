@@ -24,6 +24,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from store import (  # noqa: E402  (the one Markdown escaper + topic group helpers)
+    EXPORT_LIMIT,
     UNCATEGORISED_ID,
     group_display,
     md_escape,
@@ -43,6 +44,7 @@ MAX_DAYS = 365
 DEFAULT_HISTORY_DAYS = 30
 DEFAULT_EXPORT_DAYS = 30
 MAX_LIST_WORKS = 100
+MAX_EXPORT_WORKS = EXPORT_LIMIT
 MAX_AGENT_QUERIES = 20
 MAX_GROUP_QUERIES = 33
 
@@ -334,10 +336,10 @@ def _build_by_group(group_rows: list[dict], total_seconds: int, total_works: int
                 continue
             topics_out.append({
                 "topic": str(t.get("topic") or "General"),
-                "key": str(t.get("key") or ""),
+                "topic_key": str(t.get("topic_key") or t.get("key") or ""),
                 "works": max(0, int(t.get("works") or 0)),
                 "seconds": _int_seconds(t.get("seconds")),
-                "cost": _nullable_cost(t.get("cost")),
+                "cost_usd": _nullable_cost(t.get("cost_usd") if "cost_usd" in t else t.get("cost")),
             })
         out.append({
             "id": str(grp.get("id") or UNCATEGORISED_ID),
@@ -620,7 +622,9 @@ def stats(store, *, period: str = "7d", group: str | None = None) -> dict:
     if not isinstance(period, str) or period not in VALID_PERIODS:
         raise ReportError('period must be "7d", "30d", or "all".')
 
-    clean_group = group.strip().lower() if isinstance(group, str) and group.strip() else None
+    clean_group = group if isinstance(group, str) and group else None
+    if hasattr(store, "stats_data"):
+        return store.stats_data(period=period, group=clean_group)
 
     if period == "7d":
         days, daily_days = 7, 7
@@ -940,29 +944,45 @@ CSV_COLUMNS = (
 )
 
 
+def _format_cost_decimal(value) -> str:
+    """Format cost_usd as a plain decimal: no exponent, no trailing zeros, <= 6 decimals (§8.12)."""
+    cost = _nullable_cost(value)
+    if cost is None:
+        return ""
+    text = f"{cost:.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
 def _csv_cell(value) -> str:
-    """Format one CSV cell with spreadsheet formula injection guard."""
+    """Format one CSV cell with spreadsheet formula injection guard, keeping newlines (§8.12)."""
     if value is None:
         return ""
     if isinstance(value, bool):
         text = "true" if value else "false"
-    elif isinstance(value, (int, float)):
+    elif isinstance(value, int):
         text = str(value)
+    elif isinstance(value, float):
+        text = _format_cost_decimal(value)
     else:
-        text = _CONTROL_INLINE.sub(" ", str(value)).strip()
+        text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+        text = _CONTROL_MULTI.sub("", text)
     if text and text[0] in ("=", "+", "-", "@"):
         text = "'" + text
     return text
 
 
-def _render_csv(works: list[dict], group_meta: dict[str, dict]) -> str:
+def _render_csv(works: list[dict], group_meta: dict[str, dict],
+                group_names: dict[str, str] | None = None) -> str:
     """RFC 4180 CSV export, UTF-8, one row per work item."""
     buf = io.StringIO()
     writer = csv.writer(buf, dialect="excel", lineterminator="\r\n")
     writer.writerow(CSV_COLUMNS)
     for work in works:
         gid = work.get("group") or UNCATEGORISED_ID
-        gname = (group_meta.get(gid) or group_display({"id": gid}))["name"]
+        if group_names and gid in group_names and group_names[gid]:
+            gname = group_names[gid]
+        else:
+            gname = (group_meta.get(gid) or group_display({"id": gid}))["name"]
         writer.writerow([
             _csv_cell(work.get("started_at")),
             _csv_cell(work.get("ended_at")),
@@ -974,15 +994,16 @@ def _render_csv(works: list[dict], group_meta: dict[str, dict]) -> str:
             _csv_cell(_int_seconds(work.get("active_seconds"))),
             _csv_cell(_nullable_int(work.get("input_tokens"))),
             _csv_cell(_nullable_int(work.get("output_tokens"))),
-            _csv_cell(_nullable_cost(work.get("cost_usd"))),
-            _csv_cell(work.get("outcome") or work.get("status")),
+            _csv_cell(_format_cost_decimal(work.get("cost_usd"))),
+            _csv_cell(work.get("outcome")),
         ])
     return buf.getvalue()
 
 
 def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
            target_dir: str | None = None, topic: str | None = None,
-           agent: str | None = None, group: str | None = None) -> str:
+           agent: str | None = None, group: str | None = None,
+           group_names: dict[str, str] | None = None) -> str:
     """Export work history atomically as Markdown or CSV and return the file path."""
     if not isinstance(fmt, str) or fmt not in VALID_FORMATS:
         raise ReportError('fmt must be "markdown" or "csv".')
@@ -990,26 +1011,41 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
 
     directory = _prepare_export_dir(default_export_dir() if target_dir is None else target_dir)
 
-    rep = store.report(days=clean_days, group_by="group", topic=topic, agent=agent, group=group)
-    now_ts = _store_now_ts(store, rep)
-    today_day = _local_date(now_ts).isoformat()
-
     if fmt == "csv":
-        works = store.list(
-            days=clean_days,
-            topic=topic,
-            agent=agent,
-            group=group,
-            status="all",
-            limit=MAX_LIST_WORKS,
-        )
+        if hasattr(store, "export_works"):
+            works = store.export_works(
+                days=clean_days,
+                topic=topic,
+                agent=agent,
+                group=group,
+                limit=MAX_EXPORT_WORKS,
+            )
+            now_ts = int(store._now()) if hasattr(store, "_now") else _store_now_ts(store)
+        else:
+            works = sorted(
+                store.list(
+                    days=clean_days,
+                    topic=topic,
+                    agent=agent,
+                    group=group,
+                    status="all",
+                    limit=MAX_LIST_WORKS,
+                ),
+                key=lambda w: (w.get("started_at") or "", w.get("id") or ""),
+            )
+            now_ts = _store_now_ts(store)
+        today_day = _local_date(now_ts).isoformat()
         group_meta, _order = _group_meta_map()
         filename = f"ai-monitor-{today_day}.csv"
         dest_path = os.path.join(directory, filename)
         _check_export_target_file(dest_path)
-        content = _render_csv(works, group_meta)
+        content = _render_csv(works, group_meta, group_names=group_names)
         _atomic_write_0600(directory, dest_path, content)
         return dest_path
+
+    rep = store.report(days=clean_days, group_by="group", topic=topic, agent=agent, group=group)
+    now_ts = _store_now_ts(store, rep)
+    today_day = _local_date(now_ts).isoformat()
 
     raw_totals = rep.get("totals") or {}
     totals = {
@@ -1021,6 +1057,11 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
     }
     period = rep.get("period") if isinstance(rep.get("period"), dict) else {}
     by_group = _build_by_group(rep.get("groups") or [], totals["active_seconds"], totals["works"])
+    if group_names:
+        for grp in by_group:
+            gid = grp.get("id")
+            if gid and group_names.get(gid):
+                grp["name"] = group_names[gid]
     days_grouped = history(store, days=clean_days, topic=topic, agent=agent, group=group)
 
     filename = f"ai-monitor-{today_day}.md"

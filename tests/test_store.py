@@ -1561,6 +1561,7 @@ class TopicGroupsTest(StoreTestCase):
         self.assertEqual(set(by_id.keys()), {"coding", "personal", "uncategorised"})
 
         coding = by_id["coding"]
+        self.assertEqual(coding["key"], "coding")
         self.assertEqual(coding["name"], "Vibe coding")
         self.assertEqual(coding["color"], "#4dd6c8")
         self.assertEqual(coding["icon"], "code")
@@ -1570,8 +1571,10 @@ class TopicGroupsTest(StoreTestCase):
         self.assertAlmostEqual(coding["cost_usd"], 0.35, places=6)
         self.assertAlmostEqual(coding["share"], 45 / 75, places=4)
         self.assertEqual([t["topic"] for t in coding["topics"]], ["Maprisma Settings", "Website"])
+        self.assertEqual([t["topic_key"] for t in coding["topics"]], ["maprisma settings", "website"])
         self.assertEqual(coding["topics"][0]["seconds"], 30 * 60)
-        self.assertAlmostEqual(coding["topics"][0]["cost"], 0.25, places=6)
+        self.assertAlmostEqual(coding["topics"][0]["cost_usd"], 0.25, places=6)
+        self.assertEqual(by_id["personal"]["tokens"], 0)
 
         md = s.report_markdown(rep)
         self.assertIn("## By group", md)
@@ -1611,6 +1614,170 @@ class TopicGroupsTest(StoreTestCase):
         self.assertEqual(len(rep["groups"]), 1)
         self.assertEqual(len(rep["groups"][0]["topics"]), 10)
         self.assertEqual(rep["groups"][0]["topics"][0]["topic"], "App 11")
+
+    def test_regex_syntax_fixture_and_subject_folding(self):
+        fixture_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "docs", "topic_groups_cases.json",
+        )
+        with open(fixture_path, "r", encoding="utf-8") as fh:
+            fixture = json.load(fh)
+        syntax_cases = fixture["regex_syntax"]
+        self.assertGreaterEqual(len(syntax_cases), 20)
+        for entry in syntax_cases:
+            with self.subTest(pattern=entry["pattern"]):
+                ok, _err = store.validate_group_regex(entry["pattern"])
+                self.assertEqual(ok, entry["ok"], entry)
+
+        # Regex text stored exactly (no trim), subject is folded and cut to 200 chars (§8.5/8.7)
+        cleaned = store.clean_topic_groups({
+            "version": 1,
+            "groups": [{
+                "id": "rx",
+                "name": "RX",
+                "topics": [],
+                "rules": [
+                    {"field": "title", "match": "regex", "text": " alpha "},
+                    {"field": "title", "match": "regex", "text": "tailmark"},
+                ],
+            }],
+        })
+        self.assertEqual(cleaned[0]["rules"][0]["text"], " alpha ")
+        self.assertEqual(store.group_of({"topic": "x", "title": "foo  ALPHA\tbar", "agent": ""}, cleaned), "rx")
+        # Beyond 200 chars after folding is cut off for regex matching
+        long_title = ("a" * 205) + " tailmark"
+        self.assertEqual(store.group_of({"topic": "x", "title": long_title, "agent": ""}, cleaned), "uncategorised")
+        short_title = ("a" * 180) + " tailmark"
+        self.assertEqual(store.group_of({"topic": "x", "title": short_title, "agent": ""}, cleaned), "rx")
+
+    def test_round2_cleaning_limits_names_colors_and_unknown_version(self):
+        # §8.3 unknown version: reads what cleans instead of returning defaults
+        v2 = {
+            "version": 2,
+            "groups": [{"id": "g-12345678", "name": "Future", "topics": ["mars"], "rules": []}],
+        }
+        self.assertTrue(store.topic_groups_version_unknown(v2))
+        self.assertTrue(store.topic_groups_version_unknown({"version": True, "groups": []}))
+        self.assertFalse(store.topic_groups_version_unknown({"version": 1, "groups": []}))
+        self.assertFalse(store.topic_groups_version_unknown({"groups": []}))
+        cleaned_v2 = store.clean_topic_groups(v2)
+        self.assertEqual([g["id"] for g in cleaned_v2], ["g-12345678"])
+
+        # §8.4 read only first 32 groups, first 20 rules, first 500 topics (and 1000 total)
+        raw_groups = [{"id": "Bad Id", "name": "bad"}] + [
+            {"id": f"g-{i:08x}", "name": f"G{i}", "topics": [], "rules": []}
+            for i in range(35)
+        ]
+        cleaned_32 = store.clean_topic_groups({"version": 1, "groups": raw_groups})
+        self.assertEqual(len(cleaned_32), 31)  # index 0 was invalid; indices 32..35 ignored
+
+        raw_rules = [{"field": "nope", "match": "contains", "text": "x"}] + [
+            {"field": "topic", "match": "contains", "text": f"r{i}"}
+            for i in range(25)
+        ]
+        cleaned_rules = store.clean_topic_groups({
+            "version": 1,
+            "groups": [{"id": "a", "name": "A", "topics": [], "rules": raw_rules}],
+        })
+        self.assertEqual(len(cleaned_rules[0]["rules"]), 19)  # index 0 invalid; >=20 ignored
+
+        raw_topics_a = ["   "] + [f"ta-{i}" for i in range(510)]
+        raw_topics_b = [f"tb-{i}" for i in range(500)]
+        raw_topics_c = [f"tc-{i}" for i in range(50)]
+        cleaned_topics = store.clean_topic_groups({
+            "version": 1,
+            "groups": [
+                {"id": "a", "name": "A", "topics": raw_topics_a, "rules": []},
+                {"id": "b", "name": "B", "topics": raw_topics_b, "rules": []},
+                {"id": "c", "name": "C", "topics": raw_topics_c, "rules": []},
+            ],
+        })
+        self.assertEqual(len(cleaned_topics[0]["topics"]), 499)  # index 0 blank; >=500 ignored
+        self.assertEqual(len(cleaned_topics[1]["topics"]), 500)
+        self.assertEqual(len(cleaned_topics[2]["topics"]), 1)  # total capped at 1000
+
+        # §8.5 rule text length checked after cleaning + control chars -> space
+        padded_ok = "   " + ("x" * 79) + "   "
+        ctrl_rule = "hello\x01world"
+        cleaned_r = store.clean_topic_groups({
+            "version": 1,
+            "groups": [{"id": "a", "name": "A", "topics": [], "rules": [
+                {"field": "topic", "match": "contains", "text": padded_ok},
+                {"field": "topic", "match": "contains", "text": ctrl_rule},
+                {"field": "topic", "match": "contains", "text": "z" * 81},
+            ]}],
+        })
+        self.assertEqual([r["text"] for r in cleaned_r[0]["rules"]], ["x" * 79, "hello world"])
+
+        # §8.8 group names: secret redaction and '…' when cut at 40
+        self.assertEqual(store.clean_group_name("sk-1234567890abcdef123456"), "[REDACTED]")
+        cut_name = store.clean_group_name("a" * 50)
+        self.assertEqual(len(cut_name), 40)
+        self.assertTrue(cut_name.endswith("…"))
+
+        # §8.9 exact colour/icon (no trim) and defaults have "" color/icon
+        for dgrp in store.default_topic_groups():
+            self.assertEqual(dgrp["color"], "")
+            self.assertEqual(dgrp["icon"], "")
+
+    def test_round2_report_sorting_and_latest_topic_group(self):
+        # Set up two groups where rules depend on title so one topic can appear in both groups
+        self.write_config({
+            "topic_groups": {
+                "version": 1,
+                "groups": [
+                    {"id": "first", "name": "First", "color": "#111111", "icon": "code",
+                     "topics": [], "rules": [{"field": "title", "match": "contains", "text": "alpha"}]},
+                    {"id": "second", "name": "Second", "color": "#222222", "icon": "star",
+                     "topics": [], "rules": [{"field": "title", "match": "contains", "text": "beta"}]},
+                ],
+            }
+        })
+        s = self.open()
+        # Same total seconds (20 min each), but 'second' has 2 works while 'first' has 1:
+        # §8.11 sorts by seconds desc, then group position ('first' before 'second').
+        s.log("alpha one", "d", topic="zeta", started_at=store._iso(T0 - 3600), duration_minutes=20)
+        s.log("beta one", "d", topic="Shared", started_at=store._iso(T0 - 7200), duration_minutes=10)
+        s.log("beta two", "d", topic="Shared", started_at=store._iso(T0 - 1800), duration_minutes=10)
+        # Also test topic_key tie-break inside 'first' (two topics with equal seconds)
+        s.log("alpha two", "d", topic="apple", started_at=store._iso(T0 - 900), duration_minutes=20)
+        s.log("beta three", "d", topic="other", started_at=store._iso(T0 - 600), duration_minutes=20)
+
+        rep = s.report(days=7, group_by="group")
+        # Both groups have 40 min -> 'first' must precede 'second' by group position
+        self.assertEqual([g["id"] for g in rep["groups"]], ["first", "second"])
+        self.assertEqual([g["key"] for g in rep["groups"]], ["first", "second"])
+        # Inside 'first', 'apple' and 'zeta' both have 20 min -> sorted by topic_key asc
+        self.assertEqual([t["topic_key"] for t in rep["groups"][0]["topics"]], ["apple", "zeta"])
+
+        # Topic row's group = group of the topic's LATEST work (§8.11)
+        # Log an older 60m work in 'first' and a newer 5m work in 'second' for topic "Flip"
+        s.log("alpha old", "d", topic="Flip", started_at=store._iso(T0 - 5000), duration_minutes=60)
+        s.log("beta new", "d", topic="Flip", started_at=store._iso(T0 - 100), duration_minutes=5)
+        rep_t = s.report(days=7, group_by="topic")
+        flip_row = next(r for r in rep_t["groups"] if r["topic_key"] == "flip")
+        self.assertEqual(flip_row["group"], "second")
+        self.assertEqual(flip_row["color"], "#222222")
+
+    def test_matcher_cached_per_config_content(self):
+        self.write_config({
+            "topic_groups": {
+                "version": 1,
+                "groups": [{"id": "g-aaaaaaaa", "name": "One", "topics": ["x"], "rules": []}],
+            }
+        })
+        _g1, m1 = store._cached_topic_groups_and_matcher()
+        _g2, m2 = store._cached_topic_groups_and_matcher()
+        self.assertIs(m1, m2)
+        self.write_config({
+            "topic_groups": {
+                "version": 1,
+                "groups": [{"id": "g-bbbbbbbb", "name": "Two", "topics": ["x"], "rules": []}],
+            }
+        })
+        _g3, m3 = store._cached_topic_groups_and_matcher()
+        self.assertIsNot(m1, m3)
+        self.assertEqual(m3.group_of({"topic": "x", "title": "", "agent": ""}), "g-bbbbbbbb")
 
 
 if __name__ == "__main__":

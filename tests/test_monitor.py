@@ -1587,6 +1587,9 @@ class TestMonitorTopicGroups(MonitorTestBase):
             self.assertEqual(cfg["other_app_flag"], {"keep": 42})
             self.assertIn("topic_groups", cfg)
             self.assertEqual(cfg["topic_groups"]["version"], 1)
+            # Untouched default groups are written with "" color and icon (§8.9)
+            self.assertEqual(cfg["topic_groups"]["groups"][0]["color"], "")
+            self.assertEqual(cfg["topic_groups"]["groups"][0]["icon"], "")
             self.assertEqual(cfg["topic_groups"]["groups"][-1]["id"], new_id)
             self.assertEqual(cfg["topic_groups"]["groups"][-1]["color"], "#aabbcc")
 
@@ -1610,9 +1613,15 @@ class TestMonitorTopicGroups(MonitorTestBase):
             self.assertFalse(bad_rx["ok"])
             self.assertFalse(emit_bad)
 
+            bad_rx2, _e2, _q2 = mon.handle_command({
+                "cmd": "topic_group_rule_add", "id": "g4b",
+                "group_id": new_id, "field": "topic", "match": "regex", "text": "^acme\\b",
+            })
+            self.assertFalse(bad_rx2["ok"])
+
             good_rx, _e, _q = mon.handle_command({
                 "cmd": "topic_group_rule_add", "id": "g5",
-                "group_id": new_id, "field": "topic", "match": "regex", "text": "^acme\\b",
+                "group_id": new_id, "field": "topic", "match": "regex", "text": "^acme(?: |$)",
             })
             self.assertTrue(good_rx["ok"], good_rx)
 
@@ -1679,6 +1688,125 @@ class TestMonitorTopicGroups(MonitorTestBase):
                 content = fh.read()
             self.assertIn("Plugin bug", content)
             self.assertNotIn("Random note", content)
+        finally:
+            mon.close()
+
+    def test_config_lock_size_cap_and_total_pinned_topics(self):
+        import fcntl
+        # 1. Lock file created 0600 and actually locked with flock during change()
+        lock_path = self._cfg_path() + ".lock"
+        lock_checked = []
+
+        def verify_locked(data):
+            with open(lock_path, "rb+") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_checked.append(False)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    lock_checked.append(True)
+            data["retention_days"] = 90
+
+        monitor.write_config(verify_locked)
+        self.assertEqual(lock_checked, [True])
+        self.assertEqual(stat.S_IMODE(os.lstat(lock_path).st_mode), 0o600)
+
+        # 2. Symlink lock file is refused without modifying config.json
+        os.unlink(lock_path)
+        target = os.path.join(self.root, "lock-target")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("")
+        os.symlink(target, lock_path)
+        with self.assertRaises(monitor.SettingsError):
+            monitor.write_settings(30)
+        self.assertEqual(self._read_cfg()["retention_days"], 90)
+        os.unlink(lock_path)
+
+        # 3. > 64 KiB config write is refused; existing file stays intact (§8.2)
+        with self.assertRaises(monitor.SettingsError) as ctx:
+            monitor.write_config(lambda d: d.__setitem__("huge", "x" * 70000))
+        self.assertIn("Too many", str(ctx.exception))
+        self.assertNotIn("huge", self._read_cfg())
+
+        # 4. > 1000 total pinned topics across groups is refused (§8.2)
+        groups_1001 = [
+            {"id": "a", "name": "A", "color": "", "icon": "",
+             "topics": [f"ta-{i}" for i in range(500)], "rules": []},
+            {"id": "b", "name": "B", "color": "", "icon": "",
+             "topics": [f"tb-{i}" for i in range(500)], "rules": []},
+            {"id": "c", "name": "C", "color": "", "icon": "",
+             "topics": ["tc-0"], "rules": []},
+        ]
+        with self.assertRaises(monitor.SettingsError):
+            monitor.write_topic_groups(groups_1001)
+
+    def test_unknown_version_reads_and_refuses_changes_except_reset(self):
+        folder = os.path.dirname(self._cfg_path())
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        v2_payload = {
+            "retention_days": 365,
+            "topic_groups": {
+                "version": 2,
+                "groups": [
+                    {"id": "g-11223344", "name": "Future", "color": "#112233", "icon": "star",
+                     "topics": ["mars"], "rules": []},
+                ],
+            },
+        }
+        with open(self._cfg_path(), "w", encoding="utf-8") as fh:
+            json.dump(v2_payload, fh)
+        os.chmod(self._cfg_path(), 0o600)
+
+        groups, custom = monitor.read_topic_groups()
+        self.assertTrue(custom)
+        self.assertEqual([g["id"] for g in groups], ["g-11223344"])
+
+        mon = self._mon()
+        try:
+            for cmd in (
+                {"cmd": "topic_group_add", "id": "u1", "name": "New"},
+                {"cmd": "topic_group_update", "id": "u2", "group_id": "g-11223344", "name": "Edit"},
+                {"cmd": "topic_group_pin", "id": "u3", "topic": "venus", "group_id": "g-11223344"},
+                {"cmd": "topic_group_delete", "id": "u4", "group_id": "g-11223344", "confirm": True},
+                {"cmd": "topic_group_rule_add", "id": "u5", "group_id": "g-11223344",
+                 "field": "topic", "match": "contains", "text": "mars"},
+            ):
+                res, emit, _q = mon.handle_command(cmd)
+                self.assertFalse(res["ok"], cmd)
+                self.assertFalse(emit)
+                self.assertIn("newer version", res["message"])
+            self.assertEqual(self._read_cfg()["topic_groups"]["version"], 2)
+
+            # Other config keys can still be written without disturbing version 2 topic_groups
+            res_s, _e, _q = mon.handle_command({"cmd": "settings", "id": "s1", "retention_days": 90})
+            self.assertTrue(res_s["ok"], res_s)
+            self.assertEqual(self._read_cfg()["topic_groups"]["version"], 2)
+
+            # Reset is allowed
+            res_r, emit_r, _q = mon.handle_command({"cmd": "topic_groups_reset", "id": "r1"})
+            self.assertTrue(res_r["ok"], res_r)
+            self.assertTrue(emit_r)
+            self.assertNotIn("topic_groups", self._read_cfg())
+        finally:
+            mon.close()
+
+    def test_sort_now_uncategorised_topics_all_time(self):
+        now = 1_796_500_000
+        with store_module.open_store(self.data_dir, clock=lambda: now) as st:
+            st.log("Ancient task", "Done", topic="OldMisc", agent="Claude Code",
+                   started_at=store_module._iso(now - 120 * 86400), duration_minutes=15)
+            st.log("Recent task", "Done", topic="Website", agent="Claude Code",
+                   started_at=store_module._iso(now - 3600), duration_minutes=10)
+
+        mon = monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                              err_stream=self.err_buf, clock=lambda: now)
+        try:
+            h7, _e, _q = mon.handle_command({"cmd": "history", "id": "h7", "days": 7})
+            self.assertTrue(h7["ok"])
+            self.assertEqual([u["key"] for u in h7["uncategorised_topics"]], ["oldmisc"])
+            tg, _e, _q = mon.handle_command({"cmd": "topic_groups", "id": "tg1", "days": 7})
+            self.assertTrue(tg["ok"])
+            self.assertEqual([u["key"] for u in tg["uncategorised_topics"]], ["oldmisc"])
         finally:
             mon.close()
 

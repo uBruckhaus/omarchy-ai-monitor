@@ -53,6 +53,8 @@ $XDG_CONFIG_HOME/ai-monitor/config.json (atomic, 0600; see write_settings).
 from __future__ import annotations
 
 import datetime as _dt
+import errno
+import fcntl
 import json
 import math
 import os
@@ -376,19 +378,19 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
             }
             if "group" in entry:
                 item["group"] = clean_text(entry.get("group") or store_module.UNCATEGORISED_ID, 40)
-            if "color" in entry and isinstance(entry.get("color"), str) and store_module.GROUP_COLOR_RE.fullmatch(entry["color"].strip()):
-                item["color"] = entry["color"].strip().lower()
+            if "color" in entry and isinstance(entry.get("color"), str) and store_module.GROUP_COLOR_RE.fullmatch(entry["color"]):
+                item["color"] = entry["color"].lower()
             out.append(item)
         return out
 
     def _clean_color(value, fallback: str = "#6e738d") -> str:
-        if isinstance(value, str) and store_module.GROUP_COLOR_RE.fullmatch(value.strip()):
-            return value.strip().lower()
+        if isinstance(value, str) and store_module.GROUP_COLOR_RE.fullmatch(value):
+            return value.lower()
         return fallback
 
     def _clean_icon(value, fallback: str = "folder") -> str:
-        if isinstance(value, str) and value.strip() in store_module.GROUP_ICONS:
-            return value.strip()
+        if isinstance(value, str) and value in store_module.GROUP_ICONS:
+            return value
         return fallback
 
     by_agent = clean_groups("by_agent")
@@ -407,10 +409,10 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
                 continue
             topics_clean.append({
                 "topic": clean_text(t.get("topic") or "General", STR_CAPS["topic"]),
-                "key": clean_text(t.get("key") or "", STR_CAPS["key"]),
+                "topic_key": clean_text(t.get("topic_key") or t.get("key") or "", STR_CAPS["key"]),
                 "works": _clean_int(t.get("works"), 0),
                 "seconds": _clean_int(t.get("seconds"), 0),
-                "cost": _clean_nullable_float(t.get("cost")),
+                "cost_usd": _clean_nullable_float(t.get("cost_usd") if "cost_usd" in t else t.get("cost")),
             })
         by_group.append({
             "id": clean_text(entry.get("id") or store_module.UNCATEGORISED_ID, 40),
@@ -909,10 +911,8 @@ def _validate_rule_strict(rule) -> dict:
         raise SettingsError("Rule field must be topic, title or agent.")
     if match not in store_module.RULE_MATCHES:
         raise SettingsError("Rule match must be contains, is or regex.")
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str):
         raise SettingsError("Rule text must not be empty.")
-    if len(text) > store_module.GROUP_RULE_TEXT_CAP:
-        raise SettingsError(f"Rule text must be at most {store_module.GROUP_RULE_TEXT_CAP} characters.")
     if match == "regex":
         ok, err = store_module.validate_group_regex(text)
         if not ok:
@@ -921,23 +921,36 @@ def _validate_rule_strict(rule) -> dict:
     cleaned = store_module._clean_rule_text(text)
     if not cleaned:
         raise SettingsError("Rule text must not be empty.")
+    if len(cleaned) > store_module.GROUP_RULE_TEXT_CAP:
+        raise SettingsError(f"Rule text must be at most {store_module.GROUP_RULE_TEXT_CAP} characters.")
+    if not store_module._fold_text(cleaned):
+        raise SettingsError("Rule text must not be empty.")
     return {"field": field, "match": match, "text": cleaned}
 
 
 def _validate_group_color(value) -> str:
     if value is None or value == "":
         return ""
-    if not isinstance(value, str) or not store_module.GROUP_COLOR_RE.fullmatch(value.strip()):
+    if not isinstance(value, str) or not store_module.GROUP_COLOR_RE.fullmatch(value):
         raise SettingsError("Colour must be a #rrggbb hex code or empty.")
-    return value.strip().lower()
+    return value.lower()
 
 
 def _validate_group_icon(value) -> str:
     if value is None or value == "":
         return ""
-    if not isinstance(value, str) or value.strip() not in store_module.GROUP_ICONS:
+    if not isinstance(value, str) or value not in store_module.GROUP_ICONS:
         raise SettingsError("Unknown icon name.")
-    return value.strip()
+    return value
+
+
+def _require_writable_topic_groups(data: dict) -> None:
+    """Refuse topic_groups mutations when config.json carries an unknown version (§8.3)."""
+    if store_module.topic_groups_version_unknown(data.get("topic_groups")):
+        raise SettingsError(
+            "Topic groups were made by a newer version of AI Monitor. "
+            "Use Reset to default to replace them."
+        )
 
 
 def write_topic_groups(groups: list[dict] | None) -> list[dict]:
@@ -949,14 +962,39 @@ def write_topic_groups(groups: list[dict] | None) -> list[dict]:
         raise SettingsError("groups must be a list.")
     if len(groups) > store_module.MAX_TOPIC_GROUPS:
         raise SettingsError(f"At most {store_module.MAX_TOPIC_GROUPS} topic groups are allowed.")
-    # Strictly validate regex rules before cleaning/saving so bad regexes are rejected.
+    # Strictly validate regex rules and total pinned topics before cleaning/saving.
+    seen_topics: set[str] = set()
     for entry in groups:
-        if isinstance(entry, dict) and isinstance(entry.get("rules"), list):
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("topics"), list):
+            grp_topics = 0
+            for t in entry["topics"]:
+                if not isinstance(t, str) or not store_module.sanitize_text(t, store_module.CAPS["topic"]):
+                    continue
+                tk = store_module.topic_key(t)
+                if not tk or tk in seen_topics:
+                    continue
+                grp_topics += 1
+                if grp_topics > store_module.MAX_GROUP_TOPICS:
+                    raise SettingsError(f"At most {store_module.MAX_GROUP_TOPICS} pinned topics per group.")
+                seen_topics.add(tk)
+                if len(seen_topics) > store_module.MAX_TOTAL_GROUP_TOPICS:
+                    raise SettingsError(
+                        f"Too many topic groups, topics or rules "
+                        f"(at most {store_module.MAX_TOTAL_GROUP_TOPICS} pinned topics in total)."
+                    )
+        if isinstance(entry.get("rules"), list):
             for rule in entry["rules"]:
                 if isinstance(rule, dict) and rule.get("match") == "regex":
                     _validate_rule_strict(rule)
     cleaned = store_module.clean_topic_groups({"version": 1, "groups": groups})
-    write_config(lambda data: data.__setitem__("topic_groups", {"version": 1, "groups": cleaned}))
+
+    def change(data):
+        _require_writable_topic_groups(data)
+        data["topic_groups"] = {"version": 1, "groups": cleaned}
+
+    write_config(change)
     return cleaned
 
 
@@ -967,6 +1005,7 @@ def pin_topic_to_group(topic: str, group_id: str | None) -> list[dict]:
     saved: list[dict] = []
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         target = None
         for g in groups:
@@ -978,6 +1017,12 @@ def pin_topic_to_group(topic: str, group_id: str | None) -> list[dict]:
                 raise SettingsError("Unknown topic group.")
             if len(target["topics"]) >= store_module.MAX_GROUP_TOPICS:
                 raise SettingsError(f"At most {store_module.MAX_GROUP_TOPICS} pinned topics per group.")
+            total_pinned = sum(len(g["topics"]) for g in groups)
+            if total_pinned >= store_module.MAX_TOTAL_GROUP_TOPICS:
+                raise SettingsError(
+                    f"Too many topic groups, topics or rules "
+                    f"(at most {store_module.MAX_TOTAL_GROUP_TOPICS} pinned topics in total)."
+                )
             target["topics"].append(key)
         data["topic_groups"] = {"version": 1, "groups": groups}
         saved[:] = groups
@@ -996,6 +1041,7 @@ def add_topic_group(name: str, color: str = "", icon: str = "") -> tuple[list[di
     created: dict = {}
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         if len(groups) >= store_module.MAX_TOPIC_GROUPS:
             raise SettingsError(f"At most {store_module.MAX_TOPIC_GROUPS} topic groups are allowed.")
@@ -1021,6 +1067,7 @@ def update_topic_group(group_id: str, *, name=None, color=None, icon=None) -> li
     saved: list[dict] = []
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         target = next((g for g in groups if g["id"] == group_id), None)
         if target is None:
@@ -1049,6 +1096,7 @@ def move_topic_group(group_id: str, direction: str) -> list[dict]:
     saved: list[dict] = []
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         idx = next((i for i, g in enumerate(groups) if g["id"] == group_id), None)
         if idx is None:
@@ -1067,6 +1115,7 @@ def delete_topic_group(group_id: str) -> list[dict]:
     saved: list[dict] = []
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         before = len(groups)
         groups = [g for g in groups if g["id"] != group_id]
@@ -1084,6 +1133,7 @@ def add_topic_group_rule(group_id: str, field: str, match: str, text: str) -> li
     saved: list[dict] = []
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         target = next((g for g in groups if g["id"] == group_id), None)
         if target is None:
@@ -1105,6 +1155,7 @@ def update_topic_group_rule(group_id: str, index: int, field: str, match: str, t
     saved: list[dict] = []
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         target = next((g for g in groups if g["id"] == group_id), None)
         if target is None:
@@ -1125,6 +1176,7 @@ def delete_topic_group_rule(group_id: str, index: int) -> list[dict]:
     saved: list[dict] = []
 
     def change(data):
+        _require_writable_topic_groups(data)
         groups = store_module.topic_groups(data)
         target = next((g for g in groups if g["id"] == group_id), None)
         if target is None:
@@ -1139,9 +1191,34 @@ def delete_topic_group_rule(group_id: str, index: int) -> list[dict]:
     return saved
 
 
+def _open_config_lock(lock_path: str) -> int:
+    """Open/create config.json.lock (0600, regular file, own user, never follow symlinks)."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SettingsError("The settings lock file is a symbolic link.") from exc
+        raise SettingsError("The settings lock file could not be opened.") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SettingsError("The settings lock file is not a plain file.")
+        if st.st_uid != os.geteuid():
+            raise SettingsError("The settings lock file belongs to another account.")
+        if st.st_mode & 0o022:
+            raise SettingsError("Other accounts can change the settings lock file.")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def write_config(change) -> str:
-    """Apply change(data) to config.json and write it atomically (mkstemp, 0600,
-    fsync, replace).  Returns the file's path.
+    """Apply change(data) to config.json under an exclusive flock on config.json.lock
+    and write it atomically (mkstemp, 0600, fsync, replace, <= 64 KiB).
 
     The folder is created 0700.  Other keys of the existing file are kept.  An
     existing file is never replaced unless it is usable: a symlinked, foreign or
@@ -1150,7 +1227,9 @@ def write_config(change) -> str:
     so a damaged file (perhaps "keep forever") is not silently reset."""
     path = store_module.config_path()
     folder = os.path.dirname(path)
+    lock_path = path + ".lock"
     old = os.umask(0o077)
+    lock_fd = -1
     try:
         try:
             os.makedirs(folder, 0o700)
@@ -1159,11 +1238,12 @@ def write_config(change) -> str:
         except OSError as exc:
             raise SettingsError("The settings folder could not be created.") from exc
         _check_own_dir(folder)
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            st = None
-        if st is not None:
+
+        def _check_config_file():
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return None
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise SettingsError("The settings file is not a plain file.")
             if st.st_uid != os.geteuid():
@@ -1171,43 +1251,63 @@ def write_config(change) -> str:
             if st.st_mode & 0o022:
                 raise SettingsError("Other accounts can change the settings file " + path
                                     + ", so it was not changed. Fix its permissions or delete it.")
-        current = store_module._read_config() if st is not None else {}
-        if not isinstance(current, dict):
-            raise SettingsError("The settings file " + path + " cannot be read or is damaged, "
-                                "so it was not replaced. Fix or delete it, then try again.")
-        data = dict(current)
-        change(data)
-        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        fd, tmp = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=folder)
+            return st
+
+        _check_config_file()
+        lock_fd = _open_config_lock(lock_path)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fd = -1
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            tmp = None
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            if tmp is not None:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-        try:
-            dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            st = _check_config_file()
+            current = store_module._read_config() if st is not None else {}
+            if not isinstance(current, dict):
+                raise SettingsError("The settings file " + path + " cannot be read or is damaged, "
+                                    "so it was not replaced. Fix or delete it, then try again.")
+            data = dict(current)
+            change(data)
+            text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+            encoded = text.encode("utf-8")
+            if len(encoded) > store_module.CONFIG_MAX_BYTES:
+                raise SettingsError("Too many topic groups, topics or rules.")
+            fd, tmp = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=folder)
             try:
-                os.fsync(dfd)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fd = -1
+                    fh.write(encoded)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+                tmp = None
             finally:
-                os.close(dfd)
-        except OSError:
-            pass
-        return path
+                if fd >= 0:
+                    os.close(fd)
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            try:
+                dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+            return path
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
     except OSError as exc:
         raise SettingsError("The settings file could not be written.") from exc
     finally:
+        if lock_fd >= 0:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
         os.umask(old)
 
 
@@ -1540,12 +1640,13 @@ class Monitor:
             False,
         )
 
-    def _uncategorised_topics(self, days=None) -> list[dict]:
+    def _uncategorised_topics(self) -> list[dict]:
+        """Uncategorised topics of all time (§8.14)."""
         st = self._ensure_store()
         if st is None:
             return []
         try:
-            rep = st.report(days=days, group_by="topic", group=store_module.UNCATEGORISED_ID)
+            rep = st.report(days=None, group_by="topic", group=store_module.UNCATEGORISED_ID)
         except Exception as exc:  # noqa: BLE001
             log_diag(f"uncategorised topics failed: {exc}", self._err)
             return []
@@ -1585,10 +1686,9 @@ class Monitor:
             return self._result(req_id, "history", False, str(exc) or "Could not load history.")
         clean_days, truncated = _sanitize_history(raw_days)
         count = sum(len(d["works"]) for d in clean_days)
-        clean_days_num = reports._validate_days(days, reports.DEFAULT_HISTORY_DAYS)
         extra = {
             "days": clean_days,
-            "uncategorised_topics": self._uncategorised_topics(days=clean_days_num),
+            "uncategorised_topics": self._uncategorised_topics(),
         }
         if truncated:
             extra["truncated"] = True
@@ -1688,8 +1788,20 @@ class Monitor:
             return self._result(req_id, "export", False, "agent must be text.")
         if group is not None and not isinstance(group, str):
             return self._result(req_id, "export", False, "group must be text.")
+        raw_gnames = params.get("group_names")
+        group_names = None
+        if isinstance(raw_gnames, dict):
+            group_names = {}
+            for k, v in list(raw_gnames.items())[:40]:
+                if isinstance(k, str) and 1 <= len(k) <= 32 and isinstance(v, str):
+                    cleaned_v = clean_text(v, store_module.GROUP_NAME_CAP)
+                    if cleaned_v:
+                        group_names[k] = cleaned_v
         try:
-            path = reports.export(st, days=days, fmt=fmt, topic=topic, agent=agent, group=group)
+            path = reports.export(
+                st, days=days, fmt=fmt, topic=topic, agent=agent, group=group,
+                group_names=group_names,
+            )
         except Exception as exc:  # noqa: BLE001
             log_diag(f"export failed: {exc}", self._err)
             return self._result(req_id, "export", False, str(exc) or "Export failed.")
@@ -1721,8 +1833,7 @@ class Monitor:
         [{topic, key, works, muted}] ordered by key, the muted keys, and
         topic_group_map ({id: {group, color, pinned}})."""
         muted = store_module.muted_topics()
-        tgroups, _custom = read_topic_groups()
-        matcher = store_module._GroupMatcher(tgroups)
+        tgroups, matcher = store_module._cached_topic_groups_and_matcher()
         group_meta = {g["id"]: store_module.group_display(g, idx) for idx, g in enumerate(tgroups)}
         group_meta[store_module.UNCATEGORISED_ID] = store_module.group_display({"id": store_module.UNCATEGORISED_ID})
         counts = []
@@ -1758,12 +1869,10 @@ class Monitor:
                 "topic_group_map": group_map}
 
     def _cmd_topic_groups(self, req_id, params: dict) -> dict:
-        days = params.get("days")
-        clean_days = None if days is None else reports._validate_days(days, reports.DEFAULT_HISTORY_DAYS)
         return self._result(
             req_id, "topic_groups", True, "Loaded topic groups.",
             **self._topic_groups_payload(),
-            uncategorised_topics=self._uncategorised_topics(days=clean_days),
+            uncategorised_topics=self._uncategorised_topics(),
         )
 
     def _cmd_topic_group_mutate(self, req_id, cmd: str, params: dict) -> dict:

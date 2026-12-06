@@ -192,6 +192,7 @@ PanelKeyCatcher {
     root.editingGroupId = ""
     root.confirmDeleteGroupId = ""
     root.confirmResetGroups = false
+    root.addingRuleForGroup = ""
     root.editingRuleIndex = -1
   }
   function setPage(name) {
@@ -221,6 +222,11 @@ PanelKeyCatcher {
     if (root.textInputActive) { root.forceActiveFocus(); return }
     if (root.helpOpen) { root.helpOpen = false; return }
     if (root.settingsOpen) {
+      if (root.confirmResetGroups) { root.confirmResetGroups = false; return }
+      if (root.confirmDeleteGroupId !== "") { root.confirmDeleteGroupId = ""; return }
+      if (root.confirmClear) { root.confirmClear = false; return }
+      if (root.confirmReadHistory) { root.confirmReadHistory = false; return }
+      if (root.topicConfirmKey !== "") { root.topicConfirmKey = ""; return }
       if (root.addingGroup) { root.addingGroup = false; return }
       if (root.editingRuleIndex >= 0 || root.addingRuleForGroup !== "") {
         root.editingRuleIndex = -1
@@ -229,10 +235,6 @@ PanelKeyCatcher {
       }
       if (root.editingGroupId !== "") { root.editingGroupId = ""; return }
       root.settingsOpen = false
-      root.confirmClear = false
-      root.confirmReadHistory = false
-      root.confirmDeleteGroupId = ""
-      root.confirmResetGroups = false
       return
     }
     if (root.page === "history" && root.cardGroupPickerId !== "") { root.cardGroupPickerId = ""; return }
@@ -261,6 +263,7 @@ PanelKeyCatcher {
     var sig = Model.signature(root.snapshot)
     if (sig === root.lastSignature) return
     root.lastSignature = sig
+    if (!root.active) root.statsData = null
     if (root.active) root.refreshPageData()
   }
   function refreshPageData() {
@@ -406,7 +409,7 @@ PanelKeyCatcher {
         if (root.historyGroup === meta.groupId) root.historyGroup = ""
         if (root.statsGroup === meta.groupId) root.statsGroup = ""
       }
-      if (res.ok && (cmd === "topic_group_rule_add" || cmd === "topic_group_rule_update")) {
+      if (res.ok && (cmd === "topic_group_rule_add" || cmd === "topic_group_rule_update" || cmd === "topic_group_rule_delete")) {
         root.addingRuleForGroup = ""
         root.editingRuleIndex = -1
       }
@@ -684,12 +687,18 @@ PanelKeyCatcher {
   }
   function saveHistory(fmt) {
     var chosen = fmt === "csv" ? "csv" : "markdown"
+    var gnames = ({ uncategorised: root.tx("Uncategorised") })
+    for (var i = 0; i < root.topicGroups.length; i++) {
+      var g = root.topicGroups[i]
+      if (g && g.id) gnames[g.id] = root.groupDisplayName(g)
+    }
     root.exportMessage = root.t("saving")
     root.exportUrgent = false
     if (root.send({ cmd: "export", days: root.historyDays, fmt: chosen,
                     topic: root.historyTopic === "" ? null : root.historyTopic,
                     agent: root.historyAgent === "" ? null : root.historyAgent,
-                    group: root.historyGroup === "" ? null : root.historyGroup },
+                    group: root.historyGroup === "" ? null : root.historyGroup,
+                    group_names: gnames },
                   { cmd: "export", fmt: chosen }) === "")
       root.exportMessage = ""
   }
@@ -751,11 +760,12 @@ PanelKeyCatcher {
   property string ruleDraftText: ""
   readonly property string ruleDraftError: {
     if (root.ruleDraftText.length === 0) return ""
-    if (root.ruleDraftText.length > 80) return root.tx("Pattern must be at most 80 characters.")
     if (root.ruleDraftMatch === "regex") {
       var err = Model.validateRegex(root.ruleDraftText)
       return err !== "" ? root.tx("Invalid regular expression") + ": " + err : ""
     }
+    var cleaned = root.ruleDraftText.replace(/\s+/g, " ").trim()
+    if (cleaned.length > 80) return root.tx("Pattern must be at most 80 characters.")
     return ""
   }
   function openAddGroup() {
@@ -836,7 +846,8 @@ PanelKeyCatcher {
     root.ruleDraftText = rule.text || ""
   }
   function saveRule(gid) {
-    if (root.ruleDraftText.trim() === "" || root.ruleDraftError !== "") return
+    var empty = root.ruleDraftMatch === "regex" ? root.ruleDraftText.length === 0 : root.ruleDraftText.trim() === ""
+    if (empty || root.ruleDraftError !== "") return
     root.settingsMessage = ""
     if (root.editingRuleIndex >= 0) {
       root.send({ cmd: "topic_group_rule_update", group_id: gid, index: root.editingRuleIndex,
@@ -849,6 +860,10 @@ PanelKeyCatcher {
     }
   }
   function deleteRule(gid, idx) {
+    if (root.addingRuleForGroup === gid && root.editingRuleIndex >= 0) {
+      root.addingRuleForGroup = ""
+      root.editingRuleIndex = -1
+    }
     root.settingsMessage = ""
     root.send({ cmd: "topic_group_rule_delete", group_id: gid, index: idx },
               { cmd: "topic_group_rule_delete", groupId: gid })
@@ -2106,7 +2121,9 @@ PanelKeyCatcher {
             spacing: Style.space(14)
             HelpSection {
               title: root.t("helpReadTitle")
-              lines: [root.t("helpReadMap"), root.t("helpReadToday"), root.t("helpReadHistory"), root.t("helpReadStats"), root.t("helpKeys"),
+              lines: [root.t("helpReadMap"), root.t("helpReadToday"),
+                      root.tx("History: earlier days. Pick a time span, a group, a topic or an agent. The bar under each day shows when the work happened, one colour per agent. Copy as text copies the list shown here. Save (Markdown) and Export CSV both write the filtered view (range, group, topic and agent) to a file in ~/Documents/AI Monitor."),
+                      root.t("helpReadStats"), root.t("helpKeys"),
                       root.t("helpResize"), root.t("helpMove"), root.t("helpWindow")]
             }
             HelpSection {
@@ -3141,7 +3158,7 @@ PanelKeyCatcher {
                               fontSize: Style.font.caption
                               foreground: root.fg
                               fontFamily: root.font
-                              enabled: root.ruleDraftText.trim() !== "" && root.ruleDraftError === ""
+                              enabled: (root.ruleDraftMatch === "regex" ? root.ruleDraftText.length > 0 : root.ruleDraftText.trim() !== "") && root.ruleDraftError === ""
                               onClicked: root.saveRule(groupCard.modelData.id)
                             }
                             Button {
@@ -4623,7 +4640,7 @@ PanelKeyCatcher {
                         anchors.right: parent.right
                         textFormat: Text.PlainText
                         text: root.durationText(modelData.seconds || 0) + " · " + root.tn("worksN", modelData.works || 0)
-                          + (modelData.cost !== null && modelData.cost !== undefined ? " · $" + Number(modelData.cost).toFixed(2) : "")
+                          + (modelData.cost_usd !== null && modelData.cost_usd !== undefined ? " · $" + Number(modelData.cost_usd).toFixed(2) : "")
                         color: root.fg
                         font.family: root.font
                         font.pixelSize: Style.font.caption * 0.92

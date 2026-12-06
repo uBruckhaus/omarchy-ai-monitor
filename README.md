@@ -40,10 +40,11 @@ what it did, a short summary and how long it took. For example
 - **History**: earlier days, with time span, group, topic and agent filters. A bar
   under each day shows when the work happened, one colour per agent. Each card's
   topic chip shows its group colour and opens **Put into group…** to pin the
-  topic; uncategorised topics appear in a **Sort now** banner. *Copy as text*
-  puts the list shown on the clipboard; *Save* writes a Markdown report (with a
-  *By group* summary) and *Export CSV* writes a spreadsheet of the current
-  filtered view into `~/Documents/AI Monitor`.
+  topic; uncategorised topics of all time appear in a **Sort now** banner.
+  *Copy as text* puts the list shown on the clipboard; *Save* (Markdown, with a
+  *By group* summary) and *Export CSV* (all rows of the range up to 50,000,
+  oldest first) both follow the active view filters (time span, group, topic and
+  agent) and write into `~/Documents/AI Monitor`.
 - **Stats**: how many tasks and how much time, per agent, per topic, per group
   and per payment type (subscriptions with their plan, e.g. “covered by your
   subscription (Claude Max)”), for 7 days, 30 days or everything kept, with an
@@ -236,7 +237,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | File | When | What |
 | --- | --- | --- |
 | the work log (above) | when a connected agent starts, updates or finishes a task (a task whose topic is switched off is deleted instead); on Settings → Keep history (deletes older finished tasks), Clear all history and a topic's Also delete its tasks… | folder 0700, files 0600 |
-| `~/.config/ai-monitor/config.json` | only when you change Keep history or an agent's payment type, switch a topic on or off, or switch Assistants may read the history | written atomically, 0600; a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
+| `~/.config/ai-monitor/config.json` (+ `.lock`) | only when you change Keep history or an agent's payment type, switch a topic on or off, edit topic groups, or switch Assistants may read the history | written atomically under an exclusive file lock (`config.json.lock`, 0600, max 64 KiB); a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | only on Connect, Disconnect and Undo | the last 20 changes, and what Connect created (0600) |
 | `~/Documents/AI Monitor/ai-monitor-<date>.md` (or `.csv`) | only when you press Save or Export CSV | the folder is created (or set to) 0700, the file 0600 |
 | the agent settings and rule files below, and `<file>.ai-monitor.bak` next to each | **only on Connect, Disconnect and Undo**, for that one agent | see below |

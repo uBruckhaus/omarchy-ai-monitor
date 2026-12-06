@@ -602,18 +602,19 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
              "active_seconds", "input_tokens", "output_tokens", "cost_usd", "outcome"],
         )
         self.assertEqual(len(rows), 2)
-        # Newest first: '+sum, "quoted" title' then '=HYPERLINK(...)'
-        self.assertEqual(rows[0]["title"], '\'+sum, "quoted" title')
-        self.assertEqual(rows[0]["topic"], "'-Admin")
-        self.assertEqual(rows[0]["agent"], "'@bot")
-        self.assertEqual(rows[0]["group"], "Uncategorised")
-        self.assertEqual(rows[1]["title"], '\'=HYPERLINK("http://evil")')
-        self.assertEqual(rows[1]["group"], "Vibe coding")
-        self.assertEqual(rows[1]["model"], "claude-sonnet")
-        self.assertEqual(rows[1]["active_seconds"], "900")
-        self.assertEqual(rows[1]["input_tokens"], "120")
-        self.assertEqual(rows[1]["output_tokens"], "80")
-        self.assertEqual(rows[1]["cost_usd"], "0.05")
+        # Oldest first (§8.12): '=HYPERLINK(...)' then '+sum, "quoted" title'
+        self.assertEqual(rows[0]["title"], '\'=HYPERLINK("http://evil")')
+        self.assertEqual(rows[0]["group"], "Vibe coding")
+        self.assertEqual(rows[0]["model"], "claude-sonnet")
+        self.assertEqual(rows[0]["active_seconds"], "900")
+        self.assertEqual(rows[0]["input_tokens"], "120")
+        self.assertEqual(rows[0]["output_tokens"], "80")
+        self.assertEqual(rows[0]["cost_usd"], "0.05")
+        self.assertEqual(rows[0]["outcome"], "done")
+        self.assertEqual(rows[1]["title"], '\'+sum, "quoted" title')
+        self.assertEqual(rows[1]["topic"], "'-Admin")
+        self.assertEqual(rows[1]["agent"], "'@bot")
+        self.assertEqual(rows[1]["group"], "Uncategorised")
 
         # CSV export respects group filter
         csv_coding = reports.export(self.st, days=7, fmt="csv", group="coding",
@@ -622,6 +623,102 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
             filtered_rows = list(csv.DictReader(fh))
         self.assertEqual(len(filtered_rows), 1)
         self.assertEqual(filtered_rows[0]["group"], "Vibe coding")
+
+    def test_csv_export_over_100_rows_oldest_first_and_cells(self):
+        import csv
+        for i in range(125):
+            self.st.log(
+                f"Row {i:03d}", "Done",
+                topic="Website", agent="Claude Code",
+                started_at=_iso(T0 - (125 - i) * 60),
+                duration_minutes=1,
+                cost_usd=1e-05 if i == 0 else (2.0 if i == 1 else (0.0 if i == 2 else None)),
+            )
+        # Open work must have empty outcome (no status fallback)
+        open_w = self.st.start("Still running", topic="General", agent="Claude Code")
+
+        csv_path = reports.export(
+            self.st, days=7, fmt="csv",
+            group_names={"coding": "Programmieren", "uncategorised": "Ohne Gruppe"},
+            target_dir=os.path.join(self.root, "csv-all"),
+        )
+        with open(csv_path, "r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(len(rows), 126)  # > 100 works exported
+        self.assertEqual(rows[0]["title"], "Row 000")  # oldest first
+        self.assertEqual(rows[124]["title"], "Row 124")
+        self.assertEqual(rows[125]["title"], "Still running")
+        # Plain decimal cost formatting (no exponent, no trailing zeros)
+        self.assertEqual(rows[0]["cost_usd"], "0.00001")
+        self.assertEqual(rows[1]["cost_usd"], "2")
+        self.assertEqual(rows[2]["cost_usd"], "0")
+        self.assertEqual(rows[3]["cost_usd"], "")
+        # Open work outcome is empty (no 'active' fallback)
+        self.assertEqual(rows[125]["outcome"], "")
+        self.assertEqual(open_w["status"], "active")
+        # Shown/translated group names
+        self.assertEqual(rows[0]["group"], "Programmieren")
+        self.assertEqual(rows[125]["group"], "Ohne Gruppe")
+
+        # Newlines preserved inside RFC 4180 quoted CSV cells
+        rendered = reports._render_csv(
+            [{
+                "started_at": "2026-12-06T10:00:00Z",
+                "ended_at": "2026-12-06T10:05:00Z",
+                "title": "Line one\nLine two",
+                "topic": "Notes",
+                "group": "uncategorised",
+                "agent": "Claude Code",
+                "model": None,
+                "active_seconds": 300,
+                "input_tokens": None,
+                "output_tokens": None,
+                "cost_usd": 0.00001,
+                "outcome": None,
+            }],
+            reports._group_meta_map()[0],
+        )
+        parsed = list(csv.DictReader(rendered.splitlines(keepends=True)))
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["title"], "Line one\nLine two")
+        self.assertEqual(parsed[0]["cost_usd"], "0.00001")
+        self.assertEqual(parsed[0]["outcome"], "")
+
+        # Markdown export also follows topic/agent/group filters
+        md_only = reports.export(
+            self.st, days=7, fmt="markdown", group="uncategorised",
+            target_dir=os.path.join(self.root, "md-filtered"),
+        )
+        with open(md_only, "r", encoding="utf-8") as fh:
+            md_text = fh.read()
+        self.assertIn("Still running", md_text)
+        self.assertNotIn("Row 000", md_text)
+
+    def test_stats_one_pass_single_query(self):
+        for i in range(110):
+            self.st.log(
+                f"Task {i}", "Done",
+                topic="Website" if i % 2 == 0 else "Email",
+                agent="Claude Code" if i % 3 == 0 else "Antigravity",
+                started_at=_iso(T0 - (i % 12) * DAY - i * 10),
+                duration_minutes=5,
+                cost_usd=0.01,
+            )
+        calls = []
+        orig_read = self.st._read
+
+        def counting_read(sql, params=()):
+            calls.append(sql)
+            return orig_read(sql, params)
+
+        with mock.patch.object(self.st, "_read", side_effect=counting_read):
+            res = reports.stats(self.st, period="7d")
+        self.assertEqual(len(calls), 1)  # single SQL query, single pass!
+        self.assertGreater(res["totals"]["works"], 50)
+        self.assertGreaterEqual(len(res["by_group"]), 2)
+        self.assertGreaterEqual(len(res["group_weekly"]), 1)
+        self.assertGreaterEqual(len(res["group_agent"]), 2)
+        self.assertGreaterEqual(len(res["group_trend"]), 2)
 
 
 if __name__ == "__main__":

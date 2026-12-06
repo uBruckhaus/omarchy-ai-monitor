@@ -165,10 +165,10 @@ group id. Both test suites run it, so Dart and Python assign identically.
 2. **Size.** A write whose encoded JSON is over 64 KiB is refused with an error
    ("Too many topic groups, topics or rules"); nothing is written. At most 1000
    pinned topics in all groups together (500 per group still).
-3. **Unknown `version`.** Missing or `1`: normal. Any other value: the groups are
+3. **Unknown `version`.** Missing, or the JSON number `1` / `1.0`: normal (`true` is not 1). Any other value: the groups are
    still read and used as far as they clean, but every change to `topic_groups` is
    refused ("made by a newer version"), except Reset (which the user confirms).
-4. **List limits on read:** the first 32 groups, the first 20 rules of a group and
+4. **List limits on read:** the first 32 raw entries of `groups` (invalid ones count), the first 20 rules of a group and
    the first 500 topics of a group are read; the rest is ignored.
 5. **Rule text.** `contains`/`is`: control chars → space, spaces folded, trimmed;
    stored cleaned; 1–80 chars after cleaning. `regex`: stored exactly as typed

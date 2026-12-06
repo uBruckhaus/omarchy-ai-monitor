@@ -49,10 +49,13 @@ __all__ = [
     "DEFAULT_TOPIC_GROUPS",
     "MAX_TOPIC_GROUPS",
     "MAX_GROUP_TOPICS",
+    "MAX_TOTAL_GROUP_TOPICS",
     "MAX_GROUP_RULES",
+    "EXPORT_LIMIT",
     "clean_group_name",
     "validate_group_regex",
     "default_topic_groups",
+    "topic_groups_version_unknown",
     "clean_topic_groups",
     "topic_groups",
     "group_display",
@@ -76,6 +79,7 @@ NOTES_PER_WORK = 50
 MAX_DURATION_MINUTES = 1440
 MAX_DAYS = 365
 MAX_LIMIT = 100
+EXPORT_LIMIT = 50_000
 REPORT_ITEMS = 100
 REPORT_GROUPS = 400
 ACTIVE_LIMIT = 100
@@ -128,13 +132,18 @@ UNCATEGORISED_DEFAULT = {
 }
 MAX_TOPIC_GROUPS = 32
 MAX_GROUP_TOPICS = 500
+MAX_TOTAL_GROUP_TOPICS = 1000
 MAX_GROUP_RULES = 20
 GROUP_NAME_CAP = 40
 GROUP_RULE_TEXT_CAP = 80
+GROUP_REGEX_SUBJECT_CAP = 200
 GROUP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 GROUP_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 RULE_FIELDS = ("topic", "title", "agent")
 RULE_MATCHES = ("contains", "is", "regex")
+_REGEX_ALLOWED_SHORTHANDS = frozenset("dsDS")
+_REGEX_ALLOWED_ESCAPED_PUNCT = frozenset(r".\()[]{}*+?|^$/")
+_REGEX_MAX_QUANT = 100
 GROUP_ICONS = (
     "code", "mail", "image", "computer", "edit", "school", "home", "event",
     "folder", "help", "chart", "music", "game", "work", "star", "build",
@@ -568,49 +577,239 @@ def topic_loose(topic) -> str:
     return " ".join(topic_key(topic).translate(_TOPIC_MARKUP).split())
 
 
+_RULE_CTRL_RE = re.compile(
+    "[\x00-\x1f\x7f-\x9f"
+    "\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffb"
+    "\ud800-\udfff]"
+)
+
+
 def _fold_text(value) -> str:
-    """Casefolded, spaces folded, control chars removed (no cap, no redaction).
-    Used for contains/is topic-group rules on title/agent and rule texts."""
+    """Casefolded, spaces folded, control chars -> space (no cap, no redaction).
+    Used for contains/is/regex topic-group rules on title/agent and rule texts."""
     if not isinstance(value, str):
         return ""
-    text = _SURROGATES.sub("", value)
-    text = _NEWLINES.sub(" ", text)
-    text = text.replace("\t", " ")
-    text = _CONTROL.sub("", text)
+    text = _RULE_CTRL_RE.sub(" ", value)
     return " ".join(text.split()).casefold()
 
 
 def clean_group_name(value) -> str:
-    """Clean a topic group name: control chars removed, whitespace folded, max 40 chars."""
+    """Clean a topic group name like stored text (control chars, secret redaction,
+    max 40 chars with '…' when cut)."""
     if not isinstance(value, str):
         return ""
-    text = _SURROGATES.sub("", value)
-    text = _NEWLINES.sub(" ", text)
-    text = text.replace("\t", " ")
-    text = _CONTROL.sub("", text)
-    text = " ".join(text.split())
-    return text[:GROUP_NAME_CAP].rstrip()
+    return sanitize_text(value, GROUP_NAME_CAP)
 
 
 def _clean_rule_text(value) -> str:
-    """Clean a non-regex rule text: control chars removed, whitespace folded."""
+    """Clean a non-regex rule text: control chars -> space, spaces folded, trimmed."""
     if not isinstance(value, str):
         return ""
-    text = _SURROGATES.sub("", value)
-    text = _NEWLINES.sub(" ", text)
-    text = text.replace("\t", " ")
-    text = _CONTROL.sub("", text)
+    text = _RULE_CTRL_RE.sub(" ", value)
     return " ".join(text.split())
 
 
+def _parse_regex_subset(pattern: str) -> str | None:
+    """Validate pattern against the §8.6 shared Dart/Python regex subset.
+
+    Returns None when valid, or an error message string when invalid.
+    """
+    n = len(pattern)
+    pos = 0
+
+    def parse_class() -> str | None:
+        nonlocal pos
+        if pos < n and pattern[pos] == "^":
+            pos += 1
+        count = 0
+        while pos < n and pattern[pos] != "]":
+            c = pattern[pos]
+            if c == "[":
+                return "POSIX classes and nested brackets are not supported."
+            if c == "\\":
+                pos += 1
+                if pos >= n:
+                    return "Trailing backslash in character class."
+                esc = pattern[pos]
+                pos += 1
+                if esc in _REGEX_ALLOWED_SHORTHANDS:
+                    is_single, start_ord = False, -1
+                elif esc in _REGEX_ALLOWED_ESCAPED_PUNCT:
+                    is_single, start_ord = True, ord(esc)
+                else:
+                    return f"Unsupported escape \\{esc}."
+            else:
+                pos += 1
+                is_single, start_ord = True, ord(c)
+            count += 1
+            if pos < n and pattern[pos] == "-" and pos + 1 < n and pattern[pos + 1] != "]":
+                if not is_single:
+                    return "Invalid range in character class."
+                pos += 1
+                ec = pattern[pos]
+                if ec == "[":
+                    return "POSIX classes and nested brackets are not supported."
+                if ec == "\\":
+                    pos += 1
+                    if pos >= n:
+                        return "Trailing backslash in character class."
+                    esc2 = pattern[pos]
+                    pos += 1
+                    if esc2 in _REGEX_ALLOWED_ESCAPED_PUNCT:
+                        end_ord = ord(esc2)
+                    else:
+                        return "Invalid range endpoint in character class."
+                else:
+                    pos += 1
+                    end_ord = ord(ec)
+                if start_ord > end_ord:
+                    return "Character range is out of order."
+        if pos >= n or pattern[pos] != "]":
+            return "Unclosed character class."
+        if count == 0:
+            return "Empty character class is not allowed."
+        pos += 1
+        return None
+
+    def parse_quantifier() -> tuple[bool, str | None]:
+        nonlocal pos
+        if pos >= n:
+            return False, None
+        c = pattern[pos]
+        if c in "*+?":
+            pos += 1
+        elif c == "{":
+            pos += 1
+            start = pos
+            while pos < n and "0" <= pattern[pos] <= "9":
+                pos += 1
+            if pos == start:
+                return False, "Invalid quantifier."
+            lo = int(pattern[start:pos])
+            if lo > _REGEX_MAX_QUANT:
+                return False, f"Quantifier exceeds {_REGEX_MAX_QUANT}."
+            if pos < n and pattern[pos] == ",":
+                pos += 1
+                if pos < n and pattern[pos] == "}":
+                    pos += 1
+                else:
+                    m_start = pos
+                    while pos < n and "0" <= pattern[pos] <= "9":
+                        pos += 1
+                    if pos == m_start or pos >= n or pattern[pos] != "}":
+                        return False, "Invalid quantifier."
+                    hi = int(pattern[m_start:pos])
+                    if hi > _REGEX_MAX_QUANT:
+                        return False, f"Quantifier exceeds {_REGEX_MAX_QUANT}."
+                    if hi < lo:
+                        return False, "Quantifier range is out of order."
+                    pos += 1
+            elif pos < n and pattern[pos] == "}":
+                pos += 1
+            else:
+                return False, "Invalid quantifier."
+        else:
+            return False, None
+
+        if pos < n and pattern[pos] == "?":
+            pos += 1
+        if pos < n and pattern[pos] in "*+?{":
+            return True, "Possessive or chained quantifiers are not supported."
+        return True, None
+
+    def parse_alternation(depth: int) -> tuple[bool, str | None]:
+        nonlocal pos
+        if depth > 40:
+            return False, "Pattern nesting is too deep."
+        any_quant = False
+        while True:
+            while pos < n and pattern[pos] not in "|)":
+                c = pattern[pos]
+                if c in "^$":
+                    pos += 1
+                    if pos < n and pattern[pos] in "*+?{":
+                        return False, "Anchors cannot be quantified."
+                elif c == ".":
+                    pos += 1
+                    q, err = parse_quantifier()
+                    if err:
+                        return False, err
+                    any_quant = any_quant or q
+                elif c == "(":
+                    pos += 1
+                    if pos < n and pattern[pos] == "?":
+                        if pos + 1 < n and pattern[pos + 1] == ":":
+                            pos += 2
+                        else:
+                            return False, "Only (?:...) non-capturing groups are supported."
+                    inner_q, err = parse_alternation(depth + 1)
+                    if err:
+                        return False, err
+                    if pos >= n or pattern[pos] != ")":
+                        return False, "Unclosed group."
+                    pos += 1
+                    q, err = parse_quantifier()
+                    if err:
+                        return False, err
+                    if q and inner_q:
+                        return False, "Nested quantifiers are not allowed."
+                    any_quant = any_quant or inner_q or q
+                elif c == "[":
+                    pos += 1
+                    err = parse_class()
+                    if err:
+                        return False, err
+                    q, err = parse_quantifier()
+                    if err:
+                        return False, err
+                    any_quant = any_quant or q
+                elif c == "\\":
+                    pos += 1
+                    if pos >= n:
+                        return False, "Trailing backslash."
+                    esc = pattern[pos]
+                    pos += 1
+                    if esc not in _REGEX_ALLOWED_SHORTHANDS and esc not in _REGEX_ALLOWED_ESCAPED_PUNCT:
+                        return False, f"Unsupported escape \\{esc}."
+                    q, err = parse_quantifier()
+                    if err:
+                        return False, err
+                    any_quant = any_quant or q
+                elif c in "*+?{}":
+                    return False, f"Unexpected '{c}'."
+                elif c == "]":
+                    return False, "Unescaped ']' is not allowed."
+                else:
+                    pos += 1
+                    q, err = parse_quantifier()
+                    if err:
+                        return False, err
+                    any_quant = any_quant or q
+            if pos < n and pattern[pos] == "|":
+                pos += 1
+                continue
+            break
+        return any_quant, None
+
+    _has_q, err = parse_alternation(0)
+    if err is not None:
+        return err
+    if pos != n:
+        return "Unexpected ')' in pattern."
+    return None
+
+
 def validate_group_regex(pattern) -> tuple[bool, str | None]:
-    """Validate a regex rule pattern (1..80 chars, compiles with re.IGNORECASE)."""
+    """Validate a regex rule pattern against the §8.6 shared subset (1..80 chars, no control chars)."""
     if not isinstance(pattern, str) or not pattern:
         return False, "Pattern must not be empty."
     if len(pattern) > GROUP_RULE_TEXT_CAP:
         return False, f"Pattern must be at most {GROUP_RULE_TEXT_CAP} characters."
-    if "\x00" in pattern or _SURROGATES.search(pattern):
+    if _RULE_CTRL_RE.search(pattern):
         return False, "Pattern contains unsupported characters."
+    err = _parse_regex_subset(pattern)
+    if err is not None:
+        return False, err
     try:
         re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
@@ -619,14 +818,14 @@ def validate_group_regex(pattern) -> tuple[bool, str | None]:
 
 
 def default_topic_groups() -> list[dict]:
-    """Default topic groups (docs/TOPIC-GROUPS.md §5): no pinned topics, default rules."""
+    """Default topic groups (docs/TOPIC-GROUPS.md §5/§8.9): empty name/color/icon, default rules."""
     out = []
     for entry in DEFAULT_TOPIC_GROUPS:
         out.append({
             "id": entry["id"],
             "name": "",
-            "color": entry["color"],
-            "icon": entry["icon"],
+            "color": "",
+            "icon": "",
             "topics": [],
             "rules": [{"field": "topic", "match": "contains", "text": w}
                       for w in entry["rules"]],
@@ -634,18 +833,23 @@ def default_topic_groups() -> list[dict]:
     return out
 
 
+def topic_groups_version_unknown(raw) -> bool:
+    """True when topic_groups carries a version value other than missing or 1 (§8.3)."""
+    if not isinstance(raw, dict) or "version" not in raw:
+        return False
+    ver = raw["version"]
+    return isinstance(ver, bool) or ver != 1
+
+
 def clean_topic_groups(raw) -> list[dict]:
-    """Validate and clean a config.json "topic_groups" value.
+    """Validate and clean a config.json "topic_groups" value (§8.3/8.4/8.5/8.8/8.9).
 
     None or an invalid top-level value returns default_topic_groups().
+    Unknown version still reads and cleans groups (writes are refused separately).
     An explicit empty groups list returns [].  Invalid entries are dropped.
     """
     if raw is None or not isinstance(raw, dict):
         return default_topic_groups()
-    if "version" in raw:
-        ver = raw["version"]
-        if isinstance(ver, bool) or ver != 1:
-            return default_topic_groups()
     raw_groups = raw.get("groups")
     if not isinstance(raw_groups, list):
         return default_topic_groups()
@@ -653,9 +857,7 @@ def clean_topic_groups(raw) -> list[dict]:
     cleaned = []
     seen_ids = set()
     seen_topics = set()
-    for entry in itertools.islice(raw_groups, MAX_TOPIC_GROUPS * 4):
-        if len(cleaned) >= MAX_TOPIC_GROUPS:
-            break
+    for entry in raw_groups[:MAX_TOPIC_GROUPS]:
         if not isinstance(entry, dict):
             continue
         gid = entry.get("id")
@@ -666,21 +868,21 @@ def clean_topic_groups(raw) -> list[dict]:
 
         name = clean_group_name(entry.get("name"))
         raw_color = entry.get("color")
-        if isinstance(raw_color, str) and GROUP_COLOR_RE.fullmatch(raw_color.strip()):
-            color = raw_color.strip().lower()
+        if isinstance(raw_color, str) and GROUP_COLOR_RE.fullmatch(raw_color):
+            color = raw_color.lower()
         else:
             color = ""
         raw_icon = entry.get("icon")
-        if isinstance(raw_icon, str) and raw_icon.strip() in GROUP_ICONS:
-            icon = raw_icon.strip()
+        if isinstance(raw_icon, str) and raw_icon in GROUP_ICONS:
+            icon = raw_icon
         else:
             icon = ""
 
         topics = []
         raw_topics = entry.get("topics")
         if isinstance(raw_topics, list):
-            for t in itertools.islice(raw_topics, MAX_GROUP_TOPICS * 4):
-                if len(topics) >= MAX_GROUP_TOPICS:
+            for t in raw_topics[:MAX_GROUP_TOPICS]:
+                if len(seen_topics) >= MAX_TOTAL_GROUP_TOPICS:
                     break
                 if not isinstance(t, str) or not sanitize_text(t, CAPS["topic"]):
                     continue
@@ -693,9 +895,7 @@ def clean_topic_groups(raw) -> list[dict]:
         rules = []
         raw_rules = entry.get("rules")
         if isinstance(raw_rules, list):
-            for rule in itertools.islice(raw_rules, MAX_GROUP_RULES * 4):
-                if len(rules) >= MAX_GROUP_RULES:
-                    break
+            for rule in raw_rules[:MAX_GROUP_RULES]:
                 if not isinstance(rule, dict):
                     continue
                 field = rule.get("field")
@@ -703,7 +903,7 @@ def clean_topic_groups(raw) -> list[dict]:
                 text = rule.get("text")
                 if field not in RULE_FIELDS or match not in RULE_MATCHES:
                     continue
-                if not isinstance(text, str) or not 1 <= len(text) <= GROUP_RULE_TEXT_CAP:
+                if not isinstance(text, str):
                     continue
                 if match == "regex":
                     ok, _err = validate_group_regex(text)
@@ -712,7 +912,7 @@ def clean_topic_groups(raw) -> list[dict]:
                     rules.append({"field": field, "match": "regex", "text": text})
                 else:
                     clean_text_val = _clean_rule_text(text)
-                    if not clean_text_val or len(clean_text_val) > GROUP_RULE_TEXT_CAP:
+                    if not 1 <= len(clean_text_val) <= GROUP_RULE_TEXT_CAP:
                         continue
                     if not _fold_text(clean_text_val):
                         continue
@@ -729,13 +929,81 @@ def clean_topic_groups(raw) -> list[dict]:
     return cleaned
 
 
+def _copy_groups(groups: list[dict]) -> list[dict]:
+    return [
+        {
+            "id": g["id"],
+            "name": g["name"],
+            "color": g["color"],
+            "icon": g["icon"],
+            "topics": list(g["topics"]),
+            "rules": [dict(r) for r in g["rules"]],
+        }
+        for g in groups
+    ]
+
+
+_MATCHER_CACHE_LOCK = threading.Lock()
+_MATCHER_CACHE: dict[str, "_GroupMatcher"] = {}
+_MATCHER_CACHE_MAX = 16
+_CONFIG_GROUPS_CACHE: tuple[str, bytes | None, list[dict], "_GroupMatcher"] | None = None
+
+
+def _matcher_for_groups(groups: list[dict]) -> "_GroupMatcher":
+    try:
+        key = json.dumps(groups, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return _GroupMatcher(groups)
+    with _MATCHER_CACHE_LOCK:
+        cached = _MATCHER_CACHE.get(key)
+        if cached is not None:
+            return cached
+    matcher = _GroupMatcher(groups)
+    with _MATCHER_CACHE_LOCK:
+        if len(_MATCHER_CACHE) >= _MATCHER_CACHE_MAX:
+            _MATCHER_CACHE.pop(next(iter(_MATCHER_CACHE)))
+        _MATCHER_CACHE[key] = matcher
+    return matcher
+
+
+def _cached_topic_groups_and_matcher(config=None) -> tuple[list[dict], "_GroupMatcher"]:
+    """Return (groups, compiled_matcher) cached per config content (§8.16)."""
+    global _CONFIG_GROUPS_CACHE
+    if config is not None:
+        if not isinstance(config, dict) or "topic_groups" not in config:
+            groups = default_topic_groups()
+        else:
+            groups = clean_topic_groups(config.get("topic_groups"))
+        return groups, _matcher_for_groups(groups)
+
+    path, raw_bytes = _read_config_bytes()
+    with _MATCHER_CACHE_LOCK:
+        if (_CONFIG_GROUPS_CACHE is not None
+                and _CONFIG_GROUPS_CACHE[0] == path
+                and _CONFIG_GROUPS_CACHE[1] == raw_bytes):
+            return _CONFIG_GROUPS_CACHE[2], _CONFIG_GROUPS_CACHE[3]
+
+    if raw_bytes in (None, b""):
+        groups = default_topic_groups()
+    else:
+        try:
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (ValueError, RecursionError, UnicodeDecodeError):
+            data = None
+        if not isinstance(data, dict) or "topic_groups" not in data:
+            groups = default_topic_groups()
+        else:
+            groups = clean_topic_groups(data.get("topic_groups"))
+    matcher = _matcher_for_groups(groups)
+    with _MATCHER_CACHE_LOCK:
+        _CONFIG_GROUPS_CACHE = (path, raw_bytes, groups, matcher)
+    return groups, matcher
+
+
 def topic_groups(config=None) -> list[dict]:
     """Effective cleaned topic groups from config.json (or defaults when absent/invalid)."""
-    if config is None:
-        config = _read_config()
-    if not isinstance(config, dict) or "topic_groups" not in config:
-        return default_topic_groups()
-    return clean_topic_groups(config.get("topic_groups"))
+    groups, _matcher = _cached_topic_groups_and_matcher(config)
+    return _copy_groups(groups)
 
 
 def group_display(group: dict | None, index: int = 0) -> dict:
@@ -790,18 +1058,22 @@ class _GroupMatcher:
                 field = rule.get("field")
                 match = rule.get("match")
                 text = rule.get("text")
-                if (field not in RULE_FIELDS or match not in RULE_MATCHES
-                        or not isinstance(text, str)
-                        or not 1 <= len(text) <= GROUP_RULE_TEXT_CAP):
+                if field not in RULE_FIELDS or match not in RULE_MATCHES or not isinstance(text, str):
                     continue
                 if match == "regex":
+                    ok, _err = validate_group_regex(text)
+                    if not ok:
+                        continue
                     try:
                         compiled = re.compile(text, re.IGNORECASE)
                     except re.error:
                         continue
                     self.rules.append((gid, field, "regex", compiled))
                 else:
-                    folded = _fold_text(text)
+                    cleaned = _clean_rule_text(text)
+                    if not 1 <= len(cleaned) <= GROUP_RULE_TEXT_CAP:
+                        continue
+                    folded = _fold_text(cleaned)
                     if folded:
                         self.rules.append((gid, field, match, folded))
 
@@ -827,19 +1099,13 @@ class _GroupMatcher:
             if field == "topic":
                 subject = tkey
             elif field == "title":
-                if match == "regex":
-                    subject = str(raw_title or "")
-                else:
-                    if folded_title is None:
-                        folded_title = _fold_text(raw_title)
-                    subject = folded_title
+                if folded_title is None:
+                    folded_title = _fold_text(raw_title)
+                subject = folded_title
             else:
-                if match == "regex":
-                    subject = str(raw_agent or "")
-                else:
-                    if folded_agent is None:
-                        folded_agent = _fold_text(raw_agent)
-                    subject = folded_agent
+                if folded_agent is None:
+                    folded_agent = _fold_text(raw_agent)
+                subject = folded_agent
 
             if match == "contains":
                 if target in subject:
@@ -848,7 +1114,7 @@ class _GroupMatcher:
                 if subject == target:
                     return gid
             elif match == "regex":
-                if target.search(subject):
+                if target.search(subject[:GROUP_REGEX_SUBJECT_CAP]):
                     return gid
         return UNCATEGORISED_ID
 
@@ -856,8 +1122,10 @@ class _GroupMatcher:
 def group_of(item, groups=None) -> str:
     """Assign a work item {topic, title, agent} to a group id (pinned > rules > uncategorised)."""
     if groups is None:
-        groups = topic_groups()
-    return _GroupMatcher(groups).group_of(item)
+        _groups, matcher = _cached_topic_groups_and_matcher()
+    else:
+        matcher = _matcher_for_groups(groups)
+    return matcher.group_of(item)
 
 
 def muted_topics(config=None) -> list:
@@ -1638,7 +1906,7 @@ class Store:
     def get(self, work_id) -> dict | None:
         if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
             return None
-        matcher = _GroupMatcher(topic_groups())
+        _groups, matcher = _cached_topic_groups_and_matcher()
         with self._lock:
             now = self._now()
             row = self._row(self._conn, work_id)
@@ -1675,10 +1943,14 @@ class Store:
 
     @staticmethod
     def _clean_group_filter(group) -> str | None:
-        if not isinstance(group, str):
+        if not isinstance(group, str) or not group:
             return None
-        cleaned = group.strip().lower()
-        return cleaned if cleaned else None
+        return group
+
+    def known_group_ids(self) -> set[str]:
+        """Set of valid group ids (current topic groups plus 'uncategorised')."""
+        groups_cfg, _matcher = _cached_topic_groups_and_matcher()
+        return {g["id"] for g in groups_cfg} | {UNCATEGORISED_ID}
 
     @_guard
     def list(self, *, days=7, topic=None, agent=None, group=None, status="all", query=None,
@@ -1690,7 +1962,7 @@ class Store:
             raise StoreError('status must be "active", "paused", "done" or "all".')
         limit = _clamp_int(limit, 1, MAX_LIMIT, 20)
         clean_group = self._clean_group_filter(group)
-        matcher = _GroupMatcher(topic_groups())
+        _groups, matcher = _cached_topic_groups_and_matcher()
         now = self._now()
         _days, _cutoff, where, params = self._window(days, topic, agent, now)
         if status_map[key]:
@@ -1725,9 +1997,38 @@ class Store:
         return matched
 
     @_guard
+    def export_works(self, *, days=30, topic=None, agent=None, group=None,
+                     limit=EXPORT_LIMIT) -> list:
+        """All works matching the filters in oldest-first order (started_at, id ASC),
+        capped at EXPORT_LIMIT (50,000), for CSV export (§8.12)."""
+        limit = _clamp_int(limit, 1, EXPORT_LIMIT, EXPORT_LIMIT)
+        clean_group = self._clean_group_filter(group)
+        _groups, matcher = _cached_topic_groups_and_matcher()
+        now = self._now()
+        _days, _cutoff, where, params = self._window(days, topic, agent, now, allow_all=True)
+        if clean_group is None:
+            params["limit"] = limit
+            sql = ("SELECT * FROM works WHERE " + " AND ".join(where)
+                   + " ORDER BY started_at ASC, id ASC LIMIT :limit")
+            rows = self._read(sql, params)
+            return [self._work_dict(r, now, matcher) for r in rows]
+
+        sql = ("SELECT * FROM works WHERE " + " AND ".join(where)
+               + " ORDER BY started_at ASC, id ASC")
+        matched = []
+        with self._lock:
+            cursor = self._conn.execute(sql, params)
+            for row in cursor:
+                if matcher.group_of(row) == clean_group:
+                    matched.append(self._work_dict(row, now, matcher))
+                    if len(matched) >= limit:
+                        break
+        return matched
+
+    @_guard
     def active(self) -> list:
         now = self._now()
-        matcher = _GroupMatcher(topic_groups())
+        _groups, matcher = _cached_topic_groups_and_matcher()
         rows = self._read("SELECT * FROM works WHERE status IN ('active','paused') "
                           "ORDER BY started_at DESC LIMIT ?", (ACTIVE_LIMIT,))
         return [self._work_dict(r, now, matcher) for r in rows]
@@ -1739,8 +2040,7 @@ class Store:
         if group_by not in GROUP_BY:
             raise StoreError('group_by must be "day", "topic", "agent" or "group".')
         clean_group = self._clean_group_filter(group)
-        groups_cfg = topic_groups()
-        matcher = _GroupMatcher(groups_cfg)
+        groups_cfg, matcher = _cached_topic_groups_and_matcher()
         group_meta = {g["id"]: group_display(g, idx) for idx, g in enumerate(groups_cfg)}
         group_meta[UNCATEGORISED_ID] = group_display({"id": UNCATEGORISED_ID})
         group_order = {g["id"]: idx for idx, g in enumerate(groups_cfg)}
@@ -1786,9 +2086,8 @@ class Store:
         totals_acc = empty_acc()
         billing_map = {}
         buckets = {}
-        # Extra state for topic (latest spelling + dominant group) and group (top topics).
+        # Extra state for topic (latest spelling + latest work's group per §8.11) and group (top topics).
         topic_latest = {}
-        topic_group_secs = {}
         group_topics = {}
         items_out = []
         matched_count = 0
@@ -1823,9 +2122,7 @@ class Store:
                 add_acc(buckets.setdefault(tkey, empty_acc()), secs, itok, otok, cost)
                 prev_rec = topic_latest.get(tkey)
                 if prev_rec is None or recency > prev_rec[0]:
-                    topic_latest[tkey] = (recency, raw_topic)
-                gsecs = topic_group_secs.setdefault(tkey, {})
-                gsecs[gid] = gsecs.get(gid, 0) + secs
+                    topic_latest[tkey] = (recency, raw_topic, gid)
             else:  # group
                 add_acc(buckets.setdefault(gid, empty_acc()), secs, itok, otok, cost)
                 tmap = group_topics.setdefault(gid, {})
@@ -1864,26 +2161,21 @@ class Store:
         elif group_by == "topic":
             rows_topic = []
             for tkey, acc in buckets.items():
-                disp = topic_latest[tkey][1]
-                gsecs = topic_group_secs.get(tkey) or {}
-                if gsecs:
-                    dom_gid = sorted(gsecs.items(), key=lambda kv: (-kv[1], group_order.get(kv[0], 999)))[0][0]
-                else:
-                    dom_gid = matcher.group_of({"topic": disp, "title": "", "agent": ""})
-                ginfo = group_meta.get(dom_gid, group_meta[UNCATEGORISED_ID])
+                _rec, disp, latest_gid = topic_latest[tkey]
+                ginfo = group_meta.get(latest_gid, group_meta[UNCATEGORISED_ID])
                 rows_topic.append({
                     "key": disp,
                     "topic_key": tkey,
-                    "group": dom_gid,
+                    "group": latest_gid,
                     "color": ginfo["color"],
                     **acc_numbers(acc),
                 })
             rows_topic.sort(key=lambda item: (-item["active_seconds"], item["key"]))
             groups_out = rows_topic[:REPORT_GROUPS]
-        else:  # group
+        else:  # group (§8.11)
             ordered = sorted(
                 buckets.items(),
-                key=lambda kv: (-kv[1]["secs"], -kv[1]["works"], group_order.get(kv[0], 999)),
+                key=lambda kv: (-kv[1]["secs"], group_order.get(kv[0], 999)),
             )[:REPORT_GROUPS]
             groups_out = []
             for gid, acc in ordered:
@@ -1900,11 +2192,11 @@ class Store:
                 tmap = group_topics.get(gid) or {}
                 top_topics = sorted(
                     tmap.items(),
-                    key=lambda kv: (-kv[1]["secs"], -kv[1]["works"], kv[1]["topic"].casefold()),
+                    key=lambda kv: (-kv[1]["secs"], kv[0]),
                 )[:10]
                 groups_out.append({
                     "id": gid,
-                    "key": meta["name"],
+                    "key": gid,
                     "name": meta["name"],
                     "color": meta["color"],
                     "icon": meta["icon"],
@@ -1919,10 +2211,10 @@ class Store:
                     "topics": [
                         {
                             "topic": info["topic"],
-                            "key": tkey,
+                            "topic_key": tkey,
                             "works": info["works"],
                             "seconds": info["secs"],
-                            "cost": money(info["cost"]),
+                            "cost_usd": money(info["cost"]),
                         }
                         for tkey, info in top_topics
                     ],
@@ -1956,6 +2248,340 @@ class Store:
             "by_billing": by_billing,
             "items": items_out,
             "items_truncated": matched_count > REPORT_ITEMS,
+        }
+
+    @_guard
+    def stats_data(self, *, period: str = "7d", group: str | None = None) -> dict:
+        """Compute all stats series (totals, by_agent, by_topic, by_group, by_billing,
+        daily, group_weekly, group_agent, group_trend) in a single SQL query and one pass (§8.16)."""
+        if period == "7d":
+            days, daily_days, fetch_days = 7, 7, 14
+        elif period == "30d":
+            days, daily_days, fetch_days = 30, 30, 60
+        elif period == "all":
+            days, daily_days, fetch_days = None, 30, None
+        else:
+            raise StoreError('period must be "7d", "30d", or "all".')
+
+        clean_group = self._clean_group_filter(group)
+        groups_cfg, matcher = _cached_topic_groups_and_matcher()
+        group_meta = {g["id"]: group_display(g, idx) for idx, g in enumerate(groups_cfg)}
+        group_meta[UNCATEGORISED_ID] = group_display({"id": UNCATEGORISED_ID})
+        group_order = {g["id"]: idx for idx, g in enumerate(groups_cfg)}
+        group_order[UNCATEGORISED_ID] = len(groups_cfg)
+
+        now = self._now()
+        cutoff_iso = _iso(now - days * 86400) if days is not None else None
+        prev_cutoff_iso = _iso(now - days * 2 * 86400) if days is not None else None
+        daily_cutoff_iso = _iso(now - daily_days * 86400)
+        today_date = _dt.datetime.fromtimestamp(int(now), tz=_dt.timezone.utc).astimezone().date()
+        calendar_days = [
+            (today_date - _dt.timedelta(days=off)).isoformat()
+            for off in range(daily_days - 1, -1, -1)
+        ]
+        day_set = set(calendar_days)
+
+        _fdays, _fcutoff, where, params = self._window(fetch_days, None, None, now, allow_all=True)
+        live = ("(CASE WHEN status = 'active' THEN active_seconds + MAX(0, :now - "
+                "COALESCE(CAST(strftime('%s', updated_at) AS INTEGER), :now)) "
+                "ELSE active_seconds END)")
+        cond = " AND ".join(where)
+        sql = (
+            f"SELECT id, title, topic, agent, status, started_at, updated_at, ended_at, "
+            f"active_seconds, input_tokens, output_tokens, cost_usd, billing, billing_plan, "
+            f"{live} AS live_secs, "
+            f"COALESCE(date(started_at, 'localtime'), '?') AS local_day, "
+            f"rowid AS _rowid FROM works WHERE {cond} "
+            f"ORDER BY started_at DESC, id DESC"
+        )
+        rows = self._read(sql, params)
+
+        def money(value):
+            return None if value is None else round(float(value), 6)
+
+        def share_of(secs: int, works_n: int, total_s: int, total_w: int) -> float:
+            if total_s > 0:
+                raw = secs / total_s
+            elif total_w > 0:
+                raw = works_n / total_w
+            else:
+                raw = 0.0
+            return round(max(0.0, min(1.0, raw)), 4)
+
+        def empty_acc():
+            return {"works": 0, "secs": 0, "itok": None, "otok": None, "cost": None}
+
+        def add_acc(acc, secs, itok, otok, cost):
+            acc["works"] += 1
+            acc["secs"] += secs
+            if itok is not None:
+                acc["itok"] = (acc["itok"] or 0) + int(itok)
+            if otok is not None:
+                acc["otok"] = (acc["otok"] or 0) + int(otok)
+            if cost is not None:
+                acc["cost"] = (acc["cost"] or 0.0) + float(cost)
+
+        totals_acc = empty_acc()
+        agent_buckets: dict[str, dict] = {}
+        topic_buckets: dict[str, dict] = {}
+        topic_latest: dict[str, tuple] = {}
+        group_buckets: dict[str, dict] = {}
+        group_topics: dict[str, dict] = {}
+        billing_map: dict[tuple, dict] = {}
+        day_totals: dict[str, int] = {d: 0 for d in calendar_days}
+        per_day_agent: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
+        per_day_group: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
+        per_week: dict[str, dict[str, int]] = {}
+        ga_cells: dict[tuple[str, str], dict] = {}
+        prev_group_secs: dict[str, int] = {}
+
+        for r in rows:
+            gid = matcher.group_of(r)
+            if clean_group is not None and gid != clean_group:
+                continue
+            secs = max(0, int(r["live_secs"] or 0))
+            is_open = r["status"] in ("active", "paused")
+            ref_iso = r["ended_at"] or r["updated_at"] or ""
+            in_current = (cutoff_iso is None) or is_open or (ref_iso >= cutoff_iso)
+            in_prev = (cutoff_iso is not None) and (not is_open) and (prev_cutoff_iso <= ref_iso < cutoff_iso)
+            in_daily = is_open or (ref_iso >= daily_cutoff_iso)
+
+            agent_name = r["agent"] if r["agent"] else "unknown"
+            local_day = r["local_day"] or "?"
+
+            if in_daily and local_day in day_set:
+                day_totals[local_day] += secs
+                if secs > 0:
+                    da = per_day_agent[local_day]
+                    da[agent_name] = da.get(agent_name, 0) + secs
+                    dg = per_day_group[local_day]
+                    dg[gid] = dg.get(gid, 0) + secs
+
+            if in_prev:
+                prev_group_secs[gid] = prev_group_secs.get(gid, 0) + secs
+
+            if not in_current:
+                continue
+
+            itok = r["input_tokens"]
+            otok = r["output_tokens"]
+            cost = r["cost_usd"]
+            add_acc(totals_acc, secs, itok, otok, cost)
+            add_acc(agent_buckets.setdefault(agent_name, empty_acc()), secs, itok, otok, cost)
+
+            b_key = r["billing"] if r["billing"] is not None else "unset"
+            b_plan = (r["billing_plan"] or None) if b_key == "subscription" else None
+            add_acc(billing_map.setdefault((b_key, b_plan), empty_acc()), secs, itok, otok, cost)
+
+            raw_topic = sanitize_text(r["topic"], CAPS["topic"]) or DEFAULT_TOPIC
+            tkey = topic_key(r["topic"])
+            recency = (r["started_at"] or "", int(r["_rowid"] or 0))
+
+            add_acc(topic_buckets.setdefault(tkey, empty_acc()), secs, itok, otok, cost)
+            prev_rec = topic_latest.get(tkey)
+            if prev_rec is None or recency > prev_rec[0]:
+                topic_latest[tkey] = (recency, raw_topic, gid)
+
+            add_acc(group_buckets.setdefault(gid, empty_acc()), secs, itok, otok, cost)
+            tmap = group_topics.setdefault(gid, {})
+            tentry = tmap.get(tkey)
+            if tentry is None:
+                tentry = {"recency": recency, "topic": raw_topic, "works": 0, "secs": 0, "cost": None}
+                tmap[tkey] = tentry
+            elif recency > tentry["recency"]:
+                tentry["recency"] = recency
+                tentry["topic"] = raw_topic
+            tentry["works"] += 1
+            tentry["secs"] += secs
+            if cost is not None:
+                tentry["cost"] = (tentry["cost"] or 0.0) + float(cost)
+
+            if len(local_day) == 10:
+                try:
+                    iso = _dt.date.fromisoformat(local_day).isocalendar()
+                    week = f"{iso.year}-W{iso.week:02d}"
+                    wb = per_week.setdefault(week, {})
+                    wb[gid] = wb.get(gid, 0) + secs
+                except ValueError:
+                    pass
+
+            cell = ga_cells.setdefault((gid, agent_name), {"works": 0, "seconds": 0, "cost": None})
+            cell["works"] += 1
+            cell["seconds"] += secs
+            if cost is not None:
+                cell["cost"] = round((cell["cost"] or 0.0) + float(cost), 6)
+
+        total_secs = totals_acc["secs"]
+        total_works = totals_acc["works"]
+        totals = {
+            "works": total_works,
+            "active_seconds": total_secs,
+            "input_tokens": totals_acc["itok"],
+            "output_tokens": totals_acc["otok"],
+            "cost_usd": money(totals_acc["cost"]),
+        }
+
+        by_agent = [
+            {
+                "key": k,
+                "works": acc["works"],
+                "active_seconds": acc["secs"],
+                "share": share_of(acc["secs"], acc["works"], total_secs, total_works),
+            }
+            for k, acc in sorted(agent_buckets.items(), key=lambda kv: (-kv[1]["secs"], kv[0]))[:REPORT_GROUPS]
+        ]
+
+        rows_topic = []
+        for tkey, acc in topic_buckets.items():
+            _rec, disp, latest_gid = topic_latest[tkey]
+            ginfo = group_meta.get(latest_gid, group_meta[UNCATEGORISED_ID])
+            rows_topic.append({
+                "key": disp,
+                "topic_key": tkey,
+                "group": latest_gid,
+                "color": ginfo["color"],
+                "works": acc["works"],
+                "active_seconds": acc["secs"],
+                "share": share_of(acc["secs"], acc["works"], total_secs, total_works),
+            })
+        rows_topic.sort(key=lambda item: (-item["active_seconds"], item["key"]))
+        by_topic = rows_topic[:REPORT_GROUPS]
+
+        by_group = []
+        for gid, acc in sorted(group_buckets.items(),
+                               key=lambda kv: (-kv[1]["secs"], group_order.get(kv[0], 999)))[:REPORT_GROUPS]:
+            meta = group_meta.get(gid, group_display({"id": gid}))
+            secs = acc["secs"]
+            works_n = acc["works"]
+            tmap = group_topics.get(gid) or {}
+            top_topics = sorted(tmap.items(), key=lambda kv: (-kv[1]["secs"], kv[0]))[:10]
+            by_group.append({
+                "id": gid,
+                "key": gid,
+                "name": meta["name"],
+                "color": meta["color"],
+                "icon": meta["icon"],
+                "works": works_n,
+                "seconds": secs,
+                "active_seconds": secs,
+                "tokens": (acc["itok"] or 0) + (acc["otok"] or 0),
+                "cost_usd": money(acc["cost"]),
+                "share": share_of(secs, works_n, total_secs, total_works),
+                "topics": [
+                    {
+                        "topic": info["topic"],
+                        "topic_key": tkey,
+                        "works": info["works"],
+                        "seconds": info["secs"],
+                        "cost_usd": money(info["cost"]),
+                    }
+                    for tkey, info in top_topics
+                ],
+            })
+
+        by_billing = [
+            {
+                "key": str(b_key)[:20],
+                "plan": str(b_plan)[:80] if (b_key == "subscription" and b_plan) else None,
+                "works": acc["works"],
+                "active_seconds": acc["secs"],
+                "cost_usd": money(acc["cost"]),
+            }
+            for (b_key, b_plan), acc in sorted(
+                billing_map.items(),
+                key=lambda kv: (-kv[1]["secs"], kv[0][0], "" if kv[0][1] is None else kv[0][1]),
+            )[:20]
+        ]
+
+        daily = [
+            {
+                "day": d,
+                "active_seconds": int(day_totals[d]),
+                "by_agent": {
+                    k: int(v)
+                    for k, v in sorted(per_day_agent[d].items(), key=lambda kv: (-kv[1], kv[0]))
+                    if v > 0
+                },
+                "by_group": {
+                    k: int(v)
+                    for k, v in sorted(per_day_group[d].items(), key=lambda kv: (-kv[1], kv[0]))
+                    if v > 0
+                },
+            }
+            for d in calendar_days
+        ]
+
+        group_weekly = []
+        for week in sorted(per_week.keys()):
+            gmap = {
+                k: int(v)
+                for k, v in sorted(per_week[week].items(), key=lambda kv: (-kv[1], kv[0]))
+                if v > 0
+            }
+            total_w = sum(gmap.values())
+            if total_w > 0 or gmap:
+                group_weekly.append({
+                    "week": week,
+                    "active_seconds": int(total_w),
+                    "by_group": gmap,
+                })
+
+        group_totals = {gid: acc["secs"] for gid, acc in group_buckets.items()}
+        group_agent = []
+        for (gid, agent_name), cell in sorted(
+            ga_cells.items(),
+            key=lambda kv: (
+                -group_totals.get(kv[0][0], 0),
+                group_order.get(kv[0][0], 999),
+                -kv[1]["seconds"],
+                kv[0][1],
+            ),
+        ):
+            meta = group_meta.get(gid, group_display({"id": gid}))
+            group_agent.append({
+                "group": gid,
+                "group_name": meta["name"],
+                "color": meta["color"],
+                "agent": agent_name,
+                "works": cell["works"],
+                "seconds": cell["seconds"],
+                "cost_usd": cell["cost"],
+            })
+
+        group_trend = []
+        if days is not None:
+            for gid in set(group_totals) | set(prev_group_secs):
+                curr = group_totals.get(gid, 0)
+                prev = prev_group_secs.get(gid, 0)
+                if curr == 0 and prev == 0:
+                    continue
+                meta = group_meta.get(gid, group_display({"id": gid}))
+                group_trend.append({
+                    "id": gid,
+                    "name": meta["name"],
+                    "color": meta["color"],
+                    "icon": meta["icon"],
+                    "current_seconds": curr,
+                    "previous_seconds": prev,
+                    "delta_seconds": curr - prev,
+                })
+            group_trend.sort(
+                key=lambda r: (-max(r["current_seconds"], r["previous_seconds"]),
+                               -abs(r["delta_seconds"]), r["id"])
+            )
+
+        return {
+            "period": period,
+            "group": clean_group,
+            "totals": totals,
+            "by_agent": by_agent,
+            "by_topic": by_topic,
+            "by_group": by_group,
+            "by_billing": by_billing,
+            "daily": daily,
+            "group_weekly": group_weekly,
+            "group_agent": group_agent,
+            "group_trend": group_trend,
         }
 
     def report_markdown(self, report: dict, language: str = "en") -> str:
@@ -2203,37 +2829,36 @@ class Store:
         return deleted
 
 
-def _read_config() -> dict | None:
-    """config.json: bounded read, O_NOFOLLOW, own regular file.
+def _read_config_bytes() -> tuple[str, bytes | None]:
+    """Read config.json raw bytes safely (O_NOFOLLOW, own regular file, <= 64 KiB).
 
-    {} when it does not exist; None when it exists but cannot be trusted or used
-    (symlink, foreign owner, group/other-writable, not a regular file, unreadable,
-    too big, broken JSON, not an object) or its folder is not a plain folder of
-    ours that only we can change."""
+    Returns (path, b"") when absent, (path, None) when unsafe/unusable, or
+    (path, raw_bytes) when readable.
+    """
     path = config_path()
     try:  # the folder too: one that others can change could swap the file
         folder = os.lstat(os.path.dirname(path))
     except FileNotFoundError:
-        return {}
+        return path, b""
     except OSError:
-        return None
+        return path, None
     if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != _euid()
             or folder.st_mode & 0o022):
-        return None
+        return path, None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:
-        return {}
+        return path, b""
     except OSError:
-        return None
+        return path, None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != _euid():
-            return None
+            return path, None
         if st.st_mode & 0o022:  # another account could have set retention_days
-            return None
+            return path, None
         if st.st_size > CONFIG_MAX_BYTES:
-            return None
+            return path, None
         chunks, size = [], 0
         while size <= CONFIG_MAX_BYTES:
             chunk = os.read(fd, CONFIG_MAX_BYTES + 1 - size)
@@ -2242,13 +2867,31 @@ def _read_config() -> dict | None:
             chunks.append(chunk)
             size += len(chunk)
         if size > CONFIG_MAX_BYTES:
-            return None
-        data = json.loads(b"".join(chunks).decode("utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError, RecursionError):
-        return None
+            return path, None
+        return path, b"".join(chunks)
+    except OSError:
+        return path, None
     finally:
         os.close(fd)
+
+
+def _read_config() -> dict | None:
+    """config.json: bounded read, O_NOFOLLOW, own regular file.
+
+    {} when it does not exist; None when it exists but cannot be trusted or used
+    (symlink, foreign owner, group/other-writable, not a regular file, unreadable,
+    too big, broken JSON, not an object) or its folder is not a plain folder of
+    ours that only we can change."""
+    _path, raw = _read_config_bytes()
+    if raw is None:
+        return None
+    if raw == b"":
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return None
 
 
 def open_store(data_dir: str | None = None, *, clock=None, proc_root: str = "/proc") -> Store:

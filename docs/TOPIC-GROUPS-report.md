@@ -85,3 +85,62 @@ node tests/test_model.js
    - Existing `I18n.js` returns `key` directly without calling `format(key, args)` when `key` is not yet in `STRINGS`. Rather than editing `I18n.js` or the i18n repo, `MonitorView.qml` wraps `I18n.tr()` in `tx(text, args)` so `{0}` placeholders still render cleanly in English until the catalog is updated.
 8. **Step 6 (AI suggestions):**
    - Intentionally omitted per instructions.
+
+---
+
+## Round 2
+
+Verified all 7 review findings and implemented every §8 Round 2 decision on the Python/QML side.
+
+### Findings Verified & Fixed
+
+1. **HIGH — CSV export row cap & order (§8.12):**
+   - Verified: `reports.export(..., fmt="csv")` previously used `store.list(..., limit=100)` (newest first).
+   - Fixed: added `Store.export_works(..., limit=EXPORT_LIMIT)` (`EXPORT_LIMIT = 50_000`) ordering `started_at ASC, id ASC` (oldest first), and switched `reports.export(..., fmt="csv")` to it.
+2. **HIGH — Shared regex subset & folded regex subject (§8.5, §8.6, §8.7):**
+   - Verified: `store.validate_group_regex` and `Model.validateRegex` accepted engine-specific syntax; `title`/`agent` regexes matched raw text.
+   - Fixed: implemented the identical recursive-descent §8.6 regex subset parser in both `scripts/store.py` (`validate_group_regex`) and `Model.js` (`validateRegex`), verified against all 26 `docs/topic_groups_cases.json["regex_syntax"]` cases plus 85 cross-checked edge patterns (0 mismatches). Regex rules are stored exact (no trim; control chars/empty/>80 refused); `_GroupMatcher` matches regexes against the folded subject (`topic_key` for `topic`, casefolded + space-folded text for `title`/`agent`) cut to 200 characters.
+3. **MEDIUM — Locked config writes, 64 KiB cap, 1000 total pinned topics (§8.1, §8.2):**
+   - Verified: `monitor.write_config()` had no `flock`, no encoded-size cap, and no 1000-topic total cap.
+   - Fixed: `write_config()` now takes an exclusive `fcntl.flock` on `~/.config/ai-monitor/config.json.lock` (`O_NOFOLLOW | O_CREAT | O_RDWR | O_CLOEXEC | O_NONBLOCK`, 0600, regular file owned by current euid, no group/other write bits) around check → read → change → size check → atomic replace. Writes whose UTF-8 JSON exceeds 64 KiB (`CONFIG_MAX_BYTES`) are refused with `"Too many topic groups, topics or rules."` without touching `config.json`. Added `MAX_TOTAL_GROUP_TOPICS = 1000` enforced on both read (`store.clean_topic_groups`) and write (`monitor.write_topic_groups`, `monitor.pin_topic_to_group`).
+4. **MEDIUM — Unknown `topic_groups.version` handling (§8.3):**
+   - Verified: `clean_topic_groups()` returned defaults when `version != 1`, causing the next write to overwrite newer-version groups.
+   - Fixed: missing or JSON `1`/`1.0` (`bool` excluded) is normal; any other `version` still reads and cleans `groups` in `clean_topic_groups()`, while all `topic_groups` mutations in `scripts/monitor.py` check `store.topic_groups_version_unknown()` under the config lock and refuse changes (`"made by a newer version"`) except Reset (`topic_groups_reset` / `write_topic_groups(None)`). Other `config.json` keys can still be written without disturbing unknown-version `topic_groups`.
+5. **MEDIUM — Matcher cache & one-pass stats (§8.16):**
+   - Verified: `topic_groups()` re-read `config.json` and rebuilt `_GroupMatcher` per call, and `reports.stats()` called `store.report()` 5–70+ times.
+   - Fixed: added content-keyed caching (`_read_config_bytes`, `_cached_topic_groups_and_matcher`, `_matcher_for_groups`) in `scripts/store.py` so the compiled matcher is built once per config content. Added `Store.stats_data()` computing `totals`, `by_agent`, `by_topic`, `by_group`, `by_billing`, `daily`, `group_weekly`, `group_agent`, and `group_trend` in a single lightweight SQL query and one Python pass; `reports.stats()` delegates to it.
+6. **MEDIUM — CSV cell formatting (§8.12):**
+   - Verified: `cost_usd` used `str(float)` (`1e-05`, `2.0`), `_CONTROL_INLINE` flattened newlines, `outcome` fell back to `status` on open works.
+   - Fixed: added `_format_cost_decimal()` (plain decimal, no exponent, trailing zeros removed, at most 6 decimals, empty when `None`), preserved `\n` inside RFC 4180 quoted cells (`_CONTROL_MULTI`), left `outcome` empty for open works (`work.get("outcome")`), and wrote the shown (translated) group name (`group_names` passed from `MonitorView.qml` when exporting from the UI, falling back to `group_display(...)["name"]`).
+7. **LOW — MCP `group`, Settings Esc, Sort now all-time, `Model.signature`, rule editor (§8.13, §8.14, §8.15):**
+   - `scripts/mcp_server.py`: changed `group` schema `maxLength` from 40 to 32 on `work_list` and `work_report`; stopped lowercasing `group` (also in `Store._clean_group_filter`); empty string `""` applies no filter (`None`); unknown group id (including wrong case like `"CODING"`) returns a tool error (`isError: True`).
+   - `MonitorView.qml`: `goBack()` in Settings now cancels pending confirmations (`confirmResetGroups`, `confirmDeleteGroupId`, `confirmClear`, `confirmReadHistory`, `topicConfirmKey`) and open editors (`addingGroup`, rule editor, `editingGroupId`) before closing Settings; `deleteRule()` and `handleResult` for `topic_group_rule_delete` close the rule editor so edit-then-delete cannot leave a stale editor; `onSnapshotChanged` invalidates cached `statsData` when inactive; updated Help text (`docs/TOPIC-GROUPS-strings.txt`) and `README.md` to state that both Markdown and CSV follow the active view filters.
+   - `scripts/monitor.py`: `_uncategorised_topics()` always queries all time (`days=None`) across `history`, `topic_groups`, and mutations.
+   - `Model.js`: `signature()` hashes the entire `[snapshot.topic_groups, snapshot.topic_groups_custom === true]` JSON so any content edit (rule text/match/field, pinned topic, order, custom flag) triggers a view regroup/refresh.
+
+### Differential Alignments Implemented (§8.4, §8.5, §8.8, §8.9, §8.11)
+
+- **§8.4:** `clean_topic_groups()` slices the first 32 raw `groups`, first 20 raw `rules`, and first 500 raw `topics` (invalid entries count toward the raw slice; remaining entries are ignored).
+- **§8.5:** non-regex rule texts convert control characters to spaces, fold spaces and trim, and validate length `1..80` after cleaning; regex rule texts are stored exact without trimming and refused if empty, >80, or containing control characters.
+- **§8.8:** `clean_group_name()` uses `sanitize_text(value, 40)` (control chars, secret redaction, `"…"` suffix when cut at 40).
+- **§8.9:** colour and icon validation in `store.py` and `monitor.py` require exact values without trimming; `default_topic_groups()` emits `""` for `color` and `icon` so first writes persist `""` on untouched default groups.
+- **§8.11:** `Store.report(group_by="group")` and `Store.stats_data()` set `key` = group id, `tokens` = `0` when none, sort group rows by `seconds` desc then group position, emit top topics as `{topic, topic_key, works, seconds, cost_usd}` sorted by `seconds` desc then `topic_key` asc (`MonitorView.qml` updated to read `cost_usd`), and set each `group_by="topic"` row's `group` (and `color`) to the group of the topic's latest work.
+
+### Skipped Findings
+
+- None — all 7 review findings held on code inspection and were fixed.
+
+### Test Results (Round 2)
+
+```sh
+umask 0022
+python3 -m unittest tests.test_store tests.test_mcp_server tests.test_connect tests.test_reports tests.test_monitor
+python3 -m unittest discover -s tests -p "test_*.py"
+node tests/test_model.js
+/usr/lib/qt6/bin/qmllint MonitorView.qml BarWidget.qml
+```
+
+- Python unit tests: **304 tests, OK** (10 new Round 2 test methods covering all 7 findings, `regex_syntax` fixture, §8 cleaning/limits/version/sorting/caching, >100-row CSV oldest-first & cell formatting, single-query one-pass stats, flock/size/1000-topic caps, unknown version read/refuse/reset, all-time Sort now, and MCP `group` validation).
+- JavaScript unit tests (`tests/test_model.js`): **all checks passed** (including all 26 `regex_syntax` fixture cases and full `Model.signature` content-change checks).
+- QML static check (`qmllint`): **0 errors** (exit code 0; only expected shell-provided `qs.Commons`/`qs.Ui` import warnings).
+- Strings catalog: all 66 strings in `docs/TOPIC-GROUPS-strings.txt` verified against `MonitorView.qml` (0 missing).

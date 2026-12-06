@@ -174,10 +174,34 @@ assert.strictEqual(M.topicKey("Tax & Finance"), "tax finance")
 assert.strictEqual(M.GROUP_ICONS.length, 16)
 assert.ok(M.groupIconGlyph("code").length > 0)
 assert.strictEqual(M.groupIconGlyph("unknown-icon"), M.groupIconGlyph("folder"))
-assert.strictEqual(M.validateRegex("^(gimp|krita)\\b"), "")
-assert.notStrictEqual(M.validateRegex("("), "")
-assert.notStrictEqual(M.validateRegex(""), "")
+
+// Shared regex subset fixture (docs/topic_groups_cases.json regex_syntax, §8.6).
+const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "docs", "topic_groups_cases.json"), "utf8"))
+assert.ok(Array.isArray(fixture.regex_syntax) && fixture.regex_syntax.length >= 20)
+for (const entry of fixture.regex_syntax) {
+  const err = M.validateRegex(entry.pattern)
+  assert.strictEqual(err === "", entry.ok, `regex_syntax ${JSON.stringify(entry.pattern)} expected ok=${entry.ok}, got err=${JSON.stringify(err)}`)
+}
 assert.notStrictEqual(M.validateRegex("a".repeat(81)), "")
+
+// Signature changes on any topic_groups content change (rule text/match/field, pinned topic, custom flag).
+const sgBase = {
+  today: { day: "2026-12-06", live: [], done: [] },
+  stats7: { totals: { works: 1 } },
+  topic_groups_custom: true,
+  topic_groups: [{ id: "coding", name: "Vibe coding", color: "#4dd6c8", icon: "code",
+    topics: [{ id: "61", key: "alpha" }], rules: [{ field: "topic", match: "contains", text: "foo" }] }],
+}
+const sgSame = JSON.parse(JSON.stringify(sgBase))
+assert.strictEqual(M.signature(sgBase), M.signature(sgSame))
+const sgRuleText = JSON.parse(JSON.stringify(sgBase)); sgRuleText.topic_groups[0].rules[0].text = "bar"
+assert.notStrictEqual(M.signature(sgBase), M.signature(sgRuleText))
+const sgRuleMatch = JSON.parse(JSON.stringify(sgBase)); sgRuleMatch.topic_groups[0].rules[0].match = "is"
+assert.notStrictEqual(M.signature(sgBase), M.signature(sgRuleMatch))
+const sgPinSwap = JSON.parse(JSON.stringify(sgBase)); sgPinSwap.topic_groups[0].topics[0] = { id: "62", key: "beta" }
+assert.notStrictEqual(M.signature(sgBase), M.signature(sgPinSwap))
+const sgCustom = JSON.parse(JSON.stringify(sgBase)); sgCustom.topic_groups_custom = false
+assert.notStrictEqual(M.signature(sgBase), M.signature(sgCustom))
 
 const gbars = M.dailyBars([
   { day: "2026-12-05", active_seconds: 600, by_agent: { claude: 600 }, by_group: { coding: 400, mail: 200 } },

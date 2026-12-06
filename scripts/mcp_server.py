@@ -257,7 +257,7 @@ TOOLS = [
             "days": _DAYS,
             "topic": _TOPIC,
             "agent": _s(80, "Only work by this agent."),
-            "group": _s(40, "Only work in this topic group id (e.g. 'coding' or 'uncategorised')."),
+            "group": _s(32, "Only work in this topic group id (e.g. 'coding' or 'uncategorised')."),
             "status": _e(["active", "paused", "done", "all"], "Filter by status (default all)."),
             "query": _s(120, "Search words in titles and summaries."),
             "limit": _i(1, 100, "Maximum entries (default 20)."),
@@ -275,7 +275,7 @@ TOOLS = [
             "group_by": _e(["day", "topic", "agent", "group"], "How to group (default day)."),
             "topic": _TOPIC,
             "agent": _s(80, "Only work by this agent."),
-            "group": _s(40, "Only work in this topic group id (e.g. 'coding' or 'uncategorised')."),
+            "group": _s(32, "Only work in this topic group id (e.g. 'coding' or 'uncategorised')."),
             "format": _e(["markdown", "json"], "Text format of the reply (default markdown)."),
         },
         "required": [],
@@ -457,16 +457,23 @@ def _reject_constant(name):
     raise ValueError("invalid JSON constant")
 
 
+_DEFAULT_GROUP_IDS = frozenset((
+    "coding", "mail", "media", "system", "writing", "research", "home", "personal",
+    "uncategorised",
+))
+
+
 class MCPServer:
     """One MCP connection. `open_store` is the store.py factory (or a fake in tests)."""
 
     def __init__(self, open_store, store_error=Exception, owner_pid=None, owner_starttime=None,
-                 data_dir=None, history_allowed=None):
+                 data_dir=None, history_allowed=None, topic_groups_fn=None):
         self._open_store = open_store
         self._store_error = store_error
         # Callable -> bool: the user's opt-in (store.agents_read_history), asked on
         # every request so a change in Settings counts at once. None means off.
         self._history_allowed = history_allowed
+        self._topic_groups_fn = topic_groups_fn
         self._data_dir = data_dir
         self.owner_pid = os.getpid() if owner_pid is None else owner_pid
         self.owner_starttime = own_starttime() if owner_starttime is None else owner_starttime
@@ -735,6 +742,8 @@ class MCPServer:
                                % (self.store_problem or "not opened"))
         try:
             return getattr(self, "_tool_" + name)(clean)
+        except ArgumentError as exc:
+            return _tool_error(str(exc))
         except self._store_error as exc:
             if getattr(exc, "topic_muted", False) is True:
                 # store.TopicMuted: the user switched this topic off. Not a failure
@@ -873,18 +882,38 @@ class MCPServer:
         text = "Logged work %s: %s." % (work.get("id"), work.get("title"))
         return _tool_ok(text, _own_work(work))
 
+    def _known_group_ids(self):
+        if self._topic_groups_fn is not None:
+            groups = self._topic_groups_fn()
+            return {g["id"] for g in groups if isinstance(g, dict) and isinstance(g.get("id"), str)} | {"uncategorised"}
+        if self.store is not None and hasattr(self.store, "known_group_ids"):
+            return set(self.store.known_group_ids())
+        return set(_DEFAULT_GROUP_IDS)
+
+    def _resolve_group_arg(self, raw_group):
+        """MCP group filter (§8.13): empty = no filter; not case-changed; unknown id = error."""
+        if raw_group is None or raw_group == "":
+            return None
+        known = self._known_group_ids()
+        if raw_group not in known:
+            raise ArgumentError("Unknown topic group '%s'. Known groups: %s."
+                                % (_clean(raw_group, 32), ", ".join(sorted(known))))
+        return raw_group
+
     def _tool_work_list(self, a):
         days = a.get("days", 7)
+        group = self._resolve_group_arg(a.get("group"))
         works = self.store.list(
-            days=days, topic=a.get("topic"), agent=a.get("agent"), group=a.get("group"),
+            days=days, topic=a.get("topic"), agent=a.get("agent"), group=group,
             status=a.get("status", "all"), query=a.get("query"), limit=a.get("limit", 20))
         structured = _cap_structured({"works": works})
         return _tool_ok(_format_list(structured.get("works", []), days), structured)
 
     def _tool_work_report(self, a):
+        group = self._resolve_group_arg(a.get("group"))
         report = self.store.report(
             days=a.get("days", 7), group_by=a.get("group_by", "day"),
-            topic=a.get("topic"), agent=a.get("agent"), group=a.get("group"))
+            topic=a.get("topic"), agent=a.get("agent"), group=group)
         if a.get("format") == "json":
             text = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2)
         else:
@@ -961,16 +990,19 @@ def main(argv=None):
             raise RuntimeError("the store module could not be loaded")
         store_error = RuntimeError
         history_allowed = None
+        topic_groups_fn = None
     else:
         open_store = store_module.open_store
         store_error = store_module.StoreError
         history_allowed = store_module.agents_read_history
+        topic_groups_fn = store_module.topic_groups
 
     def _terminate(_signum, _frame):
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _terminate)
-    server = MCPServer(open_store, store_error, history_allowed=history_allowed)
+    server = MCPServer(open_store, store_error, history_allowed=history_allowed,
+                       topic_groups_fn=topic_groups_fn)
     try:
         return server.serve(sys.stdin.buffer, sys.stdout.buffer)
     except (KeyboardInterrupt, SystemExit):

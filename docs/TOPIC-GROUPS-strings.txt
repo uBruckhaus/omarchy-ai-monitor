@@ -63,3 +63,4 @@ This period vs last
 No change
 prev {0}
 Group × agent
+History: earlier days. Pick a time span, a group, a topic or an agent. The bar under each day shows when the work happened, one colour per agent. Copy as text copies the list shown here. Save (Markdown) and Export CSV both write the filtered view (range, group, topic and agent) to a file in ~/Documents/AI Monitor.
