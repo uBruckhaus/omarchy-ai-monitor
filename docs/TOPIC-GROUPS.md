@@ -241,3 +241,20 @@ group filter applies. The card title adds the window, e.g. "This period vs last
 (last 30 days)", replacing the old "not for all" note. Markdown export and MCP
 `work_report` change only where they already show a trend today (no new sections).
 New strings in all 8 languages.
+
+## 11. Regex safety, final rule (2026-12-06, replaces the quantifier parts of §8.6 and §9.1)
+
+Two reviews still found freezing patterns (`.?`×26`!` 70 s, `a{0,100}`×4`b`,
+`((a|aa))+b`). The subset therefore gets one simple rule that bounds the work to
+about n² steps on the 200-character subject:
+
+1. A quantifier may only follow a **single atom**: a literal character, an escape
+   (`\d`, `\s`, `\.` …), a class `[...]` or `.`. A quantifier after a group
+   `( … )` / `(?: … )` is refused (`(?:ab)+`, `((a|aa))+b`).
+2. The whole pattern has **at most one variable quantifier**, i.e. one of `?`, `*`,
+   `+`, `{n,}` or `{n,m}` with n < m (a lazy `?` after it is part of the same
+   quantifier). Fixed counts `{n}` don't count. `^v\d{1,3}\.\d+` and `.?.?x` are
+   refused; `^v\d+`, `photo|image`, `(gimp|krita) .*` are fine.
+3. Numbers in braces stay 1–3 digits, each ≤ 100, n ≤ m.
+4. Error text (8 languages): "Too complex: use at most one ?, *, + or {n,m}, and
+   only after a single character or class."

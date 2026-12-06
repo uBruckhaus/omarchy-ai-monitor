@@ -439,7 +439,7 @@
     },
     {
       "pattern": "(?:ab)+",
-      "ok": true
+      "ok": false
     },
     {
       "pattern": "a\\.b\\/c",
@@ -559,7 +559,7 @@
     },
     {
       "pattern": "^v\\d{1,3}\\.\\d+",
-      "ok": true
+      "ok": false
     },
     {
       "pattern": "🚀",
@@ -592,6 +592,66 @@
     {
       "pattern": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
       "ok": false
+    },
+    {
+      "pattern": ".?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?!",
+      "ok": false
+    },
+    {
+      "pattern": ".*.{0,100}.{0,100}!",
+      "ok": false
+    },
+    {
+      "pattern": "a{0,100}a{0,100}a{0,100}a{0,100}b",
+      "ok": false
+    },
+    {
+      "pattern": "\\D{0,100}\\D{0,100}\\D{0,100}\\D{0,100}#",
+      "ok": false
+    },
+    {
+      "pattern": "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?b",
+      "ok": false
+    },
+    {
+      "pattern": "((a|aa))+b",
+      "ok": false
+    },
+    {
+      "pattern": "(?:(?:a|aa))+b",
+      "ok": false
+    },
+    {
+      "pattern": "((a|a)){1,30}b",
+      "ok": false
+    },
+    {
+      "pattern": "(ab){2}",
+      "ok": false
+    },
+    {
+      "pattern": "a?b?",
+      "ok": false
+    },
+    {
+      "pattern": "^v\\d+",
+      "ok": true
+    },
+    {
+      "pattern": "x{3}y{2}z*",
+      "ok": true
+    },
+    {
+      "pattern": "[a-z]{2,5}",
+      "ok": true
+    },
+    {
+      "pattern": "fix(ed|es) bug",
+      "ok": true
+    },
+    {
+      "pattern": "a\\d{4}-\\d{2}",
+      "ok": true
     }
   ]
 }
