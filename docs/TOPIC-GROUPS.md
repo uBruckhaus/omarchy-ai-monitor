@@ -238,6 +238,6 @@ days** (today and the 29 days before, local time, same day boundaries as the 30-
 range) with the **30 days before that**. Same fields `{group, seconds,
 previous_seconds, delta_seconds}` and sorting as for the other ranges, and the
 group filter applies. The card title adds the window, e.g. "This period vs last
-(last 30 days)", replacing the old "not for all" note. Markdown export follows.
-MCP `work_report` returns the same `group_trend` for "all". New strings in all 8
-languages.
+(last 30 days)", replacing the old "not for all" note. Markdown export and MCP
+`work_report` change only where they already show a trend today (no new sections).
+New strings in all 8 languages.
