@@ -1540,5 +1540,148 @@ class TestMonitorSubprocessRoundTrip(MonitorTestBase):
                 proc.stderr.close()
 
 
+class TestMonitorTopicGroups(MonitorTestBase):
+    """Task 07: topic_groups config write preserves other keys, reset removes key, CRUD & filters."""
+
+    def _mon(self):
+        return monitor.Monitor(data_dir=self.data_dir, connect_module=FakeConnectModule(),
+                               err_stream=self.err_buf)
+
+    def _cfg_path(self):
+        return os.path.join(self.config_home, "ai-monitor", "config.json")
+
+    def _read_cfg(self):
+        with open(self._cfg_path(), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_config_write_keeps_other_keys_and_reset_removes_topic_groups(self):
+        folder = os.path.dirname(self._cfg_path())
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        with open(self._cfg_path(), "w", encoding="utf-8") as fh:
+            json.dump({
+                "retention_days": 90,
+                "agents_read_history": True,
+                "muted_topics": ["secret"],
+                "billing": {"claude": {"type": "subscription", "plan": "Claude Max"}},
+                "other_app_flag": {"keep": 42},
+            }, fh)
+        os.chmod(self._cfg_path(), 0o600)
+
+        mon = self._mon()
+        try:
+            # Add group
+            res, emit, _q = mon.handle_command({
+                "cmd": "topic_group_add", "id": "g1",
+                "name": "Client work", "color": "#AABBCC", "icon": "work",
+            })
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            new_id = res["group_id"]
+            self.assertRegex(new_id, r"^g-[0-9a-f]{8}$")
+
+            cfg = self._read_cfg()
+            self.assertEqual(cfg["retention_days"], 90)
+            self.assertIs(cfg["agents_read_history"], True)
+            self.assertEqual(cfg["muted_topics"], ["secret"])
+            self.assertEqual(cfg["billing"]["claude"]["plan"], "Claude Max")
+            self.assertEqual(cfg["other_app_flag"], {"keep": 42})
+            self.assertIn("topic_groups", cfg)
+            self.assertEqual(cfg["topic_groups"]["version"], 1)
+            self.assertEqual(cfg["topic_groups"]["groups"][-1]["id"], new_id)
+            self.assertEqual(cfg["topic_groups"]["groups"][-1]["color"], "#aabbcc")
+
+            # Rename, move up, add valid rule, reject invalid regex
+            res, _e, _q = mon.handle_command({
+                "cmd": "topic_group_update", "id": "g2",
+                "group_id": new_id, "name": "Clients", "icon": "star",
+            })
+            self.assertTrue(res["ok"], res)
+            res, _e, _q = mon.handle_command({
+                "cmd": "topic_group_move", "id": "g3",
+                "group_id": new_id, "direction": "up",
+            })
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(self._read_cfg()["topic_groups"]["groups"][-2]["id"], new_id)
+
+            bad_rx, emit_bad, _q = mon.handle_command({
+                "cmd": "topic_group_rule_add", "id": "g4",
+                "group_id": new_id, "field": "topic", "match": "regex", "text": "(",
+            })
+            self.assertFalse(bad_rx["ok"])
+            self.assertFalse(emit_bad)
+
+            good_rx, _e, _q = mon.handle_command({
+                "cmd": "topic_group_rule_add", "id": "g5",
+                "group_id": new_id, "field": "topic", "match": "regex", "text": "^acme\\b",
+            })
+            self.assertTrue(good_rx["ok"], good_rx)
+
+            # Pin topic and unpin
+            pin_res, _e, _q = mon.handle_command({
+                "cmd": "topic_group_pin", "id": "g6",
+                "topic": "Big Project", "group_id": new_id,
+            })
+            self.assertTrue(pin_res["ok"], pin_res)
+            saved_grp = next(g for g in self._read_cfg()["topic_groups"]["groups"] if g["id"] == new_id)
+            self.assertEqual(saved_grp["topics"], ["big project"])
+
+            # Delete requires confirm
+            del_no, _e, _q = mon.handle_command({
+                "cmd": "topic_group_delete", "id": "g7", "group_id": new_id,
+            })
+            self.assertFalse(del_no["ok"])
+            del_ok, _e, _q = mon.handle_command({
+                "cmd": "topic_group_delete", "id": "g8", "group_id": new_id, "confirm": True,
+            })
+            self.assertTrue(del_ok["ok"], del_ok)
+            self.assertNotIn(new_id, [g["id"] for g in self._read_cfg()["topic_groups"]["groups"]])
+
+            # Reset removes topic_groups key and preserves all other keys
+            reset_res, emit_reset, _q = mon.handle_command({"cmd": "topic_groups_reset", "id": "g9"})
+            self.assertTrue(reset_res["ok"], reset_res)
+            self.assertTrue(emit_reset)
+            self.assertFalse(reset_res["topic_groups_custom"])
+            cfg_after = self._read_cfg()
+            self.assertNotIn("topic_groups", cfg_after)
+            self.assertEqual(cfg_after["retention_days"], 90)
+            self.assertEqual(cfg_after["other_app_flag"], {"keep": 42})
+        finally:
+            mon.close()
+
+    def test_history_stats_export_with_group_and_csv(self):
+        with store_module.open_store(self.data_dir) as st:
+            st.log("Plugin bug", "Fixed", topic="Maprisma", agent="Claude Code", duration_minutes=20)
+            st.log("Random note", "Done", topic="MiscStuff", agent="Gemini CLI", duration_minutes=10)
+
+        mon = self._mon()
+        try:
+            snap = mon.build_snapshot()
+            self.assertIn("topic_groups", snap)
+            self.assertEqual(len(snap["topic_groups"]), 8)
+
+            h_all, _e, _q = mon.handle_command({"cmd": "history", "id": "h1", "days": 30})
+            self.assertTrue(h_all["ok"])
+            self.assertEqual([u["key"] for u in h_all["uncategorised_topics"]], ["miscstuff"])
+
+            h_code, _e, _q = mon.handle_command({"cmd": "history", "id": "h2", "days": 30, "group": "coding"})
+            self.assertTrue(h_code["ok"])
+            self.assertEqual(sum(len(d["works"]) for d in h_code["days"]), 1)
+
+            st_res, _e, _q = mon.handle_command({"cmd": "stats", "id": "s1", "period": "7d", "group": "coding"})
+            self.assertTrue(st_res["ok"])
+            self.assertEqual(st_res["stats"]["totals"]["works"], 1)
+            self.assertEqual([g["id"] for g in st_res["stats"]["by_group"]], ["coding"])
+
+            exp_csv, _e, _q = mon.handle_command({"cmd": "export", "id": "e1", "days": 30, "fmt": "csv", "group": "coding"})
+            self.assertTrue(exp_csv["ok"], exp_csv)
+            self.assertTrue(exp_csv["path"].endswith(".csv"))
+            with open(exp_csv["path"], encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn("Plugin bug", content)
+            self.assertNotIn("Random note", content)
+        finally:
+            mon.close()
+
+
 if __name__ == "__main__":
     unittest.main()

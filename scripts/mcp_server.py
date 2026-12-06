@@ -19,7 +19,7 @@ import sys
 
 SERVER_NAME = "ai-monitor"
 SERVER_TITLE = "AI Monitor"
-SERVER_VERSION = "0.1.3"
+SERVER_VERSION = "0.2.0"
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_PROTOCOL = PROTOCOL_VERSIONS[0]
@@ -257,6 +257,7 @@ TOOLS = [
             "days": _DAYS,
             "topic": _TOPIC,
             "agent": _s(80, "Only work by this agent."),
+            "group": _s(40, "Only work in this topic group id (e.g. 'coding' or 'uncategorised')."),
             "status": _e(["active", "paused", "done", "all"], "Filter by status (default all)."),
             "query": _s(120, "Search words in titles and summaries."),
             "limit": _i(1, 100, "Maximum entries (default 20)."),
@@ -267,13 +268,14 @@ TOOLS = [
     {
         "name": "work_report",
         "title": "Work report",
-        "description": "A readable summary of the work log with time per day, topic "
-                       "or agent. Returns Markdown text plus the data as structured content.",
+        "description": "A readable summary of the work log with time per day, topic, "
+                       "agent or group. Returns Markdown text plus the data as structured content.",
         "fields": {
             "days": _DAYS,
-            "group_by": _e(["day", "topic", "agent"], "How to group (default day)."),
+            "group_by": _e(["day", "topic", "agent", "group"], "How to group (default day)."),
             "topic": _TOPIC,
             "agent": _s(80, "Only work by this agent."),
+            "group": _s(40, "Only work in this topic group id (e.g. 'coding' or 'uncategorised')."),
             "format": _e(["markdown", "json"], "Text format of the reply (default markdown)."),
         },
         "required": [],
@@ -874,7 +876,7 @@ class MCPServer:
     def _tool_work_list(self, a):
         days = a.get("days", 7)
         works = self.store.list(
-            days=days, topic=a.get("topic"), agent=a.get("agent"),
+            days=days, topic=a.get("topic"), agent=a.get("agent"), group=a.get("group"),
             status=a.get("status", "all"), query=a.get("query"), limit=a.get("limit", 20))
         structured = _cap_structured({"works": works})
         return _tool_ok(_format_list(structured.get("works", []), days), structured)
@@ -882,7 +884,7 @@ class MCPServer:
     def _tool_work_report(self, a):
         report = self.store.report(
             days=a.get("days", 7), group_by=a.get("group_by", "day"),
-            topic=a.get("topic"), agent=a.get("agent"))
+            topic=a.get("topic"), agent=a.get("agent"), group=a.get("group"))
         if a.get("format") == "json":
             text = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2)
         else:
@@ -901,7 +903,7 @@ NOT_RECORDED_TEXT = ("Not recorded: the user switched this topic off. Carry on w
 
 
 # Copied from the user's settings into each work; not echoed back to the agent.
-_PRIVATE_WORK_KEYS = ("billing", "billing_plan")
+_PRIVATE_WORK_KEYS = ("billing", "billing_plan", "group")
 
 
 def _own_work(work):

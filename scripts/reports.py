@@ -8,7 +8,9 @@ Python 3 standard library only.  No network, no subprocesses.
 
 from __future__ import annotations
 
+import csv
 import datetime as _dt
+import io
 import math
 import os
 import re
@@ -21,7 +23,12 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from store import md_escape  # noqa: E402  (the one Markdown escaper)
+from store import (  # noqa: E402  (the one Markdown escaper + topic group helpers)
+    UNCATEGORISED_ID,
+    group_display,
+    md_escape,
+    topic_groups as load_topic_groups,
+)
 
 __all__ = [
     "ReportError",
@@ -37,9 +44,10 @@ DEFAULT_HISTORY_DAYS = 30
 DEFAULT_EXPORT_DAYS = 30
 MAX_LIST_WORKS = 100
 MAX_AGENT_QUERIES = 20
+MAX_GROUP_QUERIES = 33
 
 VALID_PERIODS = ("7d", "30d", "all")
-VALID_FORMATS = ("markdown",)
+VALID_FORMATS = ("markdown", "csv")
 
 _CONTROL_INLINE = re.compile(
     "[\x00-\x1f\x7f-\x9f"
@@ -223,13 +231,15 @@ def today(store) -> dict:
     }
 
 
-def history(store, *, days=DEFAULT_HISTORY_DAYS, topic=None, agent=None) -> list[dict]:
+def history(store, *, days=DEFAULT_HISTORY_DAYS, topic=None, agent=None,
+            group=None) -> list[dict]:
     """Return works grouped by local day (YYYY-MM-DD), newest day first."""
     clean_days = _validate_days(days, DEFAULT_HISTORY_DAYS)
     works = store.list(
         days=clean_days,
         topic=topic,
         agent=agent,
+        group=group,
         status="all",
         limit=MAX_LIST_WORKS,
     )
@@ -256,6 +266,25 @@ def history(store, *, days=DEFAULT_HISTORY_DAYS, topic=None, agent=None) -> list
     return result
 
 
+def _group_meta_map() -> tuple[dict[str, dict], dict[str, int]]:
+    groups_cfg = load_topic_groups()
+    meta = {g["id"]: group_display(g, idx) for idx, g in enumerate(groups_cfg)}
+    meta[UNCATEGORISED_ID] = group_display({"id": UNCATEGORISED_ID})
+    order = {g["id"]: idx for idx, g in enumerate(groups_cfg)}
+    order[UNCATEGORISED_ID] = len(groups_cfg)
+    return meta, order
+
+
+def _iso_week(day_text: str | None) -> str | None:
+    if not isinstance(day_text, str) or len(day_text) != 10:
+        return None
+    try:
+        iso = _dt.date.fromisoformat(day_text).isocalendar()
+    except ValueError:
+        return None
+    return f"{iso.year}-W{iso.week:02d}"
+
+
 def _build_shares(groups: list[dict], total_seconds: int, total_works: int) -> list[dict]:
     out = []
     for grp in groups:
@@ -268,17 +297,67 @@ def _build_shares(groups: list[dict], total_seconds: int, total_works: int) -> l
         else:
             raw_share = 0.0
         share = round(max(0.0, min(1.0, raw_share)), 4)
-        out.append({
+        row = {
             "key": str(grp.get("key") or "unknown"),
             "works": works,
             "active_seconds": secs,
             "share": share,
+        }
+        if "group" in grp:
+            row["group"] = grp["group"]
+        if "color" in grp:
+            row["color"] = grp["color"]
+        if "topic_key" in grp:
+            row["topic_key"] = grp["topic_key"]
+        out.append(row)
+    return out
+
+
+def _build_by_group(group_rows: list[dict], total_seconds: int, total_works: int) -> list[dict]:
+    out = []
+    for grp in group_rows:
+        if not isinstance(grp, dict):
+            continue
+        secs = _int_seconds(grp.get("seconds") if grp.get("seconds") is not None
+                            else grp.get("active_seconds"))
+        works = max(0, int(grp.get("works") or 0))
+        if total_seconds > 0:
+            raw_share = secs / total_seconds
+        elif total_works > 0:
+            raw_share = works / total_works
+        else:
+            raw_share = 0.0
+        share = round(max(0.0, min(1.0, raw_share)), 4)
+        topics_out = []
+        for t in (grp.get("topics") or [])[:10]:
+            if not isinstance(t, dict):
+                continue
+            topics_out.append({
+                "topic": str(t.get("topic") or "General"),
+                "key": str(t.get("key") or ""),
+                "works": max(0, int(t.get("works") or 0)),
+                "seconds": _int_seconds(t.get("seconds")),
+                "cost": _nullable_cost(t.get("cost")),
+            })
+        out.append({
+            "id": str(grp.get("id") or UNCATEGORISED_ID),
+            "name": str(grp.get("name") or grp.get("key") or "Uncategorised"),
+            "color": str(grp.get("color") or "#6e738d"),
+            "icon": str(grp.get("icon") or "folder"),
+            "works": works,
+            "seconds": secs,
+            "active_seconds": secs,
+            "tokens": max(0, int(grp.get("tokens") or 0)),
+            "cost_usd": _nullable_cost(grp.get("cost_usd")),
+            "share": share,
+            "topics": topics_out,
         })
     return out
 
 
-def _build_daily(store, daily_days: int, now_ts: int,
-                 rep_day: dict, agent_groups: list[dict]) -> list[dict]:
+def _build_daily(store, daily_days: int, now_ts: int, rep_day: dict,
+                 agent_groups: list[dict], group_rows: list[dict],
+                 group_filter: str | None) -> list[dict]:
     today_date = _local_date(now_ts)
     calendar_days = [
         (today_date - _dt.timedelta(days=offset)).isoformat()
@@ -293,6 +372,7 @@ def _build_daily(store, daily_days: int, now_ts: int,
             day_totals[key] = _int_seconds(grp.get("active_seconds"))
 
     per_day_agent: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
+    per_day_group: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
     if not rep_day.get("items_truncated"):
         for item in rep_day.get("items") or []:
             day = _local_day(item.get("started_at"))
@@ -302,6 +382,9 @@ def _build_daily(store, daily_days: int, now_ts: int,
             agent_key = item.get("agent") or "unknown"
             bucket = per_day_agent[day]
             bucket[agent_key] = bucket.get(agent_key, 0) + secs
+            gid = item.get("group") or UNCATEGORISED_ID
+            gbucket = per_day_group[day]
+            gbucket[gid] = gbucket.get(gid, 0) + secs
     else:
         # More than 100 works in the window: query per-agent daily rollups.
         seen_fold = set()
@@ -317,7 +400,7 @@ def _build_daily(store, daily_days: int, now_ts: int,
                 continue
             seen_fold.add(folded)
             queried += 1
-            sub = store.report(days=daily_days, group_by="day", agent=agent_key)
+            sub = store.report(days=daily_days, group_by="day", agent=agent_key, group=group_filter)
             for day_grp in sub.get("groups") or []:
                 day = day_grp.get("key")
                 if day not in day_set:
@@ -325,13 +408,30 @@ def _build_daily(store, daily_days: int, now_ts: int,
                 secs = _int_seconds(day_grp.get("active_seconds"))
                 if secs > 0:
                     per_day_agent[day][agent_key] = secs
-        # Attribute any remaining active time (e.g. unnamed or long-tail agents).
         for day in calendar_days:
             accounted = sum(per_day_agent[day].values())
             remainder = day_totals[day] - accounted
             if remainder > 0:
                 key = "unknown" if queried < MAX_AGENT_QUERIES else "other"
                 per_day_agent[day][key] = per_day_agent[day].get(key, 0) + remainder
+
+        if group_filter:
+            for day in calendar_days:
+                if day_totals[day] > 0:
+                    per_day_group[day][group_filter] = day_totals[day]
+        else:
+            for grp in group_rows[:MAX_GROUP_QUERIES]:
+                gid = str(grp.get("id") or "")
+                if not gid:
+                    continue
+                sub = store.report(days=daily_days, group_by="day", group=gid)
+                for day_grp in sub.get("groups") or []:
+                    day = day_grp.get("key")
+                    if day not in day_set:
+                        continue
+                    secs = _int_seconds(day_grp.get("active_seconds"))
+                    if secs > 0:
+                        per_day_group[day][gid] = secs
 
     daily = []
     for day in calendar_days:
@@ -340,23 +440,187 @@ def _build_daily(store, daily_days: int, now_ts: int,
             for k, v in sorted(per_day_agent[day].items(), key=lambda kv: (-kv[1], kv[0]))
             if v > 0
         }
+        groups_map = {
+            k: int(v)
+            for k, v in sorted(per_day_group[day].items(), key=lambda kv: (-kv[1], kv[0]))
+            if v > 0
+        }
         daily.append({
             "day": day,
             "active_seconds": int(day_totals[day]),
             "by_agent": agents_map,
+            "by_group": groups_map,
         })
     return daily
 
 
-def stats(store, *, period: str = "7d") -> dict:
-    """Aggregate totals, agent/topic shares, and daily series for 7d, 30d, or all.
+def _build_group_weekly(store, days, rep_group: dict, group_filter: str | None) -> list[dict]:
+    per_week: dict[str, dict[str, int]] = {}
+    if not rep_group.get("items_truncated"):
+        for item in rep_group.get("items") or []:
+            week = _iso_week(_local_day(item.get("started_at")))
+            if not week:
+                continue
+            secs = _int_seconds(item.get("active_seconds"))
+            gid = item.get("group") or UNCATEGORISED_ID
+            wb = per_week.setdefault(week, {})
+            wb[gid] = wb.get(gid, 0) + secs
+    else:
+        gids = [group_filter] if group_filter else [
+            str(g.get("id") or "") for g in (rep_group.get("groups") or [])[:MAX_GROUP_QUERIES]
+            if g.get("id")
+        ]
+        for gid in gids:
+            sub = store.report(days=days, group_by="day", group=gid)
+            for day_grp in sub.get("groups") or []:
+                week = _iso_week(day_grp.get("key"))
+                if not week:
+                    continue
+                secs = _int_seconds(day_grp.get("active_seconds"))
+                if secs > 0:
+                    wb = per_week.setdefault(week, {})
+                    wb[gid] = wb.get(gid, 0) + secs
+
+    out = []
+    for week in sorted(per_week.keys()):
+        gmap = {
+            k: int(v)
+            for k, v in sorted(per_week[week].items(), key=lambda kv: (-kv[1], kv[0]))
+            if v > 0
+        }
+        total = sum(gmap.values())
+        if total > 0 or gmap:
+            out.append({
+                "week": week,
+                "active_seconds": int(total),
+                "by_group": gmap,
+            })
+    return out
+
+
+def _build_group_agent(store, days, rep_group: dict,
+                       group_meta: dict[str, dict],
+                       group_order: dict[str, int]) -> list[dict]:
+    cells: dict[tuple[str, str], dict] = {}
+    group_totals: dict[str, int] = {}
+    if not rep_group.get("items_truncated"):
+        for item in rep_group.get("items") or []:
+            gid = item.get("group") or UNCATEGORISED_ID
+            agent = item.get("agent") or "unknown"
+            secs = _int_seconds(item.get("active_seconds"))
+            cost = _nullable_cost(item.get("cost_usd"))
+            cell = cells.setdefault((gid, agent), {"works": 0, "seconds": 0, "cost": None})
+            cell["works"] += 1
+            cell["seconds"] += secs
+            if cost is not None:
+                cell["cost"] = round((cell["cost"] or 0.0) + cost, 6)
+            group_totals[gid] = group_totals.get(gid, 0) + secs
+    else:
+        for grp in (rep_group.get("groups") or [])[:MAX_GROUP_QUERIES]:
+            gid = str(grp.get("id") or "")
+            if not gid:
+                continue
+            group_totals[gid] = _int_seconds(grp.get("seconds") or grp.get("active_seconds"))
+            sub = store.report(days=days, group_by="agent", group=gid)
+            for agrp in sub.get("groups") or []:
+                agent = str(agrp.get("key") or "unknown")
+                cells[(gid, agent)] = {
+                    "works": max(0, int(agrp.get("works") or 0)),
+                    "seconds": _int_seconds(agrp.get("active_seconds")),
+                    "cost": _nullable_cost(agrp.get("cost_usd")),
+                }
+
+    ordered = sorted(
+        cells.items(),
+        key=lambda kv: (
+            -group_totals.get(kv[0][0], 0),
+            group_order.get(kv[0][0], 999),
+            -kv[1]["seconds"],
+            kv[0][1],
+        ),
+    )
+    out = []
+    for (gid, agent), cell in ordered:
+        meta = group_meta.get(gid, group_display({"id": gid}))
+        out.append({
+            "group": gid,
+            "group_name": meta["name"],
+            "color": meta["color"],
+            "agent": agent,
+            "works": cell["works"],
+            "seconds": cell["seconds"],
+            "cost_usd": cell["cost"],
+        })
+    return out
+
+
+def _build_group_trend(store, days, rep_group: dict, group_filter: str | None,
+                       group_meta: dict[str, dict]) -> list[dict]:
+    if days is None:
+        return []
+    rep_double = store.report(days=days * 2, group_by="group", group=group_filter)
+    curr_secs: dict[str, int] = {}
+    double_secs: dict[str, int] = {}
+    meta_seen: dict[str, dict] = {}
+
+    for grp in rep_group.get("groups") or []:
+        gid = str(grp.get("id") or "")
+        if not gid:
+            continue
+        curr_secs[gid] = _int_seconds(grp.get("seconds") if grp.get("seconds") is not None
+                                      else grp.get("active_seconds"))
+        meta_seen[gid] = {
+            "name": str(grp.get("name") or grp.get("key") or gid),
+            "color": str(grp.get("color") or "#6e738d"),
+            "icon": str(grp.get("icon") or "folder"),
+        }
+
+    for grp in rep_double.get("groups") or []:
+        gid = str(grp.get("id") or "")
+        if not gid:
+            continue
+        double_secs[gid] = _int_seconds(grp.get("seconds") if grp.get("seconds") is not None
+                                        else grp.get("active_seconds"))
+        if gid not in meta_seen:
+            meta_seen[gid] = {
+                "name": str(grp.get("name") or grp.get("key") or gid),
+                "color": str(grp.get("color") or "#6e738d"),
+                "icon": str(grp.get("icon") or "folder"),
+            }
+
+    out = []
+    for gid in set(curr_secs) | set(double_secs):
+        curr = curr_secs.get(gid, 0)
+        prev = max(0, double_secs.get(gid, 0) - curr)
+        if curr == 0 and prev == 0:
+            continue
+        meta = meta_seen.get(gid) or group_meta.get(gid) or group_display({"id": gid})
+        out.append({
+            "id": gid,
+            "name": meta["name"],
+            "color": meta["color"],
+            "icon": meta["icon"],
+            "current_seconds": curr,
+            "previous_seconds": prev,
+            "delta_seconds": curr - prev,
+        })
+    out.sort(key=lambda r: (-max(r["current_seconds"], r["previous_seconds"]),
+                            -abs(r["delta_seconds"]), r["id"]))
+    return out
+
+
+def stats(store, *, period: str = "7d", group: str | None = None) -> dict:
+    """Aggregate totals, agent/topic/group shares, and series for 7d, 30d, or all.
 
     "all" has no cutoff (everything kept); the store's group and item caps
-    still bound it.  The daily series covers the last 30 days then."""
+    still bound it.  The daily series covers the last 30 days then.
+    """
     if period is None:
         period = "7d"
     if not isinstance(period, str) or period not in VALID_PERIODS:
         raise ReportError('period must be "7d", "30d", or "all".')
+
+    clean_group = group.strip().lower() if isinstance(group, str) and group.strip() else None
 
     if period == "7d":
         days, daily_days = 7, 7
@@ -365,9 +629,10 @@ def stats(store, *, period: str = "7d") -> dict:
     else:
         days, daily_days = None, 30
 
-    rep_agent = store.report(days=days, group_by="agent")
-    rep_topic = store.report(days=days, group_by="topic")
-    rep_day = store.report(days=daily_days, group_by="day")
+    rep_agent = store.report(days=days, group_by="agent", group=clean_group)
+    rep_topic = store.report(days=days, group_by="topic", group=clean_group)
+    rep_group = store.report(days=days, group_by="group", group=clean_group)
+    rep_day = store.report(days=daily_days, group_by="day", group=clean_group)
     now_ts = _store_now_ts(store, rep_agent)
 
     raw_totals = rep_agent.get("totals") or {}
@@ -383,16 +648,25 @@ def stats(store, *, period: str = "7d") -> dict:
     }
 
     agent_groups = rep_agent.get("groups") or []
-    topic_groups = rep_topic.get("groups") or []
+    topic_rows = rep_topic.get("groups") or []
+    group_rows = rep_group.get("groups") or []
 
     by_agent = _build_shares(agent_groups, total_seconds, total_works)
-    by_topic = _build_shares(topic_groups, total_seconds, total_works)
+    by_topic = _build_shares(topic_rows, total_seconds, total_works)
+    by_group = _build_by_group(group_rows, total_seconds, total_works)
 
     if daily_days == days:
         daily_agents = agent_groups
+        daily_groups = group_rows
     else:
-        daily_agents = store.report(days=daily_days, group_by="agent").get("groups") or []
-    daily = _build_daily(store, daily_days, now_ts, rep_day, daily_agents)
+        daily_agents = store.report(days=daily_days, group_by="agent", group=clean_group).get("groups") or []
+        daily_groups = store.report(days=daily_days, group_by="group", group=clean_group).get("groups") or []
+    daily = _build_daily(store, daily_days, now_ts, rep_day, daily_agents, daily_groups, clean_group)
+
+    group_meta, group_order = _group_meta_map()
+    group_weekly = _build_group_weekly(store, days, rep_group, clean_group)
+    group_agent = _build_group_agent(store, days, rep_group, group_meta, group_order)
+    group_trend = _build_group_trend(store, days, rep_group, clean_group, group_meta)
 
     # Per payment type (store schema v2): "subscription", "per_use", "local",
     # "free" or "unset" (no type set for the agent when the work started);
@@ -413,11 +687,16 @@ def stats(store, *, period: str = "7d") -> dict:
 
     return {
         "period": period,
+        "group": clean_group,
         "totals": totals,
         "by_agent": by_agent,
         "by_topic": by_topic,
+        "by_group": by_group,
         "by_billing": by_billing,
         "daily": daily,
+        "group_weekly": group_weekly,
+        "group_agent": group_agent,
+        "group_trend": group_trend,
     }
 
 
@@ -560,7 +839,7 @@ def _atomic_write_0600(directory: str, dest_path: str, content: str) -> None:
 
 
 def _render_markdown(period: dict, totals: dict, days_grouped: list[dict],
-                     clean_days: int) -> str:
+                     clean_days: int, by_group: list[dict] | None = None) -> str:
     start = _md_inline(str(period.get("from", ""))[:10], 20)
     end = _md_inline(str(period.get("to", ""))[:10], 20)
     total_works = max(0, int(totals.get("works") or 0))
@@ -588,6 +867,22 @@ def _render_markdown(period: dict, totals: dict, days_grouped: list[dict],
         usage_bits.append(f"Cost: ${float(cost):,.2f}")
     if usage_bits:
         lines.append(" · ".join(usage_bits))
+
+    if by_group:
+        lines += [
+            "",
+            "## By group",
+            "",
+            "| Group | Works | Active time | Share |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+        for grp in by_group:
+            gname = _md_inline(grp.get("name") or grp.get("key") or "Uncategorised", 60)
+            gworks = max(0, int(grp.get("works") or 0))
+            gsecs = _int_seconds(grp.get("seconds") if grp.get("seconds") is not None
+                                 else grp.get("active_seconds"))
+            gshare = int(round(max(0.0, min(1.0, float(grp.get("share") or 0.0))) * 100))
+            lines.append(f"| {gname} | {gworks} | {_format_duration(gsecs)} | {gshare}% |")
 
     if not days_grouped:
         lines += ["", "No work entries recorded in this period."]
@@ -629,18 +924,92 @@ def _render_markdown(period: dict, totals: dict, days_grouped: list[dict],
     return "\n".join(lines) + "\n"
 
 
+CSV_COLUMNS = (
+    "started_at",
+    "ended_at",
+    "title",
+    "topic",
+    "group",
+    "agent",
+    "model",
+    "active_seconds",
+    "input_tokens",
+    "output_tokens",
+    "cost_usd",
+    "outcome",
+)
+
+
+def _csv_cell(value) -> str:
+    """Format one CSV cell with spreadsheet formula injection guard."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        text = str(value)
+    else:
+        text = _CONTROL_INLINE.sub(" ", str(value)).strip()
+    if text and text[0] in ("=", "+", "-", "@"):
+        text = "'" + text
+    return text
+
+
+def _render_csv(works: list[dict], group_meta: dict[str, dict]) -> str:
+    """RFC 4180 CSV export, UTF-8, one row per work item."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, dialect="excel", lineterminator="\r\n")
+    writer.writerow(CSV_COLUMNS)
+    for work in works:
+        gid = work.get("group") or UNCATEGORISED_ID
+        gname = (group_meta.get(gid) or group_display({"id": gid}))["name"]
+        writer.writerow([
+            _csv_cell(work.get("started_at")),
+            _csv_cell(work.get("ended_at")),
+            _csv_cell(work.get("title")),
+            _csv_cell(work.get("topic") or "General"),
+            _csv_cell(gname),
+            _csv_cell(work.get("agent")),
+            _csv_cell(work.get("model")),
+            _csv_cell(_int_seconds(work.get("active_seconds"))),
+            _csv_cell(_nullable_int(work.get("input_tokens"))),
+            _csv_cell(_nullable_int(work.get("output_tokens"))),
+            _csv_cell(_nullable_cost(work.get("cost_usd"))),
+            _csv_cell(work.get("outcome") or work.get("status")),
+        ])
+    return buf.getvalue()
+
+
 def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
-           target_dir: str | None = None) -> str:
-    """Export work history atomically as Markdown and return the file path."""
+           target_dir: str | None = None, topic: str | None = None,
+           agent: str | None = None, group: str | None = None) -> str:
+    """Export work history atomically as Markdown or CSV and return the file path."""
     if not isinstance(fmt, str) or fmt not in VALID_FORMATS:
-        raise ReportError('fmt must be "markdown".')
+        raise ReportError('fmt must be "markdown" or "csv".')
     clean_days = _validate_days(days, DEFAULT_EXPORT_DAYS)
 
     directory = _prepare_export_dir(default_export_dir() if target_dir is None else target_dir)
 
-    rep = store.report(days=clean_days, group_by="day")
+    rep = store.report(days=clean_days, group_by="group", topic=topic, agent=agent, group=group)
     now_ts = _store_now_ts(store, rep)
     today_day = _local_date(now_ts).isoformat()
+
+    if fmt == "csv":
+        works = store.list(
+            days=clean_days,
+            topic=topic,
+            agent=agent,
+            group=group,
+            status="all",
+            limit=MAX_LIST_WORKS,
+        )
+        group_meta, _order = _group_meta_map()
+        filename = f"ai-monitor-{today_day}.csv"
+        dest_path = os.path.join(directory, filename)
+        _check_export_target_file(dest_path)
+        content = _render_csv(works, group_meta)
+        _atomic_write_0600(directory, dest_path, content)
+        return dest_path
 
     raw_totals = rep.get("totals") or {}
     totals = {
@@ -651,12 +1020,13 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
         "cost_usd": _nullable_cost(raw_totals.get("cost_usd")),
     }
     period = rep.get("period") if isinstance(rep.get("period"), dict) else {}
-    days_grouped = history(store, days=clean_days)
+    by_group = _build_by_group(rep.get("groups") or [], totals["active_seconds"], totals["works"])
+    days_grouped = history(store, days=clean_days, topic=topic, agent=agent, group=group)
 
     filename = f"ai-monitor-{today_day}.md"
     dest_path = os.path.join(directory, filename)
     _check_export_target_file(dest_path)
 
-    content = _render_markdown(period, totals, days_grouped, clean_days)
+    content = _render_markdown(period, totals, days_grouped, clean_days, by_group=by_group)
     _atomic_write_0600(directory, dest_path, content)
     return dest_path

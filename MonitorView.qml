@@ -90,7 +90,66 @@ PanelKeyCatcher {
   readonly property string systemLang: hostWidget ? hostWidget.systemLang : "en"
   function t(key, args) { return I18n.tr(lang, key, args) }
   function tn(key, n, args) { return I18n.trn(lang, key, n, args) }
+  // English UI string lookup through I18n.tr: translates once in catalog, else formats English.
+  function tx(text, args) {
+    var out = I18n.tr(lang, text, args)
+    return args && out === text ? I18n.format(out, args) : out
+  }
   function glyph(code) { return String.fromCodePoint(code) }
+
+  // ------------------------------------------------------------------ topic groups data
+  readonly property var topicGroups: Array.isArray(root.snapshot.topic_groups) ? root.snapshot.topic_groups : root.topicGroupsFallback
+  readonly property bool topicGroupsCustom: root.snapshot.topic_groups_custom === true || root.topicGroupsCustomFallback
+  property var topicGroupsFallback: []
+  property bool topicGroupsCustomFallback: false
+  property var topicGroupMap: ({})
+  property var uncategorisedTopics: []
+
+  function groupById(id) {
+    var gid = String(id || "")
+    for (var i = 0; i < root.topicGroups.length; i++) {
+      if (root.topicGroups[i].id === gid) return root.topicGroups[i]
+    }
+    return null
+  }
+  function groupDisplayName(g) {
+    if (!g || g.id === "uncategorised") return root.tx("Uncategorised")
+    if (g.raw_name && g.raw_name !== "") return g.raw_name
+    return root.tx(g.name || g.id)
+  }
+  function groupNameById(id) {
+    if (!id || id === "uncategorised") return root.tx("Uncategorised")
+    var g = root.groupById(id)
+    return g ? root.groupDisplayName(g) : root.tx(String(id))
+  }
+  function groupColor(id) {
+    if (!id || id === "uncategorised") return Model.UNCATEGORISED_COLOR
+    var g = root.groupById(id)
+    return g && g.color ? g.color : Model.UNCATEGORISED_COLOR
+  }
+  function groupIcon(id) {
+    if (!id || id === "uncategorised") return Model.groupIconGlyph("help")
+    var g = root.groupById(id)
+    return Model.groupIconGlyph(g ? g.icon : "folder")
+  }
+  function groupFilterOptions() {
+    var opts = [{ value: "*", label: root.tx("All groups") }]
+    for (var i = 0; i < root.topicGroups.length; i++) {
+      var g = root.topicGroups[i]
+      opts.push({ value: g.id, label: root.groupDisplayName(g) })
+    }
+    opts.push({ value: "uncategorised", label: root.tx("Uncategorised") })
+    return opts
+  }
+  function topicAssignOptions() {
+    var opts = []
+    for (var i = 0; i < root.topicGroups.length; i++) {
+      var g = root.topicGroups[i]
+      opts.push({ value: g.id, label: root.groupDisplayName(g) })
+    }
+    opts.push({ value: "uncategorised", label: root.tx("Uncategorised") })
+    return opts
+  }
 
   // ------------------------------------------------------------------ data from the snapshot
   readonly property var agents: (root.snapshot.agents || []).filter(function(a) { return a && a.id })
@@ -116,6 +175,9 @@ PanelKeyCatcher {
   property string selectedAgent: ""
   property bool guideOpen: false
 
+  // Track when an inline TextInput has focus so 1-4 / ? / Backspace stay in the input.
+  property bool textInputActive: false
+
   // Back to the main page's state when the host closes (the panel).
   function resetState() {
     root.settingsOpen = false
@@ -124,10 +186,19 @@ PanelKeyCatcher {
     root.confirmReadHistory = false
     root.selectedAgent = ""
     root.guideOpen = false
+    root.sortNowOpen = false
+    root.cardGroupPickerId = ""
+    root.addingGroup = false
+    root.editingGroupId = ""
+    root.confirmDeleteGroupId = ""
+    root.confirmResetGroups = false
+    root.editingRuleIndex = -1
   }
   function setPage(name) {
     root.page = name
     root.confirmClear = false
+    root.cardGroupPickerId = ""
+    root.sortNowOpen = false
     root.refreshPageData()
   }
   // Help and Settings never show at the same time.
@@ -144,11 +215,28 @@ PanelKeyCatcher {
   function scrollToTop() { if (scroller) scroller.contentY = 0 }
   onPageChanged: root.scrollToTop()
   onHelpOpenChanged: root.scrollToTop()
-  // Esc and Backspace step back one level: help / settings, an open agent card,
-  // then (Esc only) dismissRequested: the panel closes, the window stays.
+  // Esc and Backspace step back one level: inline editors / popups, help / settings,
+  // an open agent card, then (Esc only) dismissRequested: the panel closes, the window stays.
   function goBack(closeAtEnd) {
+    if (root.textInputActive) { root.forceActiveFocus(); return }
     if (root.helpOpen) { root.helpOpen = false; return }
-    if (root.settingsOpen) { root.settingsOpen = false; root.confirmClear = false; root.confirmReadHistory = false; return }
+    if (root.settingsOpen) {
+      if (root.addingGroup) { root.addingGroup = false; return }
+      if (root.editingRuleIndex >= 0 || root.addingRuleForGroup !== "") {
+        root.editingRuleIndex = -1
+        root.addingRuleForGroup = ""
+        return
+      }
+      if (root.editingGroupId !== "") { root.editingGroupId = ""; return }
+      root.settingsOpen = false
+      root.confirmClear = false
+      root.confirmReadHistory = false
+      root.confirmDeleteGroupId = ""
+      root.confirmResetGroups = false
+      return
+    }
+    if (root.page === "history" && root.cardGroupPickerId !== "") { root.cardGroupPickerId = ""; return }
+    if (root.page === "history" && root.sortNowOpen) { root.sortNowOpen = false; return }
     if (root.page === "map" && root.selectedAgent !== "") { root.selectedAgent = ""; root.guideOpen = false; return }
     if (closeAtEnd) root.dismissRequested()
   }
@@ -158,6 +246,7 @@ PanelKeyCatcher {
   // hands over to the next bar panel.
   onCloseRequested: root.goBack(true)
   onTextKey: function(text) {
+    if (root.textInputActive) return
     if (text === "\b") { root.goBack(false); return }
     // 1-4 switch pages, ? opens the help (when no settings or help page covers them).
     var pages = ({ "1": "map", "2": "today", "3": "history", "4": "stats" })
@@ -177,7 +266,7 @@ PanelKeyCatcher {
   function refreshPageData() {
     if (root.settingsOpen) root.requestTopics()
     if (root.page === "history") root.requestHistory()
-    else if (root.page === "stats" && root.statsPeriod !== "7d") root.requestStats()
+    else if (root.page === "stats" && (root.statsPeriod !== "7d" || root.statsGroup !== "")) root.requestStats()
   }
 
   // ------------------------------------------------------------------ commands and results
@@ -261,6 +350,7 @@ PanelKeyCatcher {
       root.historyError = ""
       root.historyData = res.days || []
       root.historyTruncated = res.truncated === true
+      if (Array.isArray(res.uncategorised_topics)) root.uncategorisedTopics = res.uncategorised_topics
       root.knownTopics = Model.collect(root.historyData, "topic", root.knownTopics)
       root.knownAgents = Model.collect(root.historyData, "agent", root.knownAgents)
       return
@@ -279,10 +369,47 @@ PanelKeyCatcher {
     }
     if (cmd === "settings") {
       if (Array.isArray(res.topics)) root.topicsInfo = res.topics
+      if (res.topic_group_map && typeof res.topic_group_map === "object") root.topicGroupMap = res.topic_group_map
+      if (Array.isArray(res.topic_groups)) root.topicGroupsFallback = res.topic_groups
+      if (typeof res.topic_groups_custom === "boolean") root.topicGroupsCustomFallback = res.topic_groups_custom
       if (!meta || meta.read) return  // the widget's own read at start, or the Topics list
       root.settingsUrgent = !res.ok
       root.settingsMessage = !res.ok ? res.message || ""
         : (res.pruned > 0 ? root.tn("prunedN", res.pruned) : root.t("settingsSaved"))
+      return
+    }
+    if (cmd === "topic_groups" || cmd.indexOf("topic_group") === 0) {
+      if (Array.isArray(res.topics)) root.topicsInfo = res.topics
+      if (res.topic_group_map && typeof res.topic_group_map === "object") root.topicGroupMap = res.topic_group_map
+      if (Array.isArray(res.topic_groups)) root.topicGroupsFallback = res.topic_groups
+      if (typeof res.topic_groups_custom === "boolean") root.topicGroupsCustomFallback = res.topic_groups_custom
+      if (Array.isArray(res.uncategorised_topics)) root.uncategorisedTopics = res.uncategorised_topics
+      if (res.ok && cmd !== "topic_groups") {
+        root.statsData = null
+        if (root.page === "history") root.requestHistory()
+        if (root.page === "stats" && (root.statsPeriod !== "7d" || root.statsGroup !== "")) root.requestStats()
+      }
+      if (!meta) return
+      if (root.settingsOpen) {
+        root.settingsUrgent = !res.ok
+        if (!res.ok) root.settingsMessage = res.message || ""
+        else if (cmd === "topic_groups_reset") root.settingsMessage = root.tx("Topic groups reset to default")
+        else if (cmd !== "topic_groups") root.settingsMessage = root.tx("Topic groups saved")
+      }
+      if (res.ok && cmd === "topic_group_add" && res.group_id) {
+        root.addingGroup = false
+        root.editingGroupId = res.group_id
+      }
+      if (res.ok && cmd === "topic_group_delete") {
+        if (root.editingGroupId === meta.groupId) root.editingGroupId = ""
+        root.confirmDeleteGroupId = ""
+        if (root.historyGroup === meta.groupId) root.historyGroup = ""
+        if (root.statsGroup === meta.groupId) root.statsGroup = ""
+      }
+      if (res.ok && (cmd === "topic_group_rule_add" || cmd === "topic_group_rule_update")) {
+        root.addingRuleForGroup = ""
+        root.editingRuleIndex = -1
+      }
       return
     }
     if (cmd === "billing") {
@@ -294,6 +421,7 @@ PanelKeyCatcher {
     }
     if (cmd === "topic_mute" || cmd === "topic_delete") {
       if (Array.isArray(res.topics)) root.topicsInfo = res.topics
+      if (res.topic_group_map && typeof res.topic_group_map === "object") root.topicGroupMap = res.topic_group_map
       if (!meta) {
         // The other view deleted tasks: numbers shown here are out of date.
         if (cmd === "topic_delete" && res.ok) {
@@ -511,6 +639,7 @@ PanelKeyCatcher {
   property int historyDays: 30
   property string historyTopic: ""
   property string historyAgent: ""
+  property string historyGroup: ""
   property var historyData: []
   property bool historyLoading: false
   property bool historyTruncated: false
@@ -521,16 +650,20 @@ PanelKeyCatcher {
   property string exportMessage: ""
   property bool exportUrgent: false
   property bool historyCopied: false
+  property bool sortNowOpen: false
+  property string cardGroupPickerId: ""
   Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.copiedKey = "" } }
 
   function requestHistory() {
     root.historyReq = root.send({ cmd: "history", days: root.historyDays,
                                   topic: root.historyTopic === "" ? null : root.historyTopic,
-                                  agent: root.historyAgent === "" ? null : root.historyAgent })
+                                  agent: root.historyAgent === "" ? null : root.historyAgent,
+                                  group: root.historyGroup === "" ? null : root.historyGroup })
     root.historyLoading = root.historyReq !== ""
   }
   function historyAsText() {
     var lines = [root.t("copyHeader", [root.historyDays])]
+    if (root.historyGroup !== "") lines.push(root.tx("Group") + ": " + root.groupNameById(root.historyGroup))
     if (root.historyTopic !== "") lines.push(root.t("copyTopic", [root.historyTopic]))
     if (root.historyAgent !== "") lines.push(root.t("copyAgent", [root.historyAgent]))
     root.historyData.forEach(function(d) {
@@ -549,28 +682,186 @@ PanelKeyCatcher {
   function copyHistory() {
     if (root.copyText(root.historyAsText())) { root.historyCopied = true; copiedTimer.restart() }
   }
-  function saveHistory() {
+  function saveHistory(fmt) {
+    var chosen = fmt === "csv" ? "csv" : "markdown"
     root.exportMessage = root.t("saving")
     root.exportUrgent = false
-    if (root.send({ cmd: "export", days: root.historyDays, fmt: "markdown" }, { cmd: "export" }) === "")
+    if (root.send({ cmd: "export", days: root.historyDays, fmt: chosen,
+                    topic: root.historyTopic === "" ? null : root.historyTopic,
+                    agent: root.historyAgent === "" ? null : root.historyAgent,
+                    group: root.historyGroup === "" ? null : root.historyGroup },
+                  { cmd: "export", fmt: chosen }) === "")
       root.exportMessage = ""
   }
 
   // ------------------------------------------------------------------ stats
   property string statsPeriod: "7d"
+  property string statsGroup: ""
   property var statsData: null
   property bool statsLoading: false
   property string statsReq: ""
-  readonly property var statsView: root.statsPeriod === "7d" ? root.stats7 : (root.statsData || ({ totals: {}, by_agent: [], by_topic: [], daily: [] }))
+  property var expandedStatsGroup: ({})
+  readonly property string statsChartBy: root.hostWidget ? root.hostWidget.statsChartBySetting : "agent"
+  function setStatsChartBy(mode) { if (root.hostWidget && typeof root.hostWidget.setStatsChartBy === "function") root.hostWidget.setStatsChartBy(mode) }
+  readonly property var statsView: (root.statsPeriod === "7d" && root.statsGroup === "")
+    ? root.stats7
+    : (root.statsData || ({ totals: {}, by_agent: [], by_topic: [], by_group: [], by_billing: [], daily: [], group_weekly: [], group_agent: [], group_trend: [] }))
   function requestStats() {
-    root.statsReq = root.send({ cmd: "stats", period: root.statsPeriod })
+    root.statsReq = root.send({ cmd: "stats", period: root.statsPeriod,
+                                group: root.statsGroup === "" ? null : root.statsGroup })
     root.statsLoading = root.statsReq !== ""
   }
   function setPeriod(p) {
     if (root.statsPeriod === p) return
     root.statsData = null
     root.statsPeriod = p
-    if (p !== "7d") root.requestStats()
+    if (p !== "7d" || root.statsGroup !== "") root.requestStats()
+  }
+  function setStatsGroup(g) {
+    var next = g === "*" ? "" : String(g || "")
+    if (root.statsGroup === next) return
+    root.statsData = null
+    root.statsGroup = next
+    if (root.statsPeriod !== "7d" || root.statsGroup !== "") root.requestStats()
+  }
+  function toggleStatsGroupExpanded(id) {
+    var next = Object.assign({}, root.expandedStatsGroup)
+    next[id] = !next[id]
+    root.expandedStatsGroup = next
+  }
+  function signedDurationText(deltaSeconds) {
+    var d = Math.round(Number(deltaSeconds) || 0)
+    if (d === 0) return root.tx("No change")
+    return (d > 0 ? "+" : "\u2212") + root.durationText(Math.abs(d))
+  }
+
+  // ------------------------------------------------------------------ topic group actions
+  property bool addingGroup: false
+  property string newGroupName: ""
+  property string newGroupColor: Model.GROUP_PALETTE[0]
+  property string newGroupIcon: "folder"
+  property string editingGroupId: ""
+  property string editGroupName: ""
+  property string confirmDeleteGroupId: ""
+  property bool confirmResetGroups: false
+  property string addingRuleForGroup: ""
+  property int editingRuleIndex: -1
+  property string ruleDraftField: "topic"
+  property string ruleDraftMatch: "contains"
+  property string ruleDraftText: ""
+  readonly property string ruleDraftError: {
+    if (root.ruleDraftText.length === 0) return ""
+    if (root.ruleDraftText.length > 80) return root.tx("Pattern must be at most 80 characters.")
+    if (root.ruleDraftMatch === "regex") {
+      var err = Model.validateRegex(root.ruleDraftText)
+      return err !== "" ? root.tx("Invalid regular expression") + ": " + err : ""
+    }
+    return ""
+  }
+  function openAddGroup() {
+    root.addingGroup = true
+    root.editingGroupId = ""
+    root.confirmDeleteGroupId = ""
+    root.newGroupName = ""
+    root.newGroupColor = Model.GROUP_PALETTE[root.topicGroups.length % Model.GROUP_PALETTE.length]
+    root.newGroupIcon = "folder"
+  }
+  function submitAddGroup() {
+    var name = root.newGroupName.trim()
+    if (name === "") return
+    root.settingsMessage = ""
+    root.send({ cmd: "topic_group_add", name: name, color: root.newGroupColor, icon: root.newGroupIcon },
+              { cmd: "topic_group_add" })
+  }
+  function toggleEditGroup(g) {
+    root.addingGroup = false
+    root.confirmDeleteGroupId = ""
+    root.addingRuleForGroup = ""
+    root.editingRuleIndex = -1
+    if (root.editingGroupId === g.id) { root.editingGroupId = ""; return }
+    root.editingGroupId = g.id
+    root.editGroupName = g.raw_name !== "" ? g.raw_name : root.groupDisplayName(g)
+  }
+  function saveGroupRename(gid) {
+    root.settingsMessage = ""
+    root.send({ cmd: "topic_group_update", group_id: gid, name: root.editGroupName },
+              { cmd: "topic_group_update", groupId: gid })
+  }
+  function setGroupColor(gid, color) {
+    root.settingsMessage = ""
+    root.send({ cmd: "topic_group_update", group_id: gid, color: color },
+              { cmd: "topic_group_update", groupId: gid })
+  }
+  function setGroupIcon(gid, icon) {
+    root.settingsMessage = ""
+    root.send({ cmd: "topic_group_update", group_id: gid, icon: icon },
+              { cmd: "topic_group_update", groupId: gid })
+  }
+  function moveGroup(gid, dir) {
+    root.settingsMessage = ""
+    root.send({ cmd: "topic_group_move", group_id: gid, direction: dir },
+              { cmd: "topic_group_move", groupId: gid })
+  }
+  function deleteGroup(gid) {
+    if (root.confirmDeleteGroupId !== gid) { root.confirmDeleteGroupId = gid; root.settingsMessage = ""; return }
+    root.confirmDeleteGroupId = ""
+    root.send({ cmd: "topic_group_delete", group_id: gid, confirm: true },
+              { cmd: "topic_group_delete", groupId: gid })
+  }
+  function resetTopicGroups() {
+    if (!root.confirmResetGroups) { root.confirmResetGroups = true; root.settingsMessage = ""; return }
+    root.confirmResetGroups = false
+    root.editingGroupId = ""
+    root.addingGroup = false
+    root.send({ cmd: "topic_groups_reset" }, { cmd: "topic_groups_reset" })
+  }
+  function pinTopic(topicOrId, isHexId, groupId) {
+    var payload = { cmd: "topic_group_pin", group_id: (groupId === "" || groupId === "uncategorised") ? null : groupId }
+    if (isHexId) payload.topic_id = topicOrId
+    else payload.topic = topicOrId
+    root.send(payload, { cmd: "topic_group_pin" })
+  }
+  function startAddRule(gid) {
+    root.addingRuleForGroup = gid
+    root.editingRuleIndex = -1
+    root.ruleDraftField = "topic"
+    root.ruleDraftMatch = "contains"
+    root.ruleDraftText = ""
+  }
+  function startEditRule(gid, idx, rule) {
+    root.addingRuleForGroup = gid
+    root.editingRuleIndex = idx
+    root.ruleDraftField = rule.field || "topic"
+    root.ruleDraftMatch = rule.match || "contains"
+    root.ruleDraftText = rule.text || ""
+  }
+  function saveRule(gid) {
+    if (root.ruleDraftText.trim() === "" || root.ruleDraftError !== "") return
+    root.settingsMessage = ""
+    if (root.editingRuleIndex >= 0) {
+      root.send({ cmd: "topic_group_rule_update", group_id: gid, index: root.editingRuleIndex,
+                  field: root.ruleDraftField, match: root.ruleDraftMatch, text: root.ruleDraftText },
+                { cmd: "topic_group_rule_update", groupId: gid })
+    } else {
+      root.send({ cmd: "topic_group_rule_add", group_id: gid,
+                  field: root.ruleDraftField, match: root.ruleDraftMatch, text: root.ruleDraftText },
+                { cmd: "topic_group_rule_add", groupId: gid })
+    }
+  }
+  function deleteRule(gid, idx) {
+    root.settingsMessage = ""
+    root.send({ cmd: "topic_group_rule_delete", group_id: gid, index: idx },
+              { cmd: "topic_group_rule_delete", groupId: gid })
+  }
+  function ruleFieldLabel(field) {
+    if (field === "title") return root.tx("Title")
+    if (field === "agent") return root.tx("Agent")
+    return root.tx("Topic")
+  }
+  function ruleMatchLabel(match) {
+    if (match === "is") return root.tx("Equals")
+    if (match === "regex") return root.tx("Regex")
+    return root.tx("Contains")
   }
 
   // ------------------------------------------------------------------ settings
@@ -901,15 +1192,73 @@ PanelKeyCatcher {
     }
   }
 
-  // A finished work: title, time, agent and topic, summary; a click shows all of
-  // the summary, the highlights and the token counts.
+  // Single-line themed text field that cooperates with PanelKeyCatcher.
+  component PlainTextField: Rectangle {
+    id: tf
+    property string text: ""
+    property string placeholder: ""
+    property int maximumLength: 80
+    signal edited(string value)
+    signal accepted()
+    height: Style.font.caption + Style.space(12)
+    radius: root.corners.control
+    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+    border.width: 1
+    border.color: input.activeFocus ? Commons.Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.22)
+    clip: true
+    Text {
+      visible: input.text === "" && tf.placeholder !== ""
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      textFormat: Text.PlainText
+      text: tf.placeholder
+      elide: Text.ElideRight
+      color: root.dim
+      font.family: root.font
+      font.pixelSize: Style.font.caption
+    }
+    TextInput {
+      id: input
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      text: tf.text
+      maximumLength: tf.maximumLength
+      color: root.fg
+      selectionColor: Commons.Color.accent
+      selectedTextColor: Commons.Color.popups.background
+      font.family: root.font
+      font.pixelSize: Style.font.caption
+      selectByMouse: true
+      onTextEdited: tf.edited(text)
+      onAccepted: tf.accepted()
+      onActiveFocusChanged: root.textInputActive = activeFocus
+      Keys.onEscapePressed: {
+        input.focus = false
+        root.forceActiveFocus()
+      }
+      Component.onDestruction: if (input.activeFocus) root.textInputActive = false
+    }
+  }
+
+  // A finished work: title, time, agent and topic chip, summary; a click shows all of
+  // the summary, the highlights and the token counts. Clicking the topic chip offers
+  // "Put into group…" (pins the topic to the chosen group).
   component WorkCard: Rectangle {
     id: card
     property var work: ({})
     property bool compact: false
     readonly property bool open: root.expanded[card.work.id] === true
+    readonly property bool pickerOpen: root.cardGroupPickerId === card.work.id
     readonly property var highlights: card.work.highlights || []
     readonly property string extra: root.tokensText(card.work)
+    readonly property string workGroup: card.work.group || "uncategorised"
+    readonly property color workGroupColor: root.groupColor(card.workGroup)
     width: parent ? parent.width : 300
     height: cardColumn.implicitHeight + Style.space(12)
     radius: root.corners.radius
@@ -929,7 +1278,7 @@ PanelKeyCatcher {
       x: Style.space(10)
       y: Style.space(6)
       width: parent.width - Style.space(20)
-      spacing: Style.space(2)
+      spacing: Style.space(3)
       Item {
         width: parent.width
         height: cardTitle.implicitHeight
@@ -955,21 +1304,20 @@ PanelKeyCatcher {
           font.pixelSize: Style.font.caption
         }
       }
-      Item {
+      Flow {
+        id: cardMetaRow
         width: parent.width
-        height: cardMeta.implicitHeight
+        spacing: Style.space(6)
         Text {
           id: cardMeta
-          width: parent.width - (cardBadge.visible ? cardBadge.width + Style.space(6) : 0)
           textFormat: Text.PlainText
-          elide: Text.ElideRight
-          text: "● " + [card.work.agent || root.t("unknownAgent"), card.work.topic || "",
-                            root.durationText(card.work.active_seconds), root.outcomeText(card.work.outcome)]
+          text: "● " + [card.work.agent || root.t("unknownAgent"),
+                        root.durationText(card.work.active_seconds),
+                        root.outcomeText(card.work.outcome)]
             .filter(function(x) { return x !== "" }).join(" · ")
           color: root.dim
           font.family: root.font
           font.pixelSize: Style.font.caption
-          // The dot in the agent's colour (also used on the timeline and in Stats).
           Text {
             textFormat: Text.PlainText
             text: "●"
@@ -978,12 +1326,123 @@ PanelKeyCatcher {
             font.pixelSize: Style.font.caption
           }
         }
+        // Topic chip showing the group colour; clicking opens "Put into group…".
+        Rectangle {
+          id: topicChip
+          visible: !!(card.work.topic && card.work.topic !== "")
+          height: topicChipText.implicitHeight + Style.space(2)
+          width: Math.min(cardColumn.width, topicChipText.implicitWidth + Style.space(12))
+          radius: Math.min(root.corners.small, height / 2)
+          color: Qt.rgba(card.workGroupColor.r, card.workGroupColor.g, card.workGroupColor.b,
+                         chipArea.containsMouse || card.pickerOpen ? 0.24 : 0.14)
+          border.width: 1
+          border.color: Qt.rgba(card.workGroupColor.r, card.workGroupColor.g, card.workGroupColor.b, 0.55)
+          Text {
+            id: topicChipText
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth, topicChip.width - Style.space(10))
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            text: "● " + (card.work.topic || "")
+            color: root.fg
+            font.family: root.font
+            font.pixelSize: Style.font.caption * 0.92
+            Text {
+              textFormat: Text.PlainText
+              text: "●"
+              color: card.workGroupColor
+              font.family: root.font
+              font.pixelSize: Style.font.caption * 0.92
+            }
+          }
+          MouseArea {
+            id: chipArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: function(mouse) {
+              mouse.accepted = true
+              root.cardGroupPickerId = card.pickerOpen ? "" : card.work.id
+            }
+          }
+          PanelToolTip {
+            visible: chipArea.containsMouse && !card.pickerOpen
+            text: root.groupNameById(card.workGroup) + "\n" + root.tx("Put into group…")
+            fontFamily: root.font
+          }
+        }
         BillingBadge {
           id: cardBadge
-          anchors.right: parent.right
-          anchors.verticalCenter: cardMeta.verticalCenter
           kind: card.work.billing || ""
           plan: card.work.billing_plan || ""
+        }
+      }
+      // Inline "Put into group…" picker (always pins the topic to the chosen group).
+      Rectangle {
+        visible: card.pickerOpen
+        width: parent.width
+        height: pickerCol.implicitHeight + Style.space(10)
+        radius: root.corners.small
+        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+        border.width: 1
+        border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
+        MouseArea { anchors.fill: parent; onClicked: function(m) { m.accepted = true } }
+        Column {
+          id: pickerCol
+          x: Style.space(8)
+          y: Style.space(5)
+          width: parent.width - Style.space(16)
+          spacing: Style.space(4)
+          Caption {
+            width: parent.width
+            text: root.tx("Always assign this topic to:")
+            color: root.fg
+            font.bold: true
+          }
+          Flow {
+            width: parent.width
+            spacing: Style.space(4)
+            Repeater {
+              model: root.topicGroups
+              Button {
+                required property var modelData
+                readonly property bool selected: card.workGroup === modelData.id
+                text: root.groupDisplayName(modelData)
+                iconText: Model.groupIconGlyph(modelData.icon)
+                bordered: true
+                radius: root.corners.control
+                fontSize: Style.font.caption
+                iconSize: Style.font.caption
+                foreground: selected ? Commons.Color.accent : modelData.color
+                fontFamily: root.font
+                onClicked: {
+                  root.pinTopic(card.work.topic || "General", false, modelData.id)
+                  root.cardGroupPickerId = ""
+                }
+              }
+            }
+            Button {
+              text: root.tx("Unpin (use rules)")
+              bordered: true
+              radius: root.corners.control
+              fontSize: Style.font.caption
+              foreground: root.dim
+              fontFamily: root.font
+              onClicked: {
+                root.pinTopic(card.work.topic || "General", false, null)
+                root.cardGroupPickerId = ""
+              }
+            }
+            Button {
+              text: root.tx("Cancel")
+              bordered: true
+              radius: root.corners.control
+              fontSize: Style.font.caption
+              foreground: root.dim
+              fontFamily: root.font
+              onClicked: root.cardGroupPickerId = ""
+            }
+          }
         }
       }
       Text {
@@ -1174,7 +1633,7 @@ PanelKeyCatcher {
     }
   }
 
-  // Copy as text and Save (History: at the bottom, or in the filter line when wide).
+  // Copy as text, Save Markdown and Export CSV (History: at the bottom, or in the filter line when wide).
   component HistoryActions: Row {
     spacing: Style.space(8)
     Button {
@@ -1196,7 +1655,17 @@ PanelKeyCatcher {
       foreground: root.fg
       fontFamily: root.font
       tooltipText: root.tn("saveTip", root.historyDays)
-      onClicked: root.saveHistory()
+      onClicked: root.saveHistory("markdown")
+    }
+    Button {
+      text: root.tx("Export CSV")
+      iconText: "\u{F0219}"
+      bordered: true
+      radius: root.corners.control
+      foreground: root.fg
+      fontFamily: root.font
+      tooltipText: root.tx("Save the current view as a CSV spreadsheet")
+      onClicked: root.saveHistory("csv")
     }
   }
 
@@ -1966,6 +2435,7 @@ PanelKeyCatcher {
                   id: topicRow
                   required property var modelData
                   readonly property bool confirming: root.topicConfirmKey === topicRow.modelData.id
+                  readonly property var gInfo: root.topicGroupMap[topicRow.modelData.id] || ({ group: "uncategorised", color: Model.UNCATEGORISED_COLOR, pinned: false })
                   x: root.settingsLabelWidth + Style.space(10)
                   width: topicsSection.width - root.settingsLabelWidth - Style.space(10)
                   spacing: Style.space(4)
@@ -1980,12 +2450,19 @@ PanelKeyCatcher {
                       anchors.verticalCenter: parent.verticalCenter
                       textFormat: Text.PlainText
                       elide: Text.ElideRight
-                      text: topicRow.modelData.works > 0
+                      text: "● " + (topicRow.modelData.works > 0
                         ? topicRow.modelData.topic + " · " + root.tn("worksN", topicRow.modelData.works)
-                        : topicRow.modelData.topic
+                        : topicRow.modelData.topic)
                       color: topicRow.modelData.muted ? root.dim : root.fg
                       font.family: root.font
                       font.pixelSize: Style.font.caption
+                      Text {
+                        textFormat: Text.PlainText
+                        text: "●"
+                        color: topicRow.gInfo.color || Model.UNCATEGORISED_COLOR
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                      }
                     }
                     Text {
                       id: topicState
@@ -2010,6 +2487,35 @@ PanelKeyCatcher {
                       onToggled: root.setTopicRecorded(topicRow.modelData, topicRow.modelData.muted)
                     }
                   }
+                  Row {
+                    spacing: Style.space(6)
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: root.tx("Group") + ":"
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption * 0.92
+                    }
+                    CompactDropdown {
+                      id: topicGroupPicker
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Math.min(fitWidth, Math.max(Style.space(120), topicRow.width - Style.space(60)))
+                      fontSize: Style.font.caption * 0.92
+                      rowHeight: Style.font.caption + Style.space(8)
+                      popupRowHeight: Style.font.caption + Style.space(10)
+                      controlRadius: root.corners.control
+                      popupRadius: root.corners.radius
+                      showLabel: false
+                      fontFamily: root.font
+                      options: root.topicAssignOptions()
+                      value: topicRow.gInfo.group || "uncategorised"
+                      onChanged: function(picked) {
+                        root.pinTopic(topicRow.modelData.id, true, picked)
+                        topicGroupPicker.value = Qt.binding(function() { return topicRow.gInfo.group || "uncategorised" })
+                      }
+                    }
+                  }
                   Button {
                     visible: topicRow.modelData.muted && topicRow.modelData.works > 0
                     text: topicRow.confirming ? root.tn("topicDeleteReally", topicRow.modelData.works)
@@ -2028,6 +2534,629 @@ PanelKeyCatcher {
                     width: topicRow.width
                     text: root.t("topicDeleteHint")
                     color: Commons.Color.urgent
+                  }
+                }
+              }
+            }
+
+            PanelSeparator { width: parent.width; foreground: root.fg }
+
+            // Topic groups (shared config.json "topic_groups"): order = display and rule priority.
+            Column {
+              id: topicGroupsSection
+              width: parent.width
+              spacing: Style.space(8)
+              Row {
+                spacing: Style.space(10)
+                Text {
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.tx("Topic groups")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                Caption {
+                  width: topicGroupsSection.width - root.settingsLabelWidth - Style.space(10)
+                  text: root.tx("Group topics by pinning them or matching rules. Order sets priority.")
+                }
+              }
+
+              Flow {
+                x: root.settingsLabelWidth + Style.space(10)
+                width: topicGroupsSection.width - x
+                spacing: Style.space(6)
+                Button {
+                  text: root.tx("Add group")
+                  iconText: "\u{F0415}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.fg
+                  fontFamily: root.font
+                  fontSize: Style.font.caption
+                  iconSize: Style.font.caption
+                  enabled: root.topicGroups.length < 32
+                  onClicked: root.openAddGroup()
+                }
+                Button {
+                  text: root.confirmResetGroups ? root.tx("Really reset?") : root.tx("Reset to default grouping")
+                  iconText: "\u{F0450}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.confirmResetGroups ? Commons.Color.urgent : root.fg
+                  fontFamily: root.font
+                  fontSize: Style.font.caption
+                  iconSize: Style.font.caption
+                  enabled: root.topicGroupsCustom
+                  onClicked: root.resetTopicGroups()
+                }
+              }
+              Caption {
+                visible: root.confirmResetGroups
+                x: root.settingsLabelWidth + Style.space(10)
+                width: topicGroupsSection.width - x
+                text: root.tx("Own groups, colours, pinned topics and rules will be removed; the default groups and rules come back.")
+                color: Commons.Color.urgent
+              }
+
+              // Inline "Add group" form
+              Rectangle {
+                visible: root.addingGroup
+                x: root.settingsLabelWidth + Style.space(10)
+                width: topicGroupsSection.width - x
+                height: addGroupCol.implicitHeight + Style.space(14)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
+                Column {
+                  id: addGroupCol
+                  x: Style.space(10)
+                  y: Style.space(7)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(6)
+                  PlainTextField {
+                    width: parent.width
+                    text: root.newGroupName
+                    placeholder: root.tx("Group name")
+                    maximumLength: 40
+                    onEdited: function(v) { root.newGroupName = v }
+                    onAccepted: root.submitAddGroup()
+                  }
+                  Caption { width: parent.width; text: root.tx("Colour") }
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(6)
+                    Repeater {
+                      model: Model.GROUP_PALETTE
+                      Rectangle {
+                        required property var modelData
+                        width: Style.space(18)
+                        height: width
+                        radius: width / 2
+                        color: modelData
+                        border.width: root.newGroupColor === modelData ? Style.space(2) : 1
+                        border.color: root.newGroupColor === modelData ? root.fg : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.newGroupColor = modelData
+                        }
+                      }
+                    }
+                  }
+                  Caption { width: parent.width; text: root.tx("Symbol") }
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Repeater {
+                      model: Model.GROUP_ICONS
+                      Rectangle {
+                        required property var modelData
+                        width: Style.space(24)
+                        height: Style.space(22)
+                        radius: root.corners.control
+                        color: root.newGroupIcon === modelData ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : "transparent"
+                        border.width: 1
+                        border.color: root.newGroupIcon === modelData ? Commons.Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16)
+                        Text {
+                          anchors.centerIn: parent
+                          textFormat: Text.PlainText
+                          text: Model.groupIconGlyph(modelData)
+                          color: root.newGroupIcon === modelData ? Commons.Color.accent : root.fg
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.newGroupIcon = modelData
+                        }
+                      }
+                    }
+                  }
+                  Row {
+                    spacing: Style.space(6)
+                    Button {
+                      text: root.tx("Save")
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.fg
+                      fontFamily: root.font
+                      fontSize: Style.font.caption
+                      enabled: root.newGroupName.trim() !== ""
+                      onClicked: root.submitAddGroup()
+                    }
+                    Button {
+                      text: root.tx("Cancel")
+                      bordered: true
+                      radius: root.corners.control
+                      foreground: root.dim
+                      fontFamily: root.font
+                      fontSize: Style.font.caption
+                      onClicked: root.addingGroup = false
+                    }
+                  }
+                }
+              }
+
+              Caption {
+                visible: root.topicGroups.length === 0
+                x: root.settingsLabelWidth + Style.space(10)
+                width: topicGroupsSection.width - x
+                text: root.tx("No topic groups configured.")
+              }
+
+              // List of groups with move, edit, delete, pinned topics, and rules
+              Repeater {
+                model: root.topicGroups
+                Rectangle {
+                  id: groupCard
+                  required property var modelData
+                  required property int index
+                  readonly property bool isEditing: root.editingGroupId === groupCard.modelData.id
+                  readonly property bool confirmingDelete: root.confirmDeleteGroupId === groupCard.modelData.id
+                  readonly property var pinnedList: groupCard.modelData.topics || []
+                  readonly property var ruleList: groupCard.modelData.rules || []
+                  x: root.settingsLabelWidth + Style.space(10)
+                  width: topicGroupsSection.width - x
+                  height: groupCardCol.implicitHeight + Style.space(12)
+                  radius: root.corners.radius
+                  color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, groupCard.isEditing ? 0.06 : 0.03)
+                  border.width: 1
+                  border.color: groupCard.isEditing ? Commons.Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+
+                  Column {
+                    id: groupCardCol
+                    x: Style.space(8)
+                    y: Style.space(6)
+                    width: parent.width - Style.space(16)
+                    spacing: Style.space(6)
+
+                    // Group header row
+                    Item {
+                      width: parent.width
+                      height: Math.max(groupHeaderInfo.implicitHeight, groupHeaderBtns.implicitHeight)
+                      Column {
+                        id: groupHeaderInfo
+                        anchors.left: parent.left
+                        anchors.right: groupHeaderBtns.left
+                        anchors.rightMargin: Style.space(6)
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.space(1)
+                        Text {
+                          width: parent.width
+                          textFormat: Text.PlainText
+                          elide: Text.ElideRight
+                          text: "● " + Model.groupIconGlyph(groupCard.modelData.icon) + " " + root.groupDisplayName(groupCard.modelData)
+                          color: root.fg
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                          Text {
+                            textFormat: Text.PlainText
+                            text: "●"
+                            color: groupCard.modelData.color || Model.UNCATEGORISED_COLOR
+                            font.family: root.font
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                          }
+                        }
+                        Caption {
+                          width: parent.width
+                          elide: Text.ElideRight
+                          wrapMode: Text.NoWrap
+                          text: root.tx("{0} pinned · {1} rules", [groupCard.pinnedList.length, groupCard.ruleList.length])
+                        }
+                      }
+                      Row {
+                        id: groupHeaderBtns
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.space(3)
+                        Button {
+                          text: "↑"
+                          bordered: true
+                          radius: root.corners.control
+                          fontSize: Style.font.caption * 0.9
+                          horizontalPadding: Style.space(5)
+                          verticalPadding: Style.space(1)
+                          foreground: root.fg
+                          fontFamily: root.font
+                          enabled: groupCard.index > 0
+                          tooltipText: root.tx("Move up")
+                          onClicked: root.moveGroup(groupCard.modelData.id, "up")
+                        }
+                        Button {
+                          text: "↓"
+                          bordered: true
+                          radius: root.corners.control
+                          fontSize: Style.font.caption * 0.9
+                          horizontalPadding: Style.space(5)
+                          verticalPadding: Style.space(1)
+                          foreground: root.fg
+                          fontFamily: root.font
+                          enabled: groupCard.index < root.topicGroups.length - 1
+                          tooltipText: root.tx("Move down")
+                          onClicked: root.moveGroup(groupCard.modelData.id, "down")
+                        }
+                        Button {
+                          text: groupCard.isEditing ? "▾" : "▸"
+                          bordered: true
+                          radius: root.corners.control
+                          fontSize: Style.font.caption * 0.9
+                          horizontalPadding: Style.space(6)
+                          verticalPadding: Style.space(1)
+                          foreground: groupCard.isEditing ? Commons.Color.accent : root.fg
+                          fontFamily: root.font
+                          tooltipText: root.tx("Edit")
+                          onClicked: root.toggleEditGroup(groupCard.modelData)
+                        }
+                        Button {
+                          iconText: "\u{F0A7A}"
+                          bordered: true
+                          radius: root.corners.control
+                          iconSize: Style.font.caption * 0.95
+                          horizontalPadding: Style.space(5)
+                          verticalPadding: Style.space(1)
+                          foreground: groupCard.confirmingDelete ? Commons.Color.urgent : root.fg
+                          fontFamily: root.font
+                          tooltipText: groupCard.confirmingDelete ? root.tx("Really delete?") : root.tx("Delete")
+                          onClicked: root.deleteGroup(groupCard.modelData.id)
+                        }
+                      }
+                    }
+
+                    // Confirm delete banner
+                    Row {
+                      visible: groupCard.confirmingDelete
+                      spacing: Style.space(6)
+                      Button {
+                        text: root.tx("Really delete?")
+                        bordered: true
+                        radius: root.corners.control
+                        fontSize: Style.font.caption
+                        foreground: Commons.Color.urgent
+                        fontFamily: root.font
+                        onClicked: root.deleteGroup(groupCard.modelData.id)
+                      }
+                      Button {
+                        text: root.tx("Cancel")
+                        bordered: true
+                        radius: root.corners.control
+                        fontSize: Style.font.caption
+                        foreground: root.dim
+                        fontFamily: root.font
+                        onClicked: root.confirmDeleteGroupId = ""
+                      }
+                    }
+                    Caption {
+                      visible: groupCard.confirmingDelete
+                      width: parent.width
+                      text: root.tx("Its topics become Uncategorised.")
+                      color: Commons.Color.urgent
+                    }
+
+                    // Expanded group editor (rename, colour, symbol, pinned topics, rules)
+                    Column {
+                      visible: groupCard.isEditing
+                      width: parent.width
+                      spacing: Style.space(8)
+
+                      PanelSeparator { width: parent.width; foreground: root.fg }
+
+                      // Rename
+                      Row {
+                        width: parent.width
+                        spacing: Style.space(6)
+                        PlainTextField {
+                          width: Math.max(Style.space(80), parent.width - renameSaveBtn.width - Style.space(6))
+                          text: root.editGroupName
+                          placeholder: root.tx("Group name")
+                          maximumLength: 40
+                          onEdited: function(v) { root.editGroupName = v }
+                          onAccepted: root.saveGroupRename(groupCard.modelData.id)
+                        }
+                        Button {
+                          id: renameSaveBtn
+                          text: root.tx("Save")
+                          bordered: true
+                          radius: root.corners.control
+                          fontSize: Style.font.caption
+                          foreground: root.fg
+                          fontFamily: root.font
+                          onClicked: root.saveGroupRename(groupCard.modelData.id)
+                        }
+                      }
+
+                      // Colour picker
+                      Caption { width: parent.width; text: root.tx("Colour") }
+                      Flow {
+                        width: parent.width
+                        spacing: Style.space(6)
+                        Repeater {
+                          model: Model.GROUP_PALETTE
+                          Rectangle {
+                            required property var modelData
+                            width: Style.space(18)
+                            height: width
+                            radius: width / 2
+                            color: modelData
+                            border.width: groupCard.modelData.color === modelData ? Style.space(2) : 1
+                            border.color: groupCard.modelData.color === modelData ? root.fg : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
+                            MouseArea {
+                              anchors.fill: parent
+                              cursorShape: Qt.PointingHandCursor
+                              onClicked: root.setGroupColor(groupCard.modelData.id, modelData)
+                            }
+                          }
+                        }
+                      }
+
+                      // Symbol picker
+                      Caption { width: parent.width; text: root.tx("Symbol") }
+                      Flow {
+                        width: parent.width
+                        spacing: Style.space(4)
+                        Repeater {
+                          model: Model.GROUP_ICONS
+                          Rectangle {
+                            required property var modelData
+                            width: Style.space(24)
+                            height: Style.space(22)
+                            radius: root.corners.control
+                            color: groupCard.modelData.icon === modelData ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : "transparent"
+                            border.width: 1
+                            border.color: groupCard.modelData.icon === modelData ? Commons.Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16)
+                            Text {
+                              anchors.centerIn: parent
+                              textFormat: Text.PlainText
+                              text: Model.groupIconGlyph(modelData)
+                              color: groupCard.modelData.icon === modelData ? Commons.Color.accent : root.fg
+                              font.family: root.font
+                              font.pixelSize: Style.font.caption
+                            }
+                            MouseArea {
+                              anchors.fill: parent
+                              cursorShape: Qt.PointingHandCursor
+                              onClicked: root.setGroupIcon(groupCard.modelData.id, modelData)
+                            }
+                          }
+                        }
+                      }
+
+                      // Pinned topics
+                      Caption { width: parent.width; text: root.tx("Pinned topics"); font.bold: true }
+                      Caption {
+                        visible: groupCard.pinnedList.length === 0
+                        width: parent.width
+                        text: root.tx("No pinned topics")
+                      }
+                      Flow {
+                        visible: groupCard.pinnedList.length > 0
+                        width: parent.width
+                        spacing: Style.space(4)
+                        Repeater {
+                          model: groupCard.pinnedList
+                          Button {
+                            required property var modelData
+                            text: modelData.key + " ×"
+                            bordered: true
+                            radius: root.corners.control
+                            fontSize: Style.font.caption * 0.9
+                            foreground: root.fg
+                            fontFamily: root.font
+                            tooltipText: root.tx("Remove")
+                            onClicked: root.pinTopic(modelData.id, true, null)
+                          }
+                        }
+                      }
+
+                      // Rules
+                      Item {
+                        width: parent.width
+                        height: Math.max(rulesHdr.implicitHeight, addRuleBtn.implicitHeight)
+                        Caption {
+                          id: rulesHdr
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: root.tx("Rules")
+                          font.bold: true
+                        }
+                        Button {
+                          id: addRuleBtn
+                          anchors.right: parent.right
+                          text: root.tx("Add rule")
+                          iconText: "\u{F0415}"
+                          bordered: true
+                          radius: root.corners.control
+                          fontSize: Style.font.caption * 0.9
+                          iconSize: Style.font.caption * 0.9
+                          foreground: root.fg
+                          fontFamily: root.font
+                          enabled: groupCard.ruleList.length < 20
+                          onClicked: root.startAddRule(groupCard.modelData.id)
+                        }
+                      }
+                      Caption {
+                        visible: groupCard.ruleList.length === 0 && root.addingRuleForGroup !== groupCard.modelData.id
+                        width: parent.width
+                        text: root.tx("No rules")
+                      }
+                      Repeater {
+                        model: groupCard.ruleList
+                        Item {
+                          id: ruleItem
+                          required property var modelData
+                          required property int index
+                          width: groupCardCol.width
+                          height: Math.max(ruleDesc.implicitHeight, ruleBtns.implicitHeight)
+                          Text {
+                            id: ruleDesc
+                            anchors.left: parent.left
+                            anchors.right: ruleBtns.left
+                            anchors.rightMargin: Style.space(6)
+                            anchors.verticalCenter: parent.verticalCenter
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            text: root.ruleFieldLabel(ruleItem.modelData.field) + " · "
+                              + root.ruleMatchLabel(ruleItem.modelData.match) + " · " + ruleItem.modelData.text
+                            color: root.fg
+                            font.family: root.font
+                            font.pixelSize: Style.font.caption * 0.92
+                          }
+                          Row {
+                            id: ruleBtns
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Style.space(3)
+                            Button {
+                              text: root.tx("Edit")
+                              bordered: true
+                              radius: root.corners.control
+                              fontSize: Style.font.caption * 0.85
+                              horizontalPadding: Style.space(5)
+                              verticalPadding: Style.space(1)
+                              foreground: root.fg
+                              fontFamily: root.font
+                              onClicked: root.startEditRule(groupCard.modelData.id, ruleItem.index, ruleItem.modelData)
+                            }
+                            Button {
+                              text: "×"
+                              bordered: true
+                              radius: root.corners.control
+                              fontSize: Style.font.caption * 0.85
+                              horizontalPadding: Style.space(5)
+                              verticalPadding: Style.space(1)
+                              foreground: root.dim
+                              fontFamily: root.font
+                              tooltipText: root.tx("Remove")
+                              onClicked: root.deleteRule(groupCard.modelData.id, ruleItem.index)
+                            }
+                          }
+                        }
+                      }
+
+                      // Inline add/edit rule form (with live regex validation)
+                      Rectangle {
+                        visible: root.addingRuleForGroup === groupCard.modelData.id
+                        width: parent.width
+                        height: ruleFormCol.implicitHeight + Style.space(10)
+                        radius: root.corners.small
+                        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05)
+                        border.width: 1
+                        border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16)
+                        Column {
+                          id: ruleFormCol
+                          x: Style.space(8)
+                          y: Style.space(5)
+                          width: parent.width - Style.space(16)
+                          spacing: Style.space(5)
+                          Flow {
+                            width: parent.width
+                            spacing: Style.space(6)
+                            CompactDropdown {
+                              id: ruleFieldPicker
+                              width: fitWidth
+                              fontSize: Style.font.caption * 0.92
+                              rowHeight: Style.font.caption + Style.space(8)
+                              popupRowHeight: Style.font.caption + Style.space(10)
+                              controlRadius: root.corners.control
+                              popupRadius: root.corners.radius
+                              showLabel: false
+                              fontFamily: root.font
+                              options: [
+                                { value: "topic", label: root.tx("Topic") },
+                                { value: "title", label: root.tx("Title") },
+                                { value: "agent", label: root.tx("Agent") }
+                              ]
+                              value: root.ruleDraftField
+                              onChanged: function(v) {
+                                root.ruleDraftField = v
+                                ruleFieldPicker.value = Qt.binding(function() { return root.ruleDraftField })
+                              }
+                            }
+                            CompactDropdown {
+                              id: ruleMatchPicker
+                              width: fitWidth
+                              fontSize: Style.font.caption * 0.92
+                              rowHeight: Style.font.caption + Style.space(8)
+                              popupRowHeight: Style.font.caption + Style.space(10)
+                              controlRadius: root.corners.control
+                              popupRadius: root.corners.radius
+                              showLabel: false
+                              fontFamily: root.font
+                              options: [
+                                { value: "contains", label: root.tx("Contains") },
+                                { value: "is", label: root.tx("Equals") },
+                                { value: "regex", label: root.tx("Regex") }
+                              ]
+                              value: root.ruleDraftMatch
+                              onChanged: function(v) {
+                                root.ruleDraftMatch = v
+                                ruleMatchPicker.value = Qt.binding(function() { return root.ruleDraftMatch })
+                              }
+                            }
+                          }
+                          PlainTextField {
+                            width: parent.width
+                            text: root.ruleDraftText
+                            placeholder: root.tx("Match text")
+                            maximumLength: 80
+                            onEdited: function(v) { root.ruleDraftText = v }
+                            onAccepted: root.saveRule(groupCard.modelData.id)
+                          }
+                          Caption {
+                            visible: root.ruleDraftError !== ""
+                            width: parent.width
+                            text: root.ruleDraftError
+                            color: Commons.Color.urgent
+                          }
+                          Row {
+                            spacing: Style.space(6)
+                            Button {
+                              text: root.tx("Save")
+                              bordered: true
+                              radius: root.corners.control
+                              fontSize: Style.font.caption
+                              foreground: root.fg
+                              fontFamily: root.font
+                              enabled: root.ruleDraftText.trim() !== "" && root.ruleDraftError === ""
+                              onClicked: root.saveRule(groupCard.modelData.id)
+                            }
+                            Button {
+                              text: root.tx("Cancel")
+                              bordered: true
+                              radius: root.corners.control
+                              fontSize: Style.font.caption
+                              foreground: root.dim
+                              fontFamily: root.font
+                              onClicked: { root.addingRuleForGroup = ""; root.editingRuleIndex = -1 }
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
                 }
               }
@@ -2992,6 +4121,24 @@ PanelKeyCatcher {
                 }
               }
               CompactDropdown {
+                id: groupPicker
+                width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
+                fontSize: Style.font.caption
+                rowHeight: Style.font.caption + Style.space(12)
+                popupRowHeight: Style.font.caption + Style.space(14)
+                controlRadius: root.corners.control
+                popupRadius: root.corners.radius
+                showLabel: false
+                fontFamily: root.font
+                options: root.groupFilterOptions()
+                value: root.historyGroup === "" ? "*" : root.historyGroup
+                onChanged: function(picked) {
+                  root.historyGroup = picked === "*" ? "" : picked
+                  groupPicker.value = Qt.binding(function() { return root.historyGroup === "" ? "*" : root.historyGroup })
+                  root.requestHistory()
+                }
+              }
+              CompactDropdown {
                 id: topicPicker
                 width: Math.min(fitWidth, Math.max(Style.space(150), historyPage.width * 0.3))
                 fontSize: Style.font.caption
@@ -3042,6 +4189,129 @@ PanelKeyCatcher {
             wrapMode: Text.WrapAnywhere
             text: root.exportMessage
             color: root.exportUrgent ? Commons.Color.urgent : root.fg
+          }
+
+          // Uncategorised banner + "Sort now" list
+          Rectangle {
+            visible: root.uncategorisedTopics.length > 0
+            width: parent.width
+            height: uncatCol.implicitHeight + Style.space(12)
+            radius: root.corners.radius
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.045)
+            border.width: 1
+            border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16)
+            Column {
+              id: uncatCol
+              x: Style.space(10)
+              y: Style.space(6)
+              width: parent.width - Style.space(20)
+              spacing: Style.space(6)
+              Item {
+                width: parent.width
+                height: Math.max(uncatLabel.implicitHeight, sortNowBtn.implicitHeight)
+                Text {
+                  id: uncatLabel
+                  anchors.left: parent.left
+                  anchors.right: sortNowBtn.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  text: "● " + (root.uncategorisedTopics.length === 1
+                    ? root.tx("1 topic uncategorised")
+                    : root.tx("{0} topics uncategorised", [root.uncategorisedTopics.length]))
+                  color: root.fg
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "●"
+                    color: Model.UNCATEGORISED_COLOR
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                }
+                Button {
+                  id: sortNowBtn
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.sortNowOpen ? root.tx("Close") : root.tx("Sort now")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: root.sortNowOpen ? root.dim : Commons.Color.accent
+                  fontFamily: root.font
+                  onClicked: root.sortNowOpen = !root.sortNowOpen
+                }
+              }
+              Column {
+                visible: root.sortNowOpen
+                width: parent.width
+                spacing: Style.space(6)
+                PanelSeparator { width: parent.width; foreground: root.fg }
+                Caption {
+                  width: parent.width
+                  text: root.tx("Sort uncategorised topics")
+                  font.bold: true
+                }
+                Repeater {
+                  model: root.sortNowOpen ? root.uncategorisedTopics : []
+                  Item {
+                    id: uncatRow
+                    required property var modelData
+                    width: uncatCol.width
+                    height: Math.max(uncatTopicText.implicitHeight, uncatPicker.implicitHeight)
+                    Column {
+                      id: uncatTopicText
+                      anchors.left: parent.left
+                      anchors.right: uncatPicker.left
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(1)
+                      Text {
+                        width: parent.width
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        text: uncatRow.modelData.topic
+                        color: root.fg
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                      }
+                      Caption {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        wrapMode: Text.NoWrap
+                        text: root.tn("worksN", uncatRow.modelData.works) + " · " + root.durationText(uncatRow.modelData.active_seconds)
+                      }
+                    }
+                    CompactDropdown {
+                      id: uncatPicker
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Math.min(fitWidth, Math.max(Style.space(130), uncatCol.width * 0.48))
+                      fontSize: Style.font.caption * 0.92
+                      rowHeight: Style.font.caption + Style.space(8)
+                      popupRowHeight: Style.font.caption + Style.space(10)
+                      controlRadius: root.corners.control
+                      popupRadius: root.corners.radius
+                      showLabel: false
+                      fontFamily: root.font
+                      options: [{ value: "", label: root.tx("Choose group…") }].concat(
+                        root.topicGroups.map(function(g) { return { value: g.id, label: root.groupDisplayName(g) } })
+                      )
+                      value: ""
+                      onChanged: function(picked) {
+                        if (picked !== "") root.pinTopic(uncatRow.modelData.id, true, picked)
+                        uncatPicker.value = ""
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
 
           Caption {
@@ -3143,15 +4413,36 @@ PanelKeyCatcher {
             || (totals.cost_usd !== null && totals.cost_usd !== undefined)
           id: statsPage
 
-          Row {
-            spacing: Style.space(6)
-            PageTab { label: root.t("period7"); active: root.statsPeriod === "7d"; onActivated: root.setPeriod("7d") }
-            PageTab { label: root.t("period30"); active: root.statsPeriod === "30d"; onActivated: root.setPeriod("30d") }
-            PageTab { label: root.t("periodAll"); active: root.statsPeriod === "all"; onActivated: root.setPeriod("all") }
+          Flow {
+            width: parent.width
+            spacing: Style.space(8)
+            Row {
+              spacing: Style.space(6)
+              PageTab { label: root.t("period7"); active: root.statsPeriod === "7d"; onActivated: root.setPeriod("7d") }
+              PageTab { label: root.t("period30"); active: root.statsPeriod === "30d"; onActivated: root.setPeriod("30d") }
+              PageTab { label: root.t("periodAll"); active: root.statsPeriod === "all"; onActivated: root.setPeriod("all") }
+            }
+            CompactDropdown {
+              id: statsGroupPicker
+              width: Math.min(fitWidth, Math.max(Style.space(150), statsPage.width * 0.4))
+              fontSize: Style.font.caption
+              rowHeight: Style.font.caption + Style.space(12)
+              popupRowHeight: Style.font.caption + Style.space(14)
+              controlRadius: root.corners.control
+              popupRadius: root.corners.radius
+              showLabel: false
+              fontFamily: root.font
+              options: root.groupFilterOptions()
+              value: root.statsGroup === "" ? "*" : root.statsGroup
+              onChanged: function(picked) {
+                root.setStatsGroup(picked)
+                statsGroupPicker.value = Qt.binding(function() { return root.statsGroup === "" ? "*" : root.statsGroup })
+              }
+            }
           }
 
           Caption {
-            visible: root.statsLoading && root.statsPeriod !== "7d" && root.statsData === null
+            visible: root.statsLoading && (root.statsPeriod !== "7d" || root.statsGroup !== "") && root.statsData === null
             width: parent.width
             text: root.t("loading")
           }
@@ -3263,6 +4554,82 @@ PanelKeyCatcher {
                   label: modelData.key
                   value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
                   fraction: modelData.share || 0
+                  fill: modelData.color || root.groupColor(modelData.group)
+                }
+              }
+            }
+          }
+
+          // By group (bar + share, expandable to top topics).
+          Column {
+            id: byGroupSection
+            visible: (root.statsView.by_group || []).length > 0
+            width: parent.width
+            spacing: Style.space(6)
+            PanelSectionHeader { text: root.tx("By group").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+            Repeater {
+              model: root.statsView.by_group || []
+              Column {
+                id: groupStatRow
+                required property var modelData
+                readonly property var topicsList: groupStatRow.modelData.topics || []
+                readonly property bool isExpanded: root.expandedStatsGroup[groupStatRow.modelData.id] === true
+                readonly property string dispName: root.groupNameById(groupStatRow.modelData.id)
+                width: byGroupSection.width
+                spacing: Style.space(4)
+                Item {
+                  width: parent.width
+                  height: groupMeter.height
+                  Meter {
+                    id: groupMeter
+                    width: parent.width
+                    label: (groupStatRow.topicsList.length > 0 ? (groupStatRow.isExpanded ? "▾ " : "▸ ") : "")
+                      + Model.groupIconGlyph(groupStatRow.modelData.icon) + " " + groupStatRow.dispName
+                    value: root.durationText(groupStatRow.modelData.seconds !== undefined ? groupStatRow.modelData.seconds : groupStatRow.modelData.active_seconds)
+                      + " · " + Math.round((groupStatRow.modelData.share || 0) * 100) + "%"
+                    fraction: groupStatRow.modelData.share || 0
+                    fill: groupStatRow.modelData.color || root.groupColor(groupStatRow.modelData.id)
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    enabled: groupStatRow.topicsList.length > 0
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: root.toggleStatsGroupExpanded(groupStatRow.modelData.id)
+                  }
+                }
+                Column {
+                  visible: groupStatRow.isExpanded && groupStatRow.topicsList.length > 0
+                  x: Style.space(14)
+                  width: parent.width - Style.space(14)
+                  spacing: Style.space(3)
+                  Repeater {
+                    model: groupStatRow.isExpanded ? groupStatRow.topicsList : []
+                    Item {
+                      required property var modelData
+                      width: parent ? parent.width : 0
+                      height: subTopicLbl.implicitHeight
+                      Text {
+                        id: subTopicLbl
+                        width: parent.width - subTopicVal.implicitWidth - Style.space(8)
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        text: modelData.topic
+                        color: root.dim
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption * 0.92
+                      }
+                      Text {
+                        id: subTopicVal
+                        anchors.right: parent.right
+                        textFormat: Text.PlainText
+                        text: root.durationText(modelData.seconds || 0) + " · " + root.tn("worksN", modelData.works || 0)
+                          + (modelData.cost !== null && modelData.cost !== undefined ? " · $" + Number(modelData.cost).toFixed(2) : "")
+                        color: root.fg
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption * 0.92
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -3296,17 +4663,57 @@ PanelKeyCatcher {
             text: root.t("billStatsHint")
           }
 
-          // Stacked bars per day (colour = agent): the last seven days; on a wide
-          // panel with 30 days or All picked, the last 30 days, with guide lines.
-          PanelSectionHeader {
-            text: (chart.days === 30 ? root.t("period30") : root.t("last7")).toUpperCase()
-            foreground: root.fg
-            fontFamily: root.font
+          // Stacked bars per day (colour = agent or group, toggle remembered):
+          // the last seven days; on a wide panel with 30 days or All picked, 30 days.
+          Item {
+            width: parent.width
+            height: Math.max(dailyHeader.implicitHeight, chartModeRow.implicitHeight)
+            PanelSectionHeader {
+              id: dailyHeader
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              text: (chart.days === 30 ? root.t("period30") : root.t("last7")).toUpperCase()
+              foreground: root.fg
+              fontFamily: root.font
+            }
+            Row {
+              id: chartModeRow
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(4)
+              Caption {
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.tx("Colour by:")
+              }
+              Button {
+                text: root.t("byAgent")
+                bordered: true
+                radius: root.corners.control
+                fontSize: Style.font.caption * 0.88
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(1)
+                foreground: root.statsChartBy === "agent" ? Commons.Color.accent : root.dim
+                fontFamily: root.font
+                onClicked: root.setStatsChartBy("agent")
+              }
+              Button {
+                text: root.tx("By group")
+                bordered: true
+                radius: root.corners.control
+                fontSize: Style.font.caption * 0.88
+                horizontalPadding: Style.space(6)
+                verticalPadding: Style.space(1)
+                foreground: root.statsChartBy === "group" ? Commons.Color.accent : root.dim
+                fontFamily: root.font
+                onClicked: root.setStatsChartBy("group")
+              }
+            }
           }
           Item {
             id: chart
             readonly property int days: root.wide && root.statsPeriod !== "7d" && (root.statsView.daily || []).length > 7 ? 30 : 7
-            readonly property var series: Model.dailyBars(chart.days === 30 ? root.statsView.daily : root.stats7.daily, chart.days)
+            readonly property var dailySource: (root.statsPeriod === "7d" && root.statsGroup === "") ? root.stats7.daily : root.statsView.daily
+            readonly property var series: Model.dailyBars(chart.dailySource, chart.days, root.statsChartBy, root.groupColor)
             readonly property int count: Math.max(1, chart.series.bars.length)
             // Guide lines with their durations in a left gutter (wide only).
             readonly property bool guides: root.wide && chart.series.max > 0
@@ -3415,6 +4822,213 @@ PanelKeyCatcher {
                       : root.weekday(dayBar.modelData.day)
                     elide: Text.ElideRight
                     color: root.dim
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+            }
+          }
+
+          // Groups by week (stacked bars per ISO week).
+          Column {
+            id: weeklySection
+            readonly property var series: Model.weeklyBars(root.statsView.group_weekly || [], root.groupColor)
+            readonly property int count: Math.max(1, weeklySection.series.bars.length)
+            readonly property real barArea: root.wide ? Style.space(110) : Style.space(70)
+            visible: weeklySection.series.bars.length > 0
+            width: parent.width
+            spacing: Style.space(6)
+            PanelSectionHeader { text: root.tx("Groups by week").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+            Row {
+              id: weekBarsRow
+              width: parent.width
+              spacing: Style.space(6)
+              Repeater {
+                model: weeklySection.series.bars
+                Column {
+                  id: weekBar
+                  required property var modelData
+                  width: weekBarsRow ? (weekBarsRow.width - weekBarsRow.spacing * (weeklySection.count - 1)) / weeklySection.count : 0
+                  spacing: Style.space(2)
+                  Item {
+                    width: weekBar ? weekBar.width : 0
+                    height: weeklySection.barArea
+                    Column {
+                      anchors.bottom: parent.bottom
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      width: Math.min(Style.space(36), weekBar ? weekBar.width * 0.65 : 0)
+                      Repeater {
+                        model: weekBar.modelData.parts.slice().reverse()
+                        Rectangle {
+                          required property var modelData
+                          width: parent ? parent.width : 0
+                          height: weeklySection.series.max > 0 ? Math.max(1, weeklySection.barArea * modelData.seconds / weeklySection.series.max) : 0
+                          color: modelData.color
+                        }
+                      }
+                    }
+                    Rectangle {
+                      anchors.bottom: parent.bottom
+                      width: parent.width
+                      height: 1
+                      color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
+                    }
+                    MouseArea { id: weekMouse; anchors.fill: parent; hoverEnabled: true }
+                    PanelToolTip {
+                      visible: weekMouse.containsMouse
+                      text: weekBar.modelData.week + "\n" + root.durationText(weekBar.modelData.total)
+                      fontFamily: root.font
+                    }
+                  }
+                  Text {
+                    width: weekBar ? weekBar.width : 0
+                    horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
+                    text: String(weekBar.modelData.week || "").replace(/^\d{4}-/, "")
+                    elide: Text.ElideRight
+                    color: root.dim
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption * 0.9
+                  }
+                }
+              }
+            }
+          }
+
+          // This period vs last (delta per group) and Group × agent table:
+          // stacked when narrow, side by side when wide.
+          Grid {
+            id: groupExtraGrid
+            readonly property bool hasTrend: (root.statsView.group_trend || []).length > 0
+            readonly property bool hasMatrix: (root.statsView.group_agent || []).length > 0
+            readonly property real cellWidth: groupExtraGrid.columns === 2 ? root.halfWidth : statsPage.width
+            visible: groupExtraGrid.hasTrend || groupExtraGrid.hasMatrix
+            columns: root.wide && groupExtraGrid.hasTrend && groupExtraGrid.hasMatrix ? 2 : 1
+            columnSpacing: root.colGap
+            rowSpacing: Style.space(10)
+
+            Column {
+              id: trendCol
+              visible: groupExtraGrid.hasTrend
+              width: groupExtraGrid.cellWidth
+              spacing: Style.space(5)
+              PanelSectionHeader { text: root.tx("This period vs last").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+              Repeater {
+                model: root.statsView.group_trend || []
+                Item {
+                  id: trendRow
+                  required property var modelData
+                  readonly property int delta: Math.round(Number(trendRow.modelData.delta_seconds) || 0)
+                  width: trendCol.width
+                  height: Math.max(trendName.implicitHeight, trendVals.implicitHeight)
+                  Text {
+                    id: trendName
+                    anchors.left: parent.left
+                    anchors.right: trendVals.left
+                    anchors.rightMargin: Style.space(8)
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    text: "● " + root.groupNameById(trendRow.modelData.id)
+                    color: root.fg
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "●"
+                      color: trendRow.modelData.color || root.groupColor(trendRow.modelData.id)
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                  Row {
+                    id: trendVals
+                    anchors.right: parent.right
+                    spacing: Style.space(6)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.durationText(trendRow.modelData.current_seconds || 0)
+                        + " (" + root.tx("prev {0}", [root.durationText(trendRow.modelData.previous_seconds || 0)]) + ")"
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.signedDurationText(trendRow.delta)
+                      color: trendRow.delta > 0 ? root.green : (trendRow.delta < 0 ? Commons.Color.urgent : root.dim)
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: trendRow.delta !== 0
+                    }
+                  }
+                }
+              }
+            }
+
+            Column {
+              id: matrixCol
+              visible: groupExtraGrid.hasMatrix
+              width: groupExtraGrid.cellWidth
+              spacing: Style.space(5)
+              PanelSectionHeader { text: root.tx("Group × agent").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+              Repeater {
+                model: root.statsView.group_agent || []
+                Item {
+                  id: gaRow
+                  required property var modelData
+                  width: matrixCol.width
+                  height: Math.max(gaLeft.implicitHeight, gaRight.implicitHeight)
+                  Row {
+                    id: gaLeft
+                    anchors.left: parent.left
+                    anchors.right: gaRight.left
+                    anchors.rightMargin: Style.space(8)
+                    spacing: Style.space(6)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "● " + root.groupNameById(gaRow.modelData.group)
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      Text {
+                        textFormat: Text.PlainText
+                        text: "●"
+                        color: gaRow.modelData.color || root.groupColor(gaRow.modelData.group)
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "× ● " + (gaRow.modelData.agent || root.t("unknownAgent"))
+                      color: root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      Text {
+                        x: gaCrossMetrics.advanceWidth
+                        textFormat: Text.PlainText
+                        text: "●"
+                        color: Model.agentColor(gaRow.modelData.agent)
+                        font.family: root.font
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
+                    TextMetrics {
+                      id: gaCrossMetrics
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      text: "× "
+                    }
+                  }
+                  Text {
+                    id: gaRight
+                    anchors.right: parent.right
+                    textFormat: Text.PlainText
+                    text: root.durationText(gaRow.modelData.seconds || 0)
+                      + (gaRow.modelData.cost_usd !== null && gaRow.modelData.cost_usd !== undefined
+                        ? " · $" + Number(gaRow.modelData.cost_usd).toFixed(2) : "")
+                    color: root.fg
                     font.family: root.font
                     font.pixelSize: Style.font.caption
                   }

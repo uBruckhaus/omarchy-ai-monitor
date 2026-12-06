@@ -42,6 +42,22 @@ __all__ = [
     "BILLING_TYPES",
     "TopicMuted",
     "topic_key",
+    "GROUP_BY",
+    "UNCATEGORISED_ID",
+    "GROUP_ICONS",
+    "GROUP_PALETTE",
+    "DEFAULT_TOPIC_GROUPS",
+    "MAX_TOPIC_GROUPS",
+    "MAX_GROUP_TOPICS",
+    "MAX_GROUP_RULES",
+    "clean_group_name",
+    "validate_group_regex",
+    "default_topic_groups",
+    "clean_topic_groups",
+    "topic_groups",
+    "group_display",
+    "group_of",
+    "new_group_id",
 ]
 
 # --------------------------------------------------------------------------
@@ -97,10 +113,96 @@ STATUSES = ("active", "paused", "done")
 FINISH_OUTCOMES = ("done", "partial", "cancelled")
 OUTCOMES = FINISH_OUTCOMES + ("auto_closed",)
 NOTE_KINDS = ("start", "note", "pause", "resume", "finish", "auto_closed")
-GROUP_BY = ("day", "topic", "agent")
+GROUP_BY = ("day", "topic", "agent", "group")
 # How the user pays for an agent (config.json "billing", set in the panel per agent).
 BILLING_TYPES = ("subscription", "per_use", "local", "free")
 BILLING_PLAN_CAP = 40
+
+# Topic groups (docs/TOPIC-GROUPS.md, shared with Maprisma AI Monitor).
+UNCATEGORISED_ID = "uncategorised"
+UNCATEGORISED_DEFAULT = {
+    "id": UNCATEGORISED_ID,
+    "name": "Uncategorised",
+    "color": "#6e738d",
+    "icon": "help",
+}
+MAX_TOPIC_GROUPS = 32
+MAX_GROUP_TOPICS = 500
+MAX_GROUP_RULES = 20
+GROUP_NAME_CAP = 40
+GROUP_RULE_TEXT_CAP = 80
+GROUP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+GROUP_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+RULE_FIELDS = ("topic", "title", "agent")
+RULE_MATCHES = ("contains", "is", "regex")
+GROUP_ICONS = (
+    "code", "mail", "image", "computer", "edit", "school", "home", "event",
+    "folder", "help", "chart", "music", "game", "work", "star", "build",
+)
+GROUP_PALETTE = (
+    "#4dd6c8", "#f5a97f", "#c6a0f6", "#8aadf4",
+    "#eed49f", "#a6da95", "#f0c6c6", "#ee99a0",
+)
+DEFAULT_TOPIC_GROUPS = (
+    {
+        "id": "coding",
+        "name": "Vibe coding",
+        "color": "#4dd6c8",
+        "icon": "code",
+        "rules": ("code", "app", "plugin", "website", "maprisma", "script", "bug"),
+    },
+    {
+        "id": "mail",
+        "name": "Mail & Office",
+        "color": "#f5a97f",
+        "icon": "mail",
+        "rules": ("mail", "email", "office", "calendar", "invoice"),
+    },
+    {
+        "id": "media",
+        "name": "Images & Media",
+        "color": "#c6a0f6",
+        "icon": "image",
+        "rules": ("image", "photo", "picture", "video", "audio", "design"),
+    },
+    {
+        "id": "system",
+        "name": "PC setup & System",
+        "color": "#8aadf4",
+        "icon": "computer",
+        "rules": ("setup", "linux", "system", "desktop", "driver", "install",
+                  "omarchy", "kde", "cosmic", "hyprland"),
+    },
+    {
+        "id": "writing",
+        "name": "Writing",
+        "color": "#eed49f",
+        "icon": "edit",
+        "rules": ("writing", "text", "letter", "docs", "translation"),
+    },
+    {
+        "id": "research",
+        "name": "Research & Learning",
+        "color": "#a6da95",
+        "icon": "school",
+        "rules": ("research", "learn", "compare", "study"),
+    },
+    {
+        "id": "home",
+        "name": "Smart home",
+        "color": "#f0c6c6",
+        "icon": "home",
+        "rules": ("home assistant", "smart home", "lights", "hue"),
+    },
+    {
+        "id": "personal",
+        "name": "Planning & Personal",
+        "color": "#ee99a0",
+        "icon": "event",
+        "rules": ("plan", "trip", "holiday", "recipe", "shopping"),
+    },
+)
+_DEFAULT_GROUPS_BY_ID = {entry["id"]: entry for entry in DEFAULT_TOPIC_GROUPS}
 
 # Names agents report (MCP clientInfo.name, or the free agent name a tool call
 # gives) -> the connect.py agent id, which keys config.json "billing".  Checked in
@@ -464,6 +566,298 @@ def topic_loose(topic) -> str:
     """For filters only (History, work_list, work_report): like topic_key without
     < > &, because the panel shows topics without them.  Never used to delete."""
     return " ".join(topic_key(topic).translate(_TOPIC_MARKUP).split())
+
+
+def _fold_text(value) -> str:
+    """Casefolded, spaces folded, control chars removed (no cap, no redaction).
+    Used for contains/is topic-group rules on title/agent and rule texts."""
+    if not isinstance(value, str):
+        return ""
+    text = _SURROGATES.sub("", value)
+    text = _NEWLINES.sub(" ", text)
+    text = text.replace("\t", " ")
+    text = _CONTROL.sub("", text)
+    return " ".join(text.split()).casefold()
+
+
+def clean_group_name(value) -> str:
+    """Clean a topic group name: control chars removed, whitespace folded, max 40 chars."""
+    if not isinstance(value, str):
+        return ""
+    text = _SURROGATES.sub("", value)
+    text = _NEWLINES.sub(" ", text)
+    text = text.replace("\t", " ")
+    text = _CONTROL.sub("", text)
+    text = " ".join(text.split())
+    return text[:GROUP_NAME_CAP].rstrip()
+
+
+def _clean_rule_text(value) -> str:
+    """Clean a non-regex rule text: control chars removed, whitespace folded."""
+    if not isinstance(value, str):
+        return ""
+    text = _SURROGATES.sub("", value)
+    text = _NEWLINES.sub(" ", text)
+    text = text.replace("\t", " ")
+    text = _CONTROL.sub("", text)
+    return " ".join(text.split())
+
+
+def validate_group_regex(pattern) -> tuple[bool, str | None]:
+    """Validate a regex rule pattern (1..80 chars, compiles with re.IGNORECASE)."""
+    if not isinstance(pattern, str) or not pattern:
+        return False, "Pattern must not be empty."
+    if len(pattern) > GROUP_RULE_TEXT_CAP:
+        return False, f"Pattern must be at most {GROUP_RULE_TEXT_CAP} characters."
+    if "\x00" in pattern or _SURROGATES.search(pattern):
+        return False, "Pattern contains unsupported characters."
+    try:
+        re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        return False, f"Invalid regular expression: {exc}"
+    return True, None
+
+
+def default_topic_groups() -> list[dict]:
+    """Default topic groups (docs/TOPIC-GROUPS.md §5): no pinned topics, default rules."""
+    out = []
+    for entry in DEFAULT_TOPIC_GROUPS:
+        out.append({
+            "id": entry["id"],
+            "name": "",
+            "color": entry["color"],
+            "icon": entry["icon"],
+            "topics": [],
+            "rules": [{"field": "topic", "match": "contains", "text": w}
+                      for w in entry["rules"]],
+        })
+    return out
+
+
+def clean_topic_groups(raw) -> list[dict]:
+    """Validate and clean a config.json "topic_groups" value.
+
+    None or an invalid top-level value returns default_topic_groups().
+    An explicit empty groups list returns [].  Invalid entries are dropped.
+    """
+    if raw is None or not isinstance(raw, dict):
+        return default_topic_groups()
+    if "version" in raw:
+        ver = raw["version"]
+        if isinstance(ver, bool) or ver != 1:
+            return default_topic_groups()
+    raw_groups = raw.get("groups")
+    if not isinstance(raw_groups, list):
+        return default_topic_groups()
+
+    cleaned = []
+    seen_ids = set()
+    seen_topics = set()
+    for entry in itertools.islice(raw_groups, MAX_TOPIC_GROUPS * 4):
+        if len(cleaned) >= MAX_TOPIC_GROUPS:
+            break
+        if not isinstance(entry, dict):
+            continue
+        gid = entry.get("id")
+        if (not isinstance(gid, str) or gid == UNCATEGORISED_ID
+                or not GROUP_ID_RE.fullmatch(gid) or gid in seen_ids):
+            continue
+        seen_ids.add(gid)
+
+        name = clean_group_name(entry.get("name"))
+        raw_color = entry.get("color")
+        if isinstance(raw_color, str) and GROUP_COLOR_RE.fullmatch(raw_color.strip()):
+            color = raw_color.strip().lower()
+        else:
+            color = ""
+        raw_icon = entry.get("icon")
+        if isinstance(raw_icon, str) and raw_icon.strip() in GROUP_ICONS:
+            icon = raw_icon.strip()
+        else:
+            icon = ""
+
+        topics = []
+        raw_topics = entry.get("topics")
+        if isinstance(raw_topics, list):
+            for t in itertools.islice(raw_topics, MAX_GROUP_TOPICS * 4):
+                if len(topics) >= MAX_GROUP_TOPICS:
+                    break
+                if not isinstance(t, str) or not sanitize_text(t, CAPS["topic"]):
+                    continue
+                tkey = topic_key(t)
+                if not tkey or tkey in seen_topics:
+                    continue
+                seen_topics.add(tkey)
+                topics.append(tkey)
+
+        rules = []
+        raw_rules = entry.get("rules")
+        if isinstance(raw_rules, list):
+            for rule in itertools.islice(raw_rules, MAX_GROUP_RULES * 4):
+                if len(rules) >= MAX_GROUP_RULES:
+                    break
+                if not isinstance(rule, dict):
+                    continue
+                field = rule.get("field")
+                match = rule.get("match")
+                text = rule.get("text")
+                if field not in RULE_FIELDS or match not in RULE_MATCHES:
+                    continue
+                if not isinstance(text, str) or not 1 <= len(text) <= GROUP_RULE_TEXT_CAP:
+                    continue
+                if match == "regex":
+                    ok, _err = validate_group_regex(text)
+                    if not ok:
+                        continue
+                    rules.append({"field": field, "match": "regex", "text": text})
+                else:
+                    clean_text_val = _clean_rule_text(text)
+                    if not clean_text_val or len(clean_text_val) > GROUP_RULE_TEXT_CAP:
+                        continue
+                    if not _fold_text(clean_text_val):
+                        continue
+                    rules.append({"field": field, "match": match, "text": clean_text_val})
+
+        cleaned.append({
+            "id": gid,
+            "name": name,
+            "color": color,
+            "icon": icon,
+            "topics": topics,
+            "rules": rules,
+        })
+    return cleaned
+
+
+def topic_groups(config=None) -> list[dict]:
+    """Effective cleaned topic groups from config.json (or defaults when absent/invalid)."""
+    if config is None:
+        config = _read_config()
+    if not isinstance(config, dict) or "topic_groups" not in config:
+        return default_topic_groups()
+    return clean_topic_groups(config.get("topic_groups"))
+
+
+def group_display(group: dict | None, index: int = 0) -> dict:
+    """Resolve display metadata {id, name, color, icon} for a group dict or uncategorised."""
+    if not isinstance(group, dict) or group.get("id") == UNCATEGORISED_ID:
+        return dict(UNCATEGORISED_DEFAULT)
+    gid = str(group.get("id") or UNCATEGORISED_ID)
+    default_info = _DEFAULT_GROUPS_BY_ID.get(gid)
+    raw_name = group.get("name") or ""
+    name = raw_name if raw_name else (default_info["name"] if default_info else gid)
+    raw_color = group.get("color") or ""
+    if raw_color:
+        color = raw_color
+    elif default_info:
+        color = default_info["color"]
+    else:
+        color = GROUP_PALETTE[index % len(GROUP_PALETTE)]
+    raw_icon = group.get("icon") or ""
+    if raw_icon:
+        icon = raw_icon
+    elif default_info:
+        icon = default_info["icon"]
+    else:
+        icon = "folder"
+    return {"id": gid, "name": name, "color": color, "icon": icon}
+
+
+def new_group_id(existing_ids=()) -> str:
+    """Generate a unique user group id: g-<8 hex>."""
+    taken = set(existing_ids)
+    taken.add(UNCATEGORISED_ID)
+    for _ in range(64):
+        candidate = "g-" + secrets.token_hex(4)
+        if candidate not in taken:
+            return candidate
+    raise StoreError("Could not generate a unique group id.")
+
+
+class _GroupMatcher:
+    """Compiled topic group assignment engine: pinned > rules > uncategorised."""
+
+    def __init__(self, groups: list[dict]):
+        self.groups = groups
+        self.pin_map: dict[str, str] = {}
+        self.rules: list[tuple[str, str, str, object]] = []
+        for grp in groups:
+            gid = grp["id"]
+            for tkey in grp.get("topics") or ():
+                if tkey not in self.pin_map:
+                    self.pin_map[tkey] = gid
+            for rule in grp.get("rules") or ():
+                field = rule.get("field")
+                match = rule.get("match")
+                text = rule.get("text")
+                if (field not in RULE_FIELDS or match not in RULE_MATCHES
+                        or not isinstance(text, str)
+                        or not 1 <= len(text) <= GROUP_RULE_TEXT_CAP):
+                    continue
+                if match == "regex":
+                    try:
+                        compiled = re.compile(text, re.IGNORECASE)
+                    except re.error:
+                        continue
+                    self.rules.append((gid, field, "regex", compiled))
+                else:
+                    folded = _fold_text(text)
+                    if folded:
+                        self.rules.append((gid, field, match, folded))
+
+    def group_of(self, item) -> str:
+        if isinstance(item, dict):
+            raw_topic = item.get("topic")
+            raw_title = item.get("title")
+            raw_agent = item.get("agent")
+        else:
+            keys = item.keys() if hasattr(item, "keys") else ()
+            raw_topic = item["topic"] if "topic" in keys else None
+            raw_title = item["title"] if "title" in keys else None
+            raw_agent = item["agent"] if "agent" in keys else None
+
+        tkey = topic_key(raw_topic)
+        pinned = self.pin_map.get(tkey)
+        if pinned is not None:
+            return pinned
+
+        folded_title = None
+        folded_agent = None
+        for gid, field, match, target in self.rules:
+            if field == "topic":
+                subject = tkey
+            elif field == "title":
+                if match == "regex":
+                    subject = str(raw_title or "")
+                else:
+                    if folded_title is None:
+                        folded_title = _fold_text(raw_title)
+                    subject = folded_title
+            else:
+                if match == "regex":
+                    subject = str(raw_agent or "")
+                else:
+                    if folded_agent is None:
+                        folded_agent = _fold_text(raw_agent)
+                    subject = folded_agent
+
+            if match == "contains":
+                if target in subject:
+                    return gid
+            elif match == "is":
+                if subject == target:
+                    return gid
+            elif match == "regex":
+                if target.search(subject):
+                    return gid
+        return UNCATEGORISED_ID
+
+
+def group_of(item, groups=None) -> str:
+    """Assign a work item {topic, title, agent} to a group id (pinned > rules > uncategorised)."""
+    if groups is None:
+        groups = topic_groups()
+    return _GroupMatcher(groups).group_of(item)
 
 
 def muted_topics(config=None) -> list:
@@ -913,11 +1307,13 @@ class Store:
                 seconds += max(0, now - since)
         return seconds
 
-    def _work_dict(self, row, now: int) -> dict:
+    def _work_dict(self, row, now: int, matcher: _GroupMatcher | None = None) -> dict:
         work = {key: row[key] for key in _PUBLIC_COLUMNS}
         work["highlights"] = _load_list(row["highlights_json"])
         work["tags"] = _load_list(row["tags_json"])
         work["active_seconds"] = self._live_seconds(row, now)
+        if matcher is not None:
+            work["group"] = matcher.group_of(row)
         return work
 
     def _row(self, conn, work_id: str):
@@ -1242,6 +1638,7 @@ class Store:
     def get(self, work_id) -> dict | None:
         if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
             return None
+        matcher = _GroupMatcher(topic_groups())
         with self._lock:
             now = self._now()
             row = self._row(self._conn, work_id)
@@ -1250,7 +1647,7 @@ class Store:
             notes = self._conn.execute(
                 "SELECT ts, kind, text FROM notes WHERE work_id = ? ORDER BY id LIMIT ?",
                 (work_id, NOTES_PER_WORK)).fetchall()
-        work = self._work_dict(row, now)
+        work = self._work_dict(row, now, matcher)
         work["notes"] = [{"ts": n["ts"], "kind": n["kind"], "text": n["text"]} for n in notes]
         return work
 
@@ -1276,8 +1673,15 @@ class Store:
             params["agent"] = clean_agent
         return days, cutoff, where, params
 
+    @staticmethod
+    def _clean_group_filter(group) -> str | None:
+        if not isinstance(group, str):
+            return None
+        cleaned = group.strip().lower()
+        return cleaned if cleaned else None
+
     @_guard
-    def list(self, *, days=7, topic=None, agent=None, status="all", query=None,
+    def list(self, *, days=7, topic=None, agent=None, group=None, status="all", query=None,
              limit=20) -> list:
         status_map = {"all": None, "active": ("active",), "paused": ("paused",),
                       "done": ("done",), "completed": ("done",), "open": ("active", "paused")}
@@ -1285,6 +1689,8 @@ class Store:
         if not isinstance(key, str) or key not in status_map:
             raise StoreError('status must be "active", "paused", "done" or "all".')
         limit = _clamp_int(limit, 1, MAX_LIMIT, 20)
+        clean_group = self._clean_group_filter(group)
+        matcher = _GroupMatcher(topic_groups())
         now = self._now()
         _days, _cutoff, where, params = self._window(days, topic, agent, now)
         if status_map[key]:
@@ -1299,82 +1705,257 @@ class Store:
             where.append("(" + " OR ".join(
                 f"COALESCE({col},'') LIKE :q ESCAPE '\\'"
                 for col in ("title", "topic", "summary", "highlights_json")) + ")")
-        params["limit"] = limit
+        if clean_group is None:
+            params["limit"] = limit
+            sql = ("SELECT * FROM works WHERE " + " AND ".join(where)
+                   + " ORDER BY started_at DESC, id DESC LIMIT :limit")
+            rows = self._read(sql, params)
+            return [self._work_dict(r, now, matcher) for r in rows]
+
         sql = ("SELECT * FROM works WHERE " + " AND ".join(where)
-               + " ORDER BY started_at DESC, id DESC LIMIT :limit")
-        rows = self._read(sql, params)
-        return [self._work_dict(r, now) for r in rows]
+               + " ORDER BY started_at DESC, id DESC")
+        matched = []
+        with self._lock:
+            cursor = self._conn.execute(sql, params)
+            for row in cursor:
+                if matcher.group_of(row) == clean_group:
+                    matched.append(self._work_dict(row, now, matcher))
+                    if len(matched) >= limit:
+                        break
+        return matched
 
     @_guard
     def active(self) -> list:
         now = self._now()
+        matcher = _GroupMatcher(topic_groups())
         rows = self._read("SELECT * FROM works WHERE status IN ('active','paused') "
                           "ORDER BY started_at DESC LIMIT ?", (ACTIVE_LIMIT,))
-        return [self._work_dict(r, now) for r in rows]
+        return [self._work_dict(r, now, matcher) for r in rows]
 
     @_guard
-    def report(self, *, days=7, group_by="day", topic=None, agent=None) -> dict:
+    def report(self, *, days=7, group_by="day", topic=None, agent=None, group=None) -> dict:
         """days None = no cutoff (everything kept); otherwise 1..365."""
         group_by = "day" if group_by is None else group_by
         if group_by not in GROUP_BY:
-            raise StoreError('group_by must be "day", "topic" or "agent".')
+            raise StoreError('group_by must be "day", "topic", "agent" or "group".')
+        clean_group = self._clean_group_filter(group)
+        groups_cfg = topic_groups()
+        matcher = _GroupMatcher(groups_cfg)
+        group_meta = {g["id"]: group_display(g, idx) for idx, g in enumerate(groups_cfg)}
+        group_meta[UNCATEGORISED_ID] = group_display({"id": UNCATEGORISED_ID})
+        group_order = {g["id"]: idx for idx, g in enumerate(groups_cfg)}
+        group_order[UNCATEGORISED_ID] = len(groups_cfg)
+
         now = self._now()
         days, cutoff, where, params = self._window(days, topic, agent, now, allow_all=True)
-        params["default_topic"] = DEFAULT_TOPIC
         live = ("(CASE WHEN status = 'active' THEN active_seconds + MAX(0, :now - "
                 "COALESCE(CAST(strftime('%s', updated_at) AS INTEGER), :now)) "
                 "ELSE active_seconds END)")
-        key_expr = {
-            "day": "COALESCE(date(started_at, 'localtime'), '?')",
-            "topic": "COALESCE(NULLIF(topic, ''), :default_topic)",
-            "agent": "COALESCE(NULLIF(agent, ''), 'unknown')",
-        }[group_by]
-        order = {"day": "k DESC", "topic": "secs DESC, k", "agent": "secs DESC, k"}[group_by]
         cond = " AND ".join(where)
-        aggregates = (f"COUNT(*) AS n, SUM({live}) AS secs, SUM(input_tokens) AS itok, "
-                      "SUM(output_tokens) AS otok, SUM(cost_usd) AS cost")
-        total = self._read(f"SELECT {aggregates} FROM works WHERE {cond}", params)[0]
-        groups = self._read(
-            f"SELECT {key_expr} AS k, {aggregates} FROM works WHERE {cond} "
-            f"GROUP BY k ORDER BY {order} LIMIT {REPORT_GROUPS}", params)
-        billing_rows = self._read(
-            f"SELECT COALESCE(billing, 'unset') AS k, "
-            f"CASE WHEN billing = 'subscription' THEN NULLIF(billing_plan, '') END AS p, "
-            f"COUNT(*) AS n, SUM({live}) AS secs, SUM(cost_usd) AS cost FROM works "
-            f"WHERE {cond} GROUP BY k, p ORDER BY secs DESC, k, p LIMIT {REPORT_GROUPS}",
-            params)
-        items = self._read(
-            f"SELECT *, {live} AS live_secs FROM works WHERE {cond} "
-            f"ORDER BY started_at DESC, id DESC LIMIT {REPORT_ITEMS + 1}", params)
+        sql = (f"SELECT *, {live} AS live_secs, "
+               f"COALESCE(date(started_at, 'localtime'), '?') AS local_day, "
+               f"rowid AS _rowid FROM works WHERE {cond} "
+               f"ORDER BY started_at DESC, id DESC")
+        rows = self._read(sql, params)
 
         def money(value):
             return None if value is None else round(float(value), 6)
 
-        def numbers(r):
-            return {"works": int(r["n"] or 0), "active_seconds": int(r["secs"] or 0),
-                    "input_tokens": r["itok"], "output_tokens": r["otok"],
-                    "cost_usd": money(r["cost"])}
+        def empty_acc():
+            return {"works": 0, "secs": 0, "itok": None, "otok": None, "cost": None}
+
+        def add_acc(acc, secs, itok, otok, cost):
+            acc["works"] += 1
+            acc["secs"] += secs
+            if itok is not None:
+                acc["itok"] = (acc["itok"] or 0) + int(itok)
+            if otok is not None:
+                acc["otok"] = (acc["otok"] or 0) + int(otok)
+            if cost is not None:
+                acc["cost"] = (acc["cost"] or 0.0) + float(cost)
+
+        def acc_numbers(acc):
+            return {
+                "works": acc["works"],
+                "active_seconds": acc["secs"],
+                "input_tokens": acc["itok"],
+                "output_tokens": acc["otok"],
+                "cost_usd": money(acc["cost"]),
+            }
+
+        totals_acc = empty_acc()
+        billing_map = {}
+        buckets = {}
+        # Extra state for topic (latest spelling + dominant group) and group (top topics).
+        topic_latest = {}
+        topic_group_secs = {}
+        group_topics = {}
+        items_out = []
+        matched_count = 0
+
+        for r in rows:
+            gid = matcher.group_of(r)
+            if clean_group is not None and gid != clean_group:
+                continue
+            matched_count += 1
+            secs = max(0, int(r["live_secs"] or 0))
+            itok = r["input_tokens"]
+            otok = r["output_tokens"]
+            cost = r["cost_usd"]
+            add_acc(totals_acc, secs, itok, otok, cost)
+
+            b_key = r["billing"] if r["billing"] is not None else "unset"
+            b_plan = (r["billing_plan"] or None) if b_key == "subscription" else None
+            b_acc = billing_map.setdefault((b_key, b_plan), empty_acc())
+            add_acc(b_acc, secs, itok, otok, cost)
+
+            raw_topic = sanitize_text(r["topic"], CAPS["topic"]) or DEFAULT_TOPIC
+            tkey = topic_key(r["topic"])
+            recency = (r["started_at"] or "", int(r["_rowid"] or 0))
+
+            if group_by == "day":
+                k = r["local_day"] or "?"
+                add_acc(buckets.setdefault(k, empty_acc()), secs, itok, otok, cost)
+            elif group_by == "agent":
+                k = r["agent"] if r["agent"] else "unknown"
+                add_acc(buckets.setdefault(k, empty_acc()), secs, itok, otok, cost)
+            elif group_by == "topic":
+                add_acc(buckets.setdefault(tkey, empty_acc()), secs, itok, otok, cost)
+                prev_rec = topic_latest.get(tkey)
+                if prev_rec is None or recency > prev_rec[0]:
+                    topic_latest[tkey] = (recency, raw_topic)
+                gsecs = topic_group_secs.setdefault(tkey, {})
+                gsecs[gid] = gsecs.get(gid, 0) + secs
+            else:  # group
+                add_acc(buckets.setdefault(gid, empty_acc()), secs, itok, otok, cost)
+                tmap = group_topics.setdefault(gid, {})
+                tentry = tmap.get(tkey)
+                if tentry is None:
+                    tentry = {"recency": recency, "topic": raw_topic, "works": 0, "secs": 0, "cost": None}
+                    tmap[tkey] = tentry
+                elif recency > tentry["recency"]:
+                    tentry["recency"] = recency
+                    tentry["topic"] = raw_topic
+                tentry["works"] += 1
+                tentry["secs"] += secs
+                if cost is not None:
+                    tentry["cost"] = (tentry["cost"] or 0.0) + float(cost)
+
+            if len(items_out) < REPORT_ITEMS:
+                items_out.append({
+                    "id": r["id"], "title": r["title"], "topic": r["topic"], "agent": r["agent"],
+                    "model": r["model"], "group": gid,
+                    "status": r["status"], "outcome": r["outcome"], "started_at": r["started_at"],
+                    "ended_at": r["ended_at"], "active_seconds": secs,
+                    "input_tokens": itok, "output_tokens": otok, "cost_usd": money(cost),
+                    "summary": r["summary"], "highlights": _load_list(r["highlights_json"]),
+                    "billing": r["billing"], "billing_plan": r["billing_plan"],
+                })
+
+        total_secs = totals_acc["secs"]
+        total_works = totals_acc["works"]
+
+        if group_by == "day":
+            groups_out = [{"key": k, **acc_numbers(buckets[k])}
+                          for k in sorted(buckets.keys(), reverse=True)[:REPORT_GROUPS]]
+        elif group_by == "agent":
+            ordered = sorted(buckets.items(), key=lambda kv: (-kv[1]["secs"], kv[0]))[:REPORT_GROUPS]
+            groups_out = [{"key": k, **acc_numbers(acc)} for k, acc in ordered]
+        elif group_by == "topic":
+            rows_topic = []
+            for tkey, acc in buckets.items():
+                disp = topic_latest[tkey][1]
+                gsecs = topic_group_secs.get(tkey) or {}
+                if gsecs:
+                    dom_gid = sorted(gsecs.items(), key=lambda kv: (-kv[1], group_order.get(kv[0], 999)))[0][0]
+                else:
+                    dom_gid = matcher.group_of({"topic": disp, "title": "", "agent": ""})
+                ginfo = group_meta.get(dom_gid, group_meta[UNCATEGORISED_ID])
+                rows_topic.append({
+                    "key": disp,
+                    "topic_key": tkey,
+                    "group": dom_gid,
+                    "color": ginfo["color"],
+                    **acc_numbers(acc),
+                })
+            rows_topic.sort(key=lambda item: (-item["active_seconds"], item["key"]))
+            groups_out = rows_topic[:REPORT_GROUPS]
+        else:  # group
+            ordered = sorted(
+                buckets.items(),
+                key=lambda kv: (-kv[1]["secs"], -kv[1]["works"], group_order.get(kv[0], 999)),
+            )[:REPORT_GROUPS]
+            groups_out = []
+            for gid, acc in ordered:
+                meta = group_meta.get(gid, group_display({"id": gid}))
+                secs = acc["secs"]
+                works_n = acc["works"]
+                if total_secs > 0:
+                    share = round(max(0.0, min(1.0, secs / total_secs)), 4)
+                elif total_works > 0:
+                    share = round(max(0.0, min(1.0, works_n / total_works)), 4)
+                else:
+                    share = 0.0
+                tokens_total = (acc["itok"] or 0) + (acc["otok"] or 0)
+                tmap = group_topics.get(gid) or {}
+                top_topics = sorted(
+                    tmap.items(),
+                    key=lambda kv: (-kv[1]["secs"], -kv[1]["works"], kv[1]["topic"].casefold()),
+                )[:10]
+                groups_out.append({
+                    "id": gid,
+                    "key": meta["name"],
+                    "name": meta["name"],
+                    "color": meta["color"],
+                    "icon": meta["icon"],
+                    "works": works_n,
+                    "seconds": secs,
+                    "active_seconds": secs,
+                    "tokens": tokens_total,
+                    "input_tokens": acc["itok"],
+                    "output_tokens": acc["otok"],
+                    "cost_usd": money(acc["cost"]),
+                    "share": share,
+                    "topics": [
+                        {
+                            "topic": info["topic"],
+                            "key": tkey,
+                            "works": info["works"],
+                            "seconds": info["secs"],
+                            "cost": money(info["cost"]),
+                        }
+                        for tkey, info in top_topics
+                    ],
+                })
+
+        billing_sorted = sorted(
+            billing_map.items(),
+            key=lambda kv: (-kv[1]["secs"], kv[0][0], "" if kv[0][1] is None else kv[0][1]),
+        )[:REPORT_GROUPS]
+        by_billing = [
+            {
+                "key": b_key,
+                "plan": b_plan,
+                "works": acc["works"],
+                "active_seconds": acc["secs"],
+                "cost_usd": money(acc["cost"]),
+            }
+            for (b_key, b_plan), acc in billing_sorted
+        ]
 
         return {
             "period": {"from": _iso(cutoff) if cutoff is not None else None, "to": _iso(now),
                        "days": days},
             "group_by": group_by,
-            "filters": {"topic": params.get("topic"), "agent": params.get("agent")},
-            "totals": numbers(total),
-            "groups": [{"key": g["k"], **numbers(g)} for g in groups],
+            "filters": {"topic": params.get("topic"), "agent": params.get("agent"),
+                        "group": clean_group},
+            "totals": acc_numbers(totals_acc),
+            "groups": groups_out,
             # Per payment type ("unset" = no type was set for the agent at the time)
             # and, for subscriptions, per plan (None = no plan named).
-            "by_billing": [{"key": b["k"], "plan": b["p"], "works": int(b["n"] or 0),
-                            "active_seconds": int(b["secs"] or 0), "cost_usd": money(b["cost"])}
-                           for b in billing_rows],
-            "items": [{
-                "id": r["id"], "title": r["title"], "topic": r["topic"], "agent": r["agent"],
-                "status": r["status"], "outcome": r["outcome"], "started_at": r["started_at"],
-                "ended_at": r["ended_at"], "active_seconds": int(r["live_secs"] or 0),
-                "summary": r["summary"], "highlights": _load_list(r["highlights_json"]),
-                "billing": r["billing"], "billing_plan": r["billing_plan"],
-            } for r in items[:REPORT_ITEMS]],
-            "items_truncated": len(items) > REPORT_ITEMS,
+            "by_billing": by_billing,
+            "items": items_out,
+            "items_truncated": matched_count > REPORT_ITEMS,
         }
 
     def report_markdown(self, report: dict, language: str = "en") -> str:
@@ -1403,16 +1984,18 @@ class Store:
             lines.append(f"- Cost: ${cost:,.2f}")
         groups = report.get("groups") if isinstance(report.get("groups"), list) else []
         if groups:
-            title = {"day": "By day", "topic": "By topic", "agent": "By agent"}[group_by]
-            column = {"day": "Day", "topic": "Topic", "agent": "Agent"}[group_by]
+            title = {"day": "By day", "topic": "By topic", "agent": "By agent", "group": "By group"}[group_by]
+            column = {"day": "Day", "topic": "Topic", "agent": "Agent", "group": "Group"}[group_by]
             lines += ["", f"## {title}", "", f"| {column} | Works | Active time |",
                       "| --- | ---: | ---: |"]
             for group in groups[:REPORT_GROUPS]:
                 if not isinstance(group, dict):
                     continue
-                lines.append(f"| {_md(group.get('key'))} | "
+                label = group.get("name") or group.get("key")
+                secs = group.get("active_seconds") if group.get("active_seconds") is not None else group.get("seconds")
+                lines.append(f"| {_md(label)} | "
                              f"{_clamp_int(group.get('works'), 0, 10**9, 0)} | "
-                             f"{_fmt_seconds(_clamp_int(group.get('active_seconds'), 0, 10**12, 0))} |")
+                             f"{_fmt_seconds(_clamp_int(secs, 0, 10**12, 0))} |")
         items = report.get("items") if isinstance(report.get("items"), list) else []
         lines += ["", "## Works", ""]
         if not items:

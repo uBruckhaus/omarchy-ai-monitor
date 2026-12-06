@@ -20,6 +20,52 @@ var AGENTS = {
 var ORDER = ["agy", "claude", "gemini", "opencode", "copilot", "lmstudio", "codex", "goose"]
 var EXTRA_COLORS = ["#c678dd", "#61afef", "#d19a66", "#98c379", "#be5046", "#7f848e"]
 
+// Topic group icons (docs/TOPIC-GROUPS.md §5) -> Nerd Font MDI glyphs.
+var GROUP_ICONS = [
+  "code", "mail", "image", "computer", "edit", "school", "home", "event",
+  "folder", "help", "chart", "music", "game", "work", "star", "build"
+]
+var GROUP_ICON_GLYPHS = {
+  code:     "\u{F0174}",
+  mail:     "\u{F01EE}",
+  image:    "\u{F02E9}",
+  computer: "\u{F0379}",
+  edit:     "\u{F03EB}",
+  school:   "\u{F0474}",
+  home:     "\u{F02DC}",
+  event:    "\u{F00ED}",
+  folder:   "\u{F024B}",
+  help:     "\u{F02D7}",
+  chart:    "\u{F0128}",
+  music:    "\u{F0387}",
+  game:     "\u{F0297}",
+  work:     "\u{F00D6}",
+  star:     "\u{F04CE}",
+  build:    "\u{F05B7}"
+}
+var GROUP_PALETTE = [
+  "#4dd6c8", "#f5a97f", "#c6a0f6", "#8aadf4",
+  "#eed49f", "#a6da95", "#f0c6c6", "#ee99a0",
+  "#6e738d", "#b4befe", "#f9e2af", "#fab387"
+]
+var UNCATEGORISED_COLOR = "#6e738d"
+
+function groupIconGlyph(name) {
+  return GROUP_ICON_GLYPHS[String(name || "")] || GROUP_ICON_GLYPHS.folder
+}
+
+function validateRegex(text) {
+  var s = String(text || "")
+  if (s.length === 0) return "Pattern must not be empty."
+  if (s.length > 80) return "Pattern must be at most 80 characters."
+  try {
+    new RegExp(s, "i")
+    return ""
+  } catch (e) {
+    return String(e && e.message ? e.message : "Invalid regular expression.")
+  }
+}
+
 // The connect.py id for an agent name a work carries ("claude-code", "Claude Code",
 // "antigravity" …), or "" when it is none of the known agents.
 function matchAgent(name) {
@@ -172,20 +218,51 @@ function dayBlocks(works, day, nowMs, splitLanes) {
 }
 
 // The last `count` days of stats.daily as stacked bars:
-// [{day, total, parts: [{agent, seconds, color}]}] plus the largest total.
-function dailyBars(daily, count) {
+// [{day, total, parts: [{agent|group, seconds, color}]}] plus the largest total.
+// mode = "agent" (default) or "group" (using groupColorFn).
+function dailyBars(daily, count, mode, groupColorFn) {
   var days = (daily || []).slice(-count)
+  var byGroup = mode === "group"
   var max = 0
   var bars = days.map(function(d) {
     var parts = []
-    var map = d.by_agent || {}
-    Object.keys(map).sort().forEach(function(agent) {
-      var secs = Math.max(0, Number(map[agent]) || 0)
-      if (secs > 0) parts.push({ agent: agent, seconds: secs, color: agentColor(agent) })
+    var map = (byGroup ? d.by_group : d.by_agent) || {}
+    Object.keys(map).sort().forEach(function(key) {
+      var secs = Math.max(0, Number(map[key]) || 0)
+      if (secs > 0) {
+        if (byGroup) {
+          var col = typeof groupColorFn === "function" ? groupColorFn(key) : UNCATEGORISED_COLOR
+          parts.push({ group: key, seconds: secs, color: col || UNCATEGORISED_COLOR })
+        } else {
+          parts.push({ agent: key, seconds: secs, color: agentColor(key) })
+        }
+      }
     })
     var total = Math.max(0, Number(d.active_seconds) || 0)
     if (total > max) max = total
     return { day: String(d.day || ""), total: total, parts: parts }
+  })
+  return { bars: bars, max: max }
+}
+
+// Weekly stacked bars from stats.group_weekly:
+// [{week, total, parts: [{group, seconds, color}]}] plus the largest total.
+function weeklyBars(groupWeekly, groupColorFn) {
+  var weeks = groupWeekly || []
+  var max = 0
+  var bars = weeks.map(function(w) {
+    var parts = []
+    var map = w.by_group || {}
+    Object.keys(map).sort().forEach(function(gid) {
+      var secs = Math.max(0, Number(map[gid]) || 0)
+      if (secs > 0) {
+        var col = typeof groupColorFn === "function" ? groupColorFn(gid) : UNCATEGORISED_COLOR
+        parts.push({ group: gid, seconds: secs, color: col || UNCATEGORISED_COLOR })
+      }
+    })
+    var total = Math.max(0, Number(w.active_seconds) || 0)
+    if (total > max) max = total
+    return { week: String(w.week || ""), total: total, parts: parts }
   })
   return { bars: bars, max: max }
 }
@@ -214,11 +291,18 @@ function topicKey(topic) {
   return text.replace(/[<>&]/g, "").replace(/\s+/g, " ").trim()
 }
 
-// Changes only when works start, finish or vanish (not when a clock runs on), so
-// a snapshot that answers one of our own commands does not trigger a new request.
+// Changes only when works start, finish or vanish (not when a clock runs on), or
+// when topic groups change, so a snapshot that answers one of our own commands does
+// not trigger a new request.
 function signature(snapshot) {
   var today = (snapshot && snapshot.today) || {}
   var ids = function(list) { return (list || []).map(function(w) { return w.id + ":" + w.status }).join(",") }
   var totals = ((snapshot && snapshot.stats7) || {}).totals || {}
-  return [today.day || "", ids(today.live), ids(today.done), totals.works || 0].join("|")
+  var tgroups = (snapshot && Array.isArray(snapshot.topic_groups))
+    ? snapshot.topic_groups.map(function(g) {
+        return g.id + ":" + (g.name || "") + ":" + (g.color || "") + ":" + (g.icon || "")
+          + ":" + (g.topics ? g.topics.length : 0) + ":" + (g.rules ? g.rules.length : 0)
+      }).join(",")
+    : ""
+  return [today.day || "", ids(today.live), ids(today.done), totals.works || 0, tgroups].join("|")
 }

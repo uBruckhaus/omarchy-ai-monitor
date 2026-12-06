@@ -1,0 +1,65 @@
+Vibe coding
+Mail & Office
+Images & Media
+PC setup & System
+Writing
+Research & Learning
+Smart home
+Planning & Personal
+Uncategorised
+All groups
+Topic groups
+Group topics by pinning them or matching rules. Order sets priority.
+Topic groups saved
+Topic groups reset to default
+Add group
+Reset to default grouping
+Really reset?
+Own groups, colours, pinned topics and rules will be removed; the default groups and rules come back.
+Group name
+Colour
+Symbol
+Save
+Cancel
+No topic groups configured.
+{0} pinned · {1} rules
+Move up
+Move down
+Edit
+Delete
+Really delete?
+Its topics become Uncategorised.
+Pinned topics
+No pinned topics
+Remove
+Rules
+Add rule
+No rules
+Topic
+Title
+Agent
+Contains
+Equals
+Regex
+Match text
+Pattern must be at most 80 characters.
+Invalid regular expression
+Group
+Put into group…
+Always assign this topic to:
+Unpin (use rules)
+1 topic uncategorised
+{0} topics uncategorised
+Sort now
+Close
+Sort uncategorised topics
+Choose group…
+Export CSV
+Save the current view as a CSV spreadsheet
+By group
+Colour by:
+Groups by week
+This period vs last
+No change
+prev {0}
+Group × agent

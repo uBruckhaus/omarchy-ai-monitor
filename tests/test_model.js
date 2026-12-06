@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, collect, signature, topicKey})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, groupIconGlyph, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, signature, topicKey})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -169,3 +169,29 @@ assert.strictEqual(M.topicKey("  Holiday \t TRIP "), "holiday trip")
 assert.strictEqual(M.topicKey(""), "general")
 assert.strictEqual(M.topicKey(null), "general")
 assert.strictEqual(M.topicKey("Tax & Finance"), "tax finance")
+
+// Topic groups helpers: icons, regex validation, group-mode dailyBars & weeklyBars.
+assert.strictEqual(M.GROUP_ICONS.length, 16)
+assert.ok(M.groupIconGlyph("code").length > 0)
+assert.strictEqual(M.groupIconGlyph("unknown-icon"), M.groupIconGlyph("folder"))
+assert.strictEqual(M.validateRegex("^(gimp|krita)\\b"), "")
+assert.notStrictEqual(M.validateRegex("("), "")
+assert.notStrictEqual(M.validateRegex(""), "")
+assert.notStrictEqual(M.validateRegex("a".repeat(81)), "")
+
+const gbars = M.dailyBars([
+  { day: "2026-12-05", active_seconds: 600, by_agent: { claude: 600 }, by_group: { coding: 400, mail: 200 } },
+], 7, "group", id => id === "coding" ? "#4dd6c8" : "#f5a97f")
+assert.strictEqual(gbars.max, 600)
+assert.deepStrictEqual(gbars.bars[0].parts, [
+  { group: "coding", seconds: 400, color: "#4dd6c8" },
+  { group: "mail", seconds: 200, color: "#f5a97f" },
+])
+
+const wbars = M.weeklyBars([
+  { week: "2026-W48", active_seconds: 300, by_group: { coding: 300 } },
+  { week: "2026-W49", active_seconds: 900, by_group: { coding: 600, mail: 300 } },
+], id => id === "coding" ? "#4dd6c8" : "#f5a97f")
+assert.strictEqual(wbars.max, 900)
+assert.strictEqual(wbars.bars.length, 2)
+assert.strictEqual(wbars.bars[1].parts.length, 2)

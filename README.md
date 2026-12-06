@@ -37,15 +37,19 @@ what it did, a short summary and how long it took. For example
   point at it to see its task.
 - **Today**: the tasks running now (with a clock) and today's finished tasks.
   Click a card to see the whole summary and its highlights.
-- **History**: earlier days, with a time span, topic and agent filter. A bar
-  under each day shows when the work happened, one colour per agent.
-  *Copy as text* puts the list shown on the clipboard; *Save* writes every
-  task of the chosen time span (all topics and agents) to a Markdown file in
-  `~/Documents/AI Monitor`.
-- **Stats**: how many tasks and how much time, per agent, per topic and per
-  payment type (subscriptions with their plan, e.g. “covered by your
-  subscription (Claude Max)”), for 7 days, 30 days or everything kept, plus a
-  small chart of the last seven days.
+- **History**: earlier days, with time span, group, topic and agent filters. A bar
+  under each day shows when the work happened, one colour per agent. Each card's
+  topic chip shows its group colour and opens **Put into group…** to pin the
+  topic; uncategorised topics appear in a **Sort now** banner. *Copy as text*
+  puts the list shown on the clipboard; *Save* writes a Markdown report (with a
+  *By group* summary) and *Export CSV* writes a spreadsheet of the current
+  filtered view into `~/Documents/AI Monitor`.
+- **Stats**: how many tasks and how much time, per agent, per topic, per group
+  and per payment type (subscriptions with their plan, e.g. “covered by your
+  subscription (Claude Max)”), for 7 days, 30 days or everything kept, with an
+  optional group filter. Includes a daily stacked chart (coloured by agent or by
+  group), expandable *By group* totals, *Groups by week*, *This period vs last*
+  and a *Group × agent* table.
 
 The bar icon turns green while an agent is working; its tooltip names the task
 and the agent.
@@ -161,10 +165,17 @@ Settings:
   (or what runs now and what finished today), cards side by side, taller
   timelines with titles, and on Stats summary cards and, for 30 days or All,
   a 30-day chart.
-- **Topics**: every topic of the tasks kept, each with a **Recorded** switch.
-  Switched off, a topic gets no new entries (also not a task that started
-  before you switched it off). A topic that is off and still has kept tasks
-  offers **Also delete its N tasks…**, which asks twice.
+- **Topics**: every topic of the tasks kept, each with a **Recorded** switch
+  and a **Group** picker. Switched off, a topic gets no new entries (also not a
+  task that started before you switched it off). A topic that is off and still
+  has kept tasks offers **Also delete its N tasks…**, which asks twice.
+- **Topic groups**: organise topics into groups (eight defaults such as *Vibe
+  coding*, *Mail & Office*, *Images & Media* and *Smart home*, plus an
+  always-visible *Uncategorised* bucket). Groups are computed when reading
+  history, so pinning a topic, editing rules (contains, equals or regex on
+  topic, title or agent) or reordering groups updates past history and stats at
+  once. Saved under `topic_groups` in `~/.config/ai-monitor/config.json` (shared
+  with Maprisma AI Monitor); **Reset to default** removes custom rules and pins.
 - **Assistants may read the history**: off by default. Switched on (it asks
   once more), every connected assistant gets two more tools to list and sum up
   all tasks, also those of other assistants, and may send them to its provider.
@@ -227,7 +238,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | the work log (above) | when a connected agent starts, updates or finishes a task (a task whose topic is switched off is deleted instead); on Settings → Keep history (deletes older finished tasks), Clear all history and a topic's Also delete its tasks… | folder 0700, files 0600 |
 | `~/.config/ai-monitor/config.json` | only when you change Keep history or an agent's payment type, switch a topic on or off, or switch Assistants may read the history | written atomically, 0600; a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | only on Connect, Disconnect and Undo | the last 20 changes, and what Connect created (0600) |
-| `~/Documents/AI Monitor/ai-monitor-<date>.md` | only when you press Save | the folder is created (or set to) 0700, the file 0600 |
+| `~/Documents/AI Monitor/ai-monitor-<date>.md` (or `.csv`) | only when you press Save or Export CSV | the folder is created (or set to) 0700, the file 0600 |
 | the agent settings and rule files below, and `<file>.ai-monitor.bak` next to each | **only on Connect, Disconnect and Undo**, for that one agent | see below |
 
 Nothing else is written. Language, corners, the panel's size and position and

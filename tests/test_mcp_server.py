@@ -119,9 +119,9 @@ class FakeStore:
         work = self.works.get(work_id)
         return dict(work) if work else None
 
-    def list(self, *, days=7, topic=None, agent=None, status="all", query=None, limit=20):
-        self._record("list", days=days, topic=topic, agent=agent, status=status, query=query,
-                     limit=limit)
+    def list(self, *, days=7, topic=None, agent=None, group=None, status="all", query=None, limit=20):
+        self._record("list", days=days, topic=topic, agent=agent, group=group, status=status,
+                     query=query, limit=limit)
         out = [dict(w) for w in self.works.values()
                if status == "all" or w["status"] == status]
         return out[:limit]
@@ -130,8 +130,8 @@ class FakeStore:
         self._record("active")
         return [dict(w) for w in self.works.values() if w["status"] in ("active", "paused")]
 
-    def report(self, *, days=7, group_by="day", topic=None, agent=None):
-        self._record("report", days=days, group_by=group_by, topic=topic, agent=agent)
+    def report(self, *, days=7, group_by="day", topic=None, agent=None, group=None):
+        self._record("report", days=days, group_by=group_by, topic=topic, agent=agent, group=group)
         works = list(self.works.values())
         return {"period": {"from": "2026-11-28", "to": "2026-12-05", "days": days},
                 "totals": {"works": len(works), "active_seconds": 0, "input_tokens": None,
@@ -1045,6 +1045,62 @@ class SubprocessSmokeTest(unittest.TestCase):
                                   check=False)
             lines = [json.loads(x) for x in proc.stdout.splitlines()]
             self.assertEqual(len(lines[1]["result"]["tools"]), 6, proc.stderr)
+
+
+class TopicGroupsMcpTests(unittest.TestCase):
+    """Task 07: group filter and group_by='group' on work_list/work_report only."""
+
+    def test_version_and_schemas(self):
+        self.assertEqual(mcp_server.SERVER_VERSION, "0.2.0")
+        defs = {t["name"]: t for t in mcp_server.tool_definitions(read_history=True)}
+        # Read tools expose group / group_by="group"
+        self.assertIn("group", defs["work_list"]["inputSchema"]["properties"])
+        self.assertIn("group", defs["work_report"]["inputSchema"]["properties"])
+        self.assertIn("group", defs["work_report"]["inputSchema"]["properties"]["group_by"]["enum"])
+        # Write tools do NOT gain any group parameter
+        for wname in ("work_start", "work_update", "work_finish", "work_log"):
+            self.assertNotIn("group", defs[wname]["inputSchema"]["properties"])
+
+    def test_group_params_forwarded_and_gated_behind_read_history(self):
+        store = FakeStore()
+        allowed = [False]
+        srv = mcp_server.MCPServer(lambda _d=None: store, store_error=FakeStoreError,
+                                   history_allowed=lambda: allowed[0])
+        srv.startup()
+
+        # Still refused when agents_read_history is off
+        resp = srv.handle_message(rpc("tools/call", {"name": "work_report",
+                                                     "arguments": {"group_by": "group", "group": "coding"}}))
+        self.assertTrue(resp["result"]["isError"])
+        self.assertEqual(resp["result"]["content"][0]["text"], mcp_server.READ_REFUSAL)
+
+        # Allowed when agents_read_history is on
+        allowed[0] = True
+        r1 = srv.handle_message(rpc("tools/call", {"name": "work_list",
+                                                   "arguments": {"group": "uncategorised"}}))
+        self.assertFalse(r1["result"]["isError"])
+        self.assertEqual(store.calls[-1][2]["group"], "uncategorised")
+
+        r2 = srv.handle_message(rpc("tools/call", {"name": "work_report",
+                                                   "arguments": {"group_by": "group", "group": "coding"}}))
+        self.assertFalse(r2["result"]["isError"])
+        self.assertEqual(store.calls[-2][2]["group_by"], "group")
+        self.assertEqual(store.calls[-2][2]["group"], "coding")
+
+        # Write tools strip any group field returned by store
+        store.works.clear()
+        orig_start = store.start
+
+        def start_with_group(*args, **kwargs):
+            w = orig_start(*args, **kwargs)
+            w["group"] = "coding"
+            return w
+
+        store.start = start_with_group
+        r3 = srv.handle_message(rpc("tools/call", {"name": "work_start",
+                                                   "arguments": {"title": "Build widget"}}))
+        self.assertFalse(r3["result"]["isError"])
+        self.assertNotIn("group", r3["result"]["structuredContent"])
 
 
 if __name__ == "__main__":

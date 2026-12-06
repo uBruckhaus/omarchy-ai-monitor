@@ -124,7 +124,12 @@ build`.
 1. **Settings › Topic groups** (next to Topics): list of groups (colour dot,
    symbol, name, count of topics), add / rename / colour / symbol / move up-down /
    delete (its topics become Uncategorised; confirm), per group its pinned topics
-   (remove) and rules (add/edit/remove, regex validated), "Reset to default".
+   (remove) and rules (add/edit/remove, regex validated), and a **"Reset to
+   default grouping"** button (Uwe asked for it explicitly): a confirmation that
+   says what happens (own groups, colours, pinned topics and rules removed; the
+   default groups and rules come back), then `topic_groups` is removed from
+   config.json (other keys kept), a confirmation toast, History/Stats regroup at
+   once.
    The Topics rows get a group picker.
 2. **History:** a group filter beside topic/agent; each card's topic chip shows the
    group colour; clicking it offers "Put into group…" with an "always (pin the

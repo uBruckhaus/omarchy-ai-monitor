@@ -67,6 +67,10 @@ Ui.BarWidget {
   }
   function setCorners(code) { saveSetting("corners", Corners.choice(code), "windows") }
 
+  // Stats daily stacked chart colouring ("agent" or "group"), remembered in shell.json.
+  readonly property string statsChartBySetting: String(root.setting("statsChartBy", "agent")) === "group" ? "group" : "agent"
+  function setStatsChartBy(mode) { saveSetting("statsChartBy", mode === "group" ? "group" : "agent", "agent") }
+
   // Saved panel size, in this widget's shell.json entry like the language (the
   // default as no key): panelWidth 380..900 (default 450), panelHeight 0 = auto
   // (fits the page) or 360..1000. The panel's corner grip and Settings → Panel

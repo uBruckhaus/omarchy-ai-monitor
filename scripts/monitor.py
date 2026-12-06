@@ -85,7 +85,7 @@ AGENT_COMMANDS = ("refresh", "connect", "disconnect", "undo")
 # Works whose agent died: checked at start, then at most this often while works are open.
 ORPHAN_CHECK_SECONDS = 60.0
 # Commands that only answer: no snapshot follows their result.
-READ_ONLY_COMMANDS = ("history", "stats", "guide")
+READ_ONLY_COMMANDS = ("history", "stats", "guide", "topic_groups")
 # "Keep history" choices of the panel; None keeps everything.
 RETENTION_CHOICES = (30, 90, 365, None)
 # Agents a payment type can be set for (connect.py ids = store.AGENT_ALIASES keys).
@@ -101,6 +101,9 @@ MAX_HISTORY_WORKS_PER_DAY = 100
 MAX_STATS_GROUPS = 50
 MAX_DAILY_DAYS = 30
 MAX_DAILY_AGENTS = 20
+MAX_DAILY_GROUPS = 33
+MAX_GROUP_WEEKLY = 52
+MAX_GROUP_AGENT = 200
 MAX_AGENTS = 32
 MAX_HIGHLIGHTS = 12
 MAX_TAGS = 12
@@ -309,6 +312,7 @@ def _sanitize_work(work: dict) -> tuple[dict, bool]:
         "cost_usd": _clean_nullable_float(work.get("cost_usd")),
         "billing": work.get("billing") if work.get("billing") in store_module.BILLING_TYPES else None,
         "billing_plan": _clean_opt(work.get("billing_plan"), store_module.BILLING_PLAN_CAP),
+        "group": clean_text(work.get("group") or store_module.UNCATEGORISED_ID, 40),
         "highlights": highlights,
         "tags": tags,
     }
@@ -364,16 +368,64 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
         for entry in raw[:MAX_STATS_GROUPS]:
             if not isinstance(entry, dict):
                 continue
-            out.append({
+            item = {
                 "key": clean_text(entry.get("key") or "unknown", STR_CAPS["key"]),
                 "works": _clean_int(entry.get("works"), 0),
                 "active_seconds": _clean_int(entry.get("active_seconds"), 0),
                 "share": _clean_share(entry.get("share")),
-            })
+            }
+            if "group" in entry:
+                item["group"] = clean_text(entry.get("group") or store_module.UNCATEGORISED_ID, 40)
+            if "color" in entry and isinstance(entry.get("color"), str) and store_module.GROUP_COLOR_RE.fullmatch(entry["color"].strip()):
+                item["color"] = entry["color"].strip().lower()
+            out.append(item)
         return out
+
+    def _clean_color(value, fallback: str = "#6e738d") -> str:
+        if isinstance(value, str) and store_module.GROUP_COLOR_RE.fullmatch(value.strip()):
+            return value.strip().lower()
+        return fallback
+
+    def _clean_icon(value, fallback: str = "folder") -> str:
+        if isinstance(value, str) and value.strip() in store_module.GROUP_ICONS:
+            return value.strip()
+        return fallback
 
     by_agent = clean_groups("by_agent")
     by_topic = clean_groups("by_topic")
+
+    by_group = []
+    raw_by_group = raw_stats.get("by_group") if isinstance(raw_stats.get("by_group"), list) else []
+    for entry in raw_by_group[:MAX_DAILY_GROUPS]:
+        if not isinstance(entry, dict):
+            continue
+        secs = _clean_int(entry.get("seconds") if entry.get("seconds") is not None
+                          else entry.get("active_seconds"), 0)
+        topics_clean = []
+        for t in (entry.get("topics") or [])[:10]:
+            if not isinstance(t, dict):
+                continue
+            topics_clean.append({
+                "topic": clean_text(t.get("topic") or "General", STR_CAPS["topic"]),
+                "key": clean_text(t.get("key") or "", STR_CAPS["key"]),
+                "works": _clean_int(t.get("works"), 0),
+                "seconds": _clean_int(t.get("seconds"), 0),
+                "cost": _clean_nullable_float(t.get("cost")),
+            })
+        by_group.append({
+            "id": clean_text(entry.get("id") or store_module.UNCATEGORISED_ID, 40),
+            "name": clean_text(entry.get("name") or "Uncategorised", store_module.GROUP_NAME_CAP),
+            "color": _clean_color(entry.get("color")),
+            "icon": _clean_icon(entry.get("icon")),
+            "works": _clean_int(entry.get("works"), 0),
+            "seconds": secs,
+            "active_seconds": secs,
+            "tokens": _clean_int(entry.get("tokens"), 0),
+            "cost_usd": _clean_nullable_float(entry.get("cost_usd")),
+            "share": _clean_share(entry.get("share")),
+            "topics": topics_clean,
+        })
+
     by_billing = []
     raw_billing = raw_stats.get("by_billing") if isinstance(raw_stats.get("by_billing"), list) else []
     for entry in raw_billing[:20]:
@@ -404,20 +456,85 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
         for agent_name, secs in list(raw_map.items())[:MAX_DAILY_AGENTS]:
             k = clean_text(agent_name, STR_CAPS["agent"]) or "unknown"
             clean_map[k] = clean_map.get(k, 0) + _clean_int(secs, 0)
+        raw_gmap = entry.get("by_group") if isinstance(entry.get("by_group"), dict) else {}
+        clean_gmap: dict[str, int] = {}
+        for gid, secs in list(raw_gmap.items())[:MAX_DAILY_GROUPS]:
+            gk = clean_text(gid, 40) or store_module.UNCATEGORISED_ID
+            clean_gmap[gk] = clean_gmap.get(gk, 0) + _clean_int(secs, 0)
         daily.append({
             "day": clean_text(entry.get("day"), STR_CAPS["day"]),
             "active_seconds": _clean_int(entry.get("active_seconds"), 0),
             "by_agent": clean_map,
+            "by_group": clean_gmap,
+        })
+
+    raw_weekly = raw_stats.get("group_weekly") if isinstance(raw_stats.get("group_weekly"), list) else []
+    if len(raw_weekly) > MAX_GROUP_WEEKLY:
+        truncated = True
+        raw_weekly = raw_weekly[-MAX_GROUP_WEEKLY:]
+    group_weekly = []
+    for entry in raw_weekly:
+        if not isinstance(entry, dict):
+            continue
+        raw_gmap = entry.get("by_group") if isinstance(entry.get("by_group"), dict) else {}
+        clean_gmap = {}
+        for gid, secs in list(raw_gmap.items())[:MAX_DAILY_GROUPS]:
+            gk = clean_text(gid, 40) or store_module.UNCATEGORISED_ID
+            clean_gmap[gk] = clean_gmap.get(gk, 0) + _clean_int(secs, 0)
+        group_weekly.append({
+            "week": clean_text(entry.get("week"), 16),
+            "active_seconds": _clean_int(entry.get("active_seconds"), 0),
+            "by_group": clean_gmap,
+        })
+
+    raw_ga = raw_stats.get("group_agent") if isinstance(raw_stats.get("group_agent"), list) else []
+    if len(raw_ga) > MAX_GROUP_AGENT:
+        truncated = True
+    group_agent = []
+    for entry in raw_ga[:MAX_GROUP_AGENT]:
+        if not isinstance(entry, dict):
+            continue
+        group_agent.append({
+            "group": clean_text(entry.get("group") or store_module.UNCATEGORISED_ID, 40),
+            "group_name": clean_text(entry.get("group_name") or "Uncategorised", store_module.GROUP_NAME_CAP),
+            "color": _clean_color(entry.get("color")),
+            "agent": clean_text(entry.get("agent") or "unknown", STR_CAPS["agent"]),
+            "works": _clean_int(entry.get("works"), 0),
+            "seconds": _clean_int(entry.get("seconds"), 0),
+            "cost_usd": _clean_nullable_float(entry.get("cost_usd")),
+        })
+
+    raw_trend = raw_stats.get("group_trend") if isinstance(raw_stats.get("group_trend"), list) else []
+    group_trend = []
+    for entry in raw_trend[:MAX_DAILY_GROUPS]:
+        if not isinstance(entry, dict):
+            continue
+        curr = _clean_int(entry.get("current_seconds"), 0)
+        prev = _clean_int(entry.get("previous_seconds"), 0)
+        group_trend.append({
+            "id": clean_text(entry.get("id") or store_module.UNCATEGORISED_ID, 40),
+            "name": clean_text(entry.get("name") or "Uncategorised", store_module.GROUP_NAME_CAP),
+            "color": _clean_color(entry.get("color")),
+            "icon": _clean_icon(entry.get("icon")),
+            "current_seconds": curr,
+            "previous_seconds": prev,
+            "delta_seconds": curr - prev,
         })
 
     period = clean_text(raw_stats.get("period") or "7d", 16)
+    group_filter = _clean_opt(raw_stats.get("group"), 40)
     return {
         "period": period,
+        "group": group_filter,
         "totals": totals,
         "by_agent": by_agent,
         "by_topic": by_topic,
+        "by_group": by_group,
         "by_billing": by_billing,
         "daily": daily,
+        "group_weekly": group_weekly,
+        "group_agent": group_agent,
+        "group_trend": group_trend,
     }, truncated
 
 
@@ -499,6 +616,7 @@ def _empty_today() -> dict:
 def _empty_stats(period: str = "7d") -> dict:
     return {
         "period": period,
+        "group": None,
         "totals": {
             "works": 0,
             "active_seconds": 0,
@@ -508,9 +626,47 @@ def _empty_stats(period: str = "7d") -> dict:
         },
         "by_agent": [],
         "by_topic": [],
+        "by_group": [],
         "by_billing": [],
         "daily": [],
+        "group_weekly": [],
+        "group_agent": [],
+        "group_trend": [],
     }
+
+
+def _sanitize_topic_groups_for_ui(groups: list[dict]) -> list[dict]:
+    out = []
+    for idx, g in enumerate(groups[:store_module.MAX_TOPIC_GROUPS]):
+        disp = store_module.group_display(g, idx)
+        topics_ui = []
+        for tkey in (g.get("topics") or [])[:store_module.MAX_GROUP_TOPICS]:
+            if isinstance(tkey, str) and tkey:
+                topics_ui.append({
+                    "id": tkey.encode("utf-8").hex(),
+                    "key": clean_text(tkey, STR_CAPS["key"]) or "…",
+                })
+        rules_ui = []
+        for r in (g.get("rules") or [])[:store_module.MAX_GROUP_RULES]:
+            if isinstance(r, dict):
+                rules_ui.append({
+                    "field": r.get("field") or "topic",
+                    "match": r.get("match") or "contains",
+                    "text": clean_code(r.get("text") or "", store_module.GROUP_RULE_TEXT_CAP),
+                })
+        out.append({
+            "id": g["id"],
+            "name": clean_text(disp["name"], store_module.GROUP_NAME_CAP) or g["id"],
+            "raw_name": clean_text(g.get("name") or "", store_module.GROUP_NAME_CAP),
+            "color": disp["color"],
+            "raw_color": g.get("color") or "",
+            "icon": disp["icon"],
+            "raw_icon": g.get("icon") or "",
+            "is_default": g["id"] in store_module._DEFAULT_GROUPS_BY_ID,
+            "topics": topics_ui,
+            "rules": rules_ui,
+        })
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -536,6 +692,10 @@ def enforce_snapshot_cap(snapshot: dict, max_bytes: int = MAX_SNAPSHOT_BYTES) ->
     stats_obj["daily"] = list(stats_obj.get("daily") or [])
     stats_obj["by_topic"] = list(stats_obj.get("by_topic") or [])
     stats_obj["by_agent"] = list(stats_obj.get("by_agent") or [])
+    stats_obj["by_group"] = list(stats_obj.get("by_group") or [])
+    stats_obj["group_weekly"] = list(stats_obj.get("group_weekly") or [])
+    stats_obj["group_agent"] = list(stats_obj.get("group_agent") or [])
+    stats_obj["group_trend"] = list(stats_obj.get("group_trend") or [])
     snap["stats7"] = stats_obj
 
     snap["agents"] = list(snap.get("agents") or [])
@@ -553,8 +713,12 @@ def enforce_snapshot_cap(snapshot: dict, max_bytes: int = MAX_SNAPSHOT_BYTES) ->
     while stats_obj["daily"] and len(_encode_line(snap)) > max_bytes:
         stats_obj["daily"].pop(0)
 
-    # 4. Drop smallest groups from stats7.by_topic / by_agent, then agents.
+    # 4. Drop secondary stats series, then smallest groups, then agents.
     for container, key in (
+        (stats_obj, "group_agent"),
+        (stats_obj, "group_weekly"),
+        (stats_obj, "group_trend"),
+        (stats_obj, "by_group"),
         (stats_obj, "by_topic"),
         (stats_obj, "by_agent"),
         (snap, "agents"),
@@ -605,10 +769,14 @@ def enforce_result_cap(result: dict, max_bytes: int = MAX_RESULT_BYTES) -> dict:
         st["daily"] = list(st.get("daily") or [])
         st["by_topic"] = list(st.get("by_topic") or [])
         st["by_agent"] = list(st.get("by_agent") or [])
+        st["by_group"] = list(st.get("by_group") or [])
+        st["group_weekly"] = list(st.get("group_weekly") or [])
+        st["group_agent"] = list(st.get("group_agent") or [])
+        st["group_trend"] = list(st.get("group_trend") or [])
         res["stats"] = st
         while st["daily"] and len(_encode_line(res)) > max_bytes:
             st["daily"].pop(0)
-        for key in ("by_topic", "by_agent"):
+        for key in ("group_agent", "group_weekly", "group_trend", "by_group", "by_topic", "by_agent"):
             while st[key] and len(_encode_line(res)) > max_bytes:
                 st[key].pop()
         if len(_encode_line(res)) <= max_bytes:
@@ -722,6 +890,253 @@ def write_muted_topic(topic: str, mute: bool) -> list:
 
     write_config(change)
     return result
+
+
+def read_topic_groups() -> tuple[list[dict], bool]:
+    """(cleaned_groups, is_custom) from config.json."""
+    config = store_module._read_config()
+    is_custom = isinstance(config, dict) and "topic_groups" in config
+    return store_module.topic_groups(config), is_custom
+
+
+def _validate_rule_strict(rule) -> dict:
+    if not isinstance(rule, dict):
+        raise SettingsError("Rule must be an object.")
+    field = rule.get("field")
+    match = rule.get("match")
+    text = rule.get("text")
+    if field not in store_module.RULE_FIELDS:
+        raise SettingsError("Rule field must be topic, title or agent.")
+    if match not in store_module.RULE_MATCHES:
+        raise SettingsError("Rule match must be contains, is or regex.")
+    if not isinstance(text, str) or not text:
+        raise SettingsError("Rule text must not be empty.")
+    if len(text) > store_module.GROUP_RULE_TEXT_CAP:
+        raise SettingsError(f"Rule text must be at most {store_module.GROUP_RULE_TEXT_CAP} characters.")
+    if match == "regex":
+        ok, err = store_module.validate_group_regex(text)
+        if not ok:
+            raise SettingsError(err or "Invalid regular expression.")
+        return {"field": field, "match": "regex", "text": text}
+    cleaned = store_module._clean_rule_text(text)
+    if not cleaned:
+        raise SettingsError("Rule text must not be empty.")
+    return {"field": field, "match": match, "text": cleaned}
+
+
+def _validate_group_color(value) -> str:
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or not store_module.GROUP_COLOR_RE.fullmatch(value.strip()):
+        raise SettingsError("Colour must be a #rrggbb hex code or empty.")
+    return value.strip().lower()
+
+
+def _validate_group_icon(value) -> str:
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or value.strip() not in store_module.GROUP_ICONS:
+        raise SettingsError("Unknown icon name.")
+    return value.strip()
+
+
+def write_topic_groups(groups: list[dict] | None) -> list[dict]:
+    """Save cleaned topic_groups into config.json, or remove the key when None (reset)."""
+    if groups is None:
+        write_config(lambda data: data.pop("topic_groups", None))
+        return store_module.default_topic_groups()
+    if not isinstance(groups, list):
+        raise SettingsError("groups must be a list.")
+    if len(groups) > store_module.MAX_TOPIC_GROUPS:
+        raise SettingsError(f"At most {store_module.MAX_TOPIC_GROUPS} topic groups are allowed.")
+    # Strictly validate regex rules before cleaning/saving so bad regexes are rejected.
+    for entry in groups:
+        if isinstance(entry, dict) and isinstance(entry.get("rules"), list):
+            for rule in entry["rules"]:
+                if isinstance(rule, dict) and rule.get("match") == "regex":
+                    _validate_rule_strict(rule)
+    cleaned = store_module.clean_topic_groups({"version": 1, "groups": groups})
+    write_config(lambda data: data.__setitem__("topic_groups", {"version": 1, "groups": cleaned}))
+    return cleaned
+
+
+def pin_topic_to_group(topic: str, group_id: str | None) -> list[dict]:
+    """Pin topic (by topic_key) into group_id, or unpin when group_id is None / uncategorised."""
+    key = store_module.topic_key(topic)
+    target_id = None if group_id in (None, "", store_module.UNCATEGORISED_ID) else str(group_id).strip()
+    saved: list[dict] = []
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        target = None
+        for g in groups:
+            g["topics"] = [t for t in g["topics"] if t != key]
+            if target_id is not None and g["id"] == target_id:
+                target = g
+        if target_id is not None:
+            if target is None:
+                raise SettingsError("Unknown topic group.")
+            if len(target["topics"]) >= store_module.MAX_GROUP_TOPICS:
+                raise SettingsError(f"At most {store_module.MAX_GROUP_TOPICS} pinned topics per group.")
+            target["topics"].append(key)
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+
+    write_config(change)
+    return saved
+
+
+def add_topic_group(name: str, color: str = "", icon: str = "") -> tuple[list[dict], dict]:
+    clean_name = store_module.clean_group_name(name)
+    if not clean_name:
+        raise SettingsError("A group name is required.")
+    clean_color = _validate_group_color(color)
+    clean_icon = _validate_group_icon(icon)
+    saved: list[dict] = []
+    created: dict = {}
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        if len(groups) >= store_module.MAX_TOPIC_GROUPS:
+            raise SettingsError(f"At most {store_module.MAX_TOPIC_GROUPS} topic groups are allowed.")
+        gid = store_module.new_group_id(g["id"] for g in groups)
+        entry = {
+            "id": gid,
+            "name": clean_name,
+            "color": clean_color,
+            "icon": clean_icon,
+            "topics": [],
+            "rules": [],
+        }
+        groups.append(entry)
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+        created.update(entry)
+
+    write_config(change)
+    return saved, created
+
+
+def update_topic_group(group_id: str, *, name=None, color=None, icon=None) -> list[dict]:
+    saved: list[dict] = []
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        target = next((g for g in groups if g["id"] == group_id), None)
+        if target is None:
+            raise SettingsError("Unknown topic group.")
+        if name is not None:
+            if not isinstance(name, str):
+                raise SettingsError("Group name must be text.")
+            cleaned_name = store_module.clean_group_name(name)
+            if not cleaned_name and group_id not in store_module._DEFAULT_GROUPS_BY_ID:
+                raise SettingsError("A group name is required.")
+            target["name"] = cleaned_name
+        if color is not None:
+            target["color"] = _validate_group_color(color)
+        if icon is not None:
+            target["icon"] = _validate_group_icon(icon)
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+
+    write_config(change)
+    return saved
+
+
+def move_topic_group(group_id: str, direction: str) -> list[dict]:
+    if direction not in ("up", "down"):
+        raise SettingsError('direction must be "up" or "down".')
+    saved: list[dict] = []
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        idx = next((i for i, g in enumerate(groups) if g["id"] == group_id), None)
+        if idx is None:
+            raise SettingsError("Unknown topic group.")
+        new_idx = idx - 1 if direction == "up" else idx + 1
+        if 0 <= new_idx < len(groups):
+            groups[idx], groups[new_idx] = groups[new_idx], groups[idx]
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+
+    write_config(change)
+    return saved
+
+
+def delete_topic_group(group_id: str) -> list[dict]:
+    saved: list[dict] = []
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        before = len(groups)
+        groups = [g for g in groups if g["id"] != group_id]
+        if len(groups) == before:
+            raise SettingsError("Unknown topic group.")
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+
+    write_config(change)
+    return saved
+
+
+def add_topic_group_rule(group_id: str, field: str, match: str, text: str) -> list[dict]:
+    rule = _validate_rule_strict({"field": field, "match": match, "text": text})
+    saved: list[dict] = []
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        target = next((g for g in groups if g["id"] == group_id), None)
+        if target is None:
+            raise SettingsError("Unknown topic group.")
+        if len(target["rules"]) >= store_module.MAX_GROUP_RULES:
+            raise SettingsError(f"At most {store_module.MAX_GROUP_RULES} rules per group.")
+        target["rules"].append(rule)
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+
+    write_config(change)
+    return saved
+
+
+def update_topic_group_rule(group_id: str, index: int, field: str, match: str, text: str) -> list[dict]:
+    rule = _validate_rule_strict({"field": field, "match": match, "text": text})
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        raise SettingsError("Invalid rule index.")
+    saved: list[dict] = []
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        target = next((g for g in groups if g["id"] == group_id), None)
+        if target is None:
+            raise SettingsError("Unknown topic group.")
+        if index >= len(target["rules"]):
+            raise SettingsError("Unknown rule index.")
+        target["rules"][index] = rule
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+
+    write_config(change)
+    return saved
+
+
+def delete_topic_group_rule(group_id: str, index: int) -> list[dict]:
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        raise SettingsError("Invalid rule index.")
+    saved: list[dict] = []
+
+    def change(data):
+        groups = store_module.topic_groups(data)
+        target = next((g for g in groups if g["id"] == group_id), None)
+        if target is None:
+            raise SettingsError("Unknown topic group.")
+        if index >= len(target["rules"]):
+            raise SettingsError("Unknown rule index.")
+        target["rules"].pop(index)
+        data["topic_groups"] = {"version": 1, "groups": groups}
+        saved[:] = groups
+
+    write_config(change)
+    return saved
 
 
 def write_config(change) -> str:
@@ -954,10 +1369,10 @@ class Monitor:
         return self._db_changed()
 
     def _fingerprint(self):
-        """Database + WAL signature and the local day (a new day changes "today")."""
+        """Database + WAL + config.json signature and the local day."""
         now = self._now()
         day = _dt.datetime.fromtimestamp(int(now)).date()
-        return db_fingerprint(self._db_path()), day
+        return db_fingerprint(self._db_path()), _file_sig(store_module.config_path()), day
 
     def build_snapshot(self) -> dict:
         truncated = False
@@ -987,6 +1402,7 @@ class Monitor:
         truncated = truncated or a_trunc
         billing = read_billing()
         agents_data = [dict(a, billing=billing.get(a.get("id"))) for a in agents_data]
+        tgroups, tgroups_custom = read_topic_groups()
 
         snapshot = {
             "v": PROTOCOL_VERSION,
@@ -994,6 +1410,8 @@ class Monitor:
             "today": today_data,
             "stats7": stats7_data,
             "agents": agents_data,
+            "topic_groups": _sanitize_topic_groups_for_ui(tgroups),
+            "topic_groups_custom": tgroups_custom,
             "error": error_text,
             "agents_read_history": store_module.agents_read_history(),
         }
@@ -1098,11 +1516,53 @@ class Monitor:
                       else self._cmd_topic_delete(req_id, params))
             return result, bool(result.get("ok")), False
 
+        if cmd == "topic_groups":
+            return self._cmd_topic_groups(req_id, params), False, False
+
+        if cmd in (
+            "topic_groups_save",
+            "topic_groups_reset",
+            "topic_group_add",
+            "topic_group_update",
+            "topic_group_move",
+            "topic_group_delete",
+            "topic_group_pin",
+            "topic_group_rule_add",
+            "topic_group_rule_update",
+            "topic_group_rule_delete",
+        ):
+            result = self._cmd_topic_group_mutate(req_id, cmd, params)
+            return result, bool(result.get("ok")), False
+
         return (
             self._result(req_id, cmd, False, f"Unknown command: {clean_text(cmd, 32)}."),
             False,
             False,
         )
+
+    def _uncategorised_topics(self, days=None) -> list[dict]:
+        st = self._ensure_store()
+        if st is None:
+            return []
+        try:
+            rep = st.report(days=days, group_by="topic", group=store_module.UNCATEGORISED_ID)
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"uncategorised topics failed: {exc}", self._err)
+            return []
+        out = []
+        for grp in (rep.get("groups") or [])[:100]:
+            tkey = grp.get("topic_key") or store_module.topic_key(grp.get("key") or "")
+            if not isinstance(tkey, str) or not tkey:
+                continue
+            shown = clean_text(grp.get("key") or tkey, STR_CAPS["topic"]) or "…"
+            out.append({
+                "id": tkey.encode("utf-8").hex(),
+                "topic": shown,
+                "key": clean_text(tkey, STR_CAPS["key"]),
+                "works": _clean_int(grp.get("works"), 0),
+                "active_seconds": _clean_int(grp.get("active_seconds"), 0),
+            })
+        return out
 
     def _cmd_history(self, req_id, params: dict) -> dict:
         st = self._ensure_store()
@@ -1111,18 +1571,25 @@ class Monitor:
         days = params.get("days", reports.DEFAULT_HISTORY_DAYS)
         topic = params.get("topic")
         agent = params.get("agent")
+        group = params.get("group")
         if topic is not None and not isinstance(topic, str):
             return self._result(req_id, "history", False, "topic must be text.")
         if agent is not None and not isinstance(agent, str):
             return self._result(req_id, "history", False, "agent must be text.")
+        if group is not None and not isinstance(group, str):
+            return self._result(req_id, "history", False, "group must be text.")
         try:
-            raw_days = reports.history(st, days=days, topic=topic, agent=agent)
+            raw_days = reports.history(st, days=days, topic=topic, agent=agent, group=group)
         except Exception as exc:  # noqa: BLE001
             log_diag(f"history failed: {exc}", self._err)
             return self._result(req_id, "history", False, str(exc) or "Could not load history.")
         clean_days, truncated = _sanitize_history(raw_days)
         count = sum(len(d["works"]) for d in clean_days)
-        extra = {"days": clean_days}
+        clean_days_num = reports._validate_days(days, reports.DEFAULT_HISTORY_DAYS)
+        extra = {
+            "days": clean_days,
+            "uncategorised_topics": self._uncategorised_topics(days=clean_days_num),
+        }
         if truncated:
             extra["truncated"] = True
         label = "1 work" if count == 1 else f"{count} works"
@@ -1133,8 +1600,11 @@ class Monitor:
         if st is None:
             return self._result(req_id, "stats", False, self.store_error or "Work log unavailable.")
         period = params.get("period", "7d")
+        group = params.get("group")
+        if group is not None and not isinstance(group, str):
+            return self._result(req_id, "stats", False, "group must be text.")
         try:
-            raw_stats = reports.stats(st, period=period)
+            raw_stats = reports.stats(st, period=period, group=group)
         except Exception as exc:  # noqa: BLE001
             log_diag(f"stats failed: {exc}", self._err)
             return self._result(req_id, "stats", False, str(exc) or "Could not load statistics.")
@@ -1209,8 +1679,17 @@ class Monitor:
             return self._result(req_id, "export", False, self.store_error or "Work log unavailable.")
         days = params.get("days", reports.DEFAULT_EXPORT_DAYS)
         fmt = params.get("fmt", "markdown")
+        topic = params.get("topic")
+        agent = params.get("agent")
+        group = params.get("group")
+        if topic is not None and not isinstance(topic, str):
+            return self._result(req_id, "export", False, "topic must be text.")
+        if agent is not None and not isinstance(agent, str):
+            return self._result(req_id, "export", False, "agent must be text.")
+        if group is not None and not isinstance(group, str):
+            return self._result(req_id, "export", False, "group must be text.")
         try:
-            path = reports.export(st, days=days, fmt=fmt)  # Markdown only
+            path = reports.export(st, days=days, fmt=fmt, topic=topic, agent=agent, group=group)
         except Exception as exc:  # noqa: BLE001
             log_diag(f"export failed: {exc}", self._err)
             return self._result(req_id, "export", False, str(exc) or "Export failed.")
@@ -1220,19 +1699,32 @@ class Monitor:
             path=clean_path,
         )
 
+    def _topic_groups_payload(self) -> dict:
+        tgroups, is_custom = read_topic_groups()
+        return {
+            "topic_groups": _sanitize_topic_groups_for_ui(tgroups),
+            "topic_groups_custom": is_custom,
+        }
+
     def _settings_payload(self) -> dict:
         info = read_settings()
         return {
             "settings": {"retention_days": info["retention_days"],
                          "agents_read_history": info["agents_read_history"]},
             **self._topics_payload(),
+            **self._topic_groups_payload(),
             **({"problem": clean_text(info["problem"], STR_CAPS["problem"])} if info["problem"] else {}),
         }
 
     def _topics_payload(self) -> dict:
         """Settings → Topics: the topics of the works kept plus the muted ones,
-        [{topic, key, works, muted}] ordered by key, and the muted keys."""
+        [{topic, key, works, muted}] ordered by key, the muted keys, and
+        topic_group_map ({id: {group, color, pinned}})."""
         muted = store_module.muted_topics()
+        tgroups, _custom = read_topic_groups()
+        matcher = store_module._GroupMatcher(tgroups)
+        group_meta = {g["id"]: store_module.group_display(g, idx) for idx, g in enumerate(tgroups)}
+        group_meta[store_module.UNCATEGORISED_ID] = store_module.group_display({"id": store_module.UNCATEGORISED_ID})
         counts = []
         st = self._ensure_store()
         if st is not None:
@@ -1242,9 +1734,15 @@ class Monitor:
                 log_diag(f"topic list failed: {exc}", self._err)
         # Rows by the exact key; the panel gets the key as hex ("id") to send back,
         # and only cleaned text to show ("topic", "key").
+        group_map = {}
+
         def row(key, topic, works):
             shown = clean_text(topic, STR_CAPS["topic"]) or clean_text(key, STR_CAPS["topic"]) or "…"
-            return {"id": key.encode("utf-8").hex(), "topic": shown,
+            tid = key.encode("utf-8").hex()
+            gid = matcher.group_of({"topic": topic or key, "title": "", "agent": ""})
+            gcolor = group_meta.get(gid, group_meta[store_module.UNCATEGORISED_ID])["color"]
+            group_map[tid] = {"group": gid, "color": gcolor, "pinned": key in matcher.pin_map}
+            return {"id": tid, "topic": shown,
                     "key": clean_text(key, STR_CAPS["key"]), "works": works,
                     "muted": key in muted}
         rows = {}
@@ -1256,7 +1754,103 @@ class Monitor:
             if key not in rows:
                 rows[key] = row(key, key, 0)
         return {"topics": [rows[k] for k in sorted(rows)],
-                "muted_topics": [clean_text(t, STR_CAPS["key"]) for t in muted]}
+                "muted_topics": [clean_text(t, STR_CAPS["key"]) for t in muted],
+                "topic_group_map": group_map}
+
+    def _cmd_topic_groups(self, req_id, params: dict) -> dict:
+        days = params.get("days")
+        clean_days = None if days is None else reports._validate_days(days, reports.DEFAULT_HISTORY_DAYS)
+        return self._result(
+            req_id, "topic_groups", True, "Loaded topic groups.",
+            **self._topic_groups_payload(),
+            uncategorised_topics=self._uncategorised_topics(days=clean_days),
+        )
+
+    def _cmd_topic_group_mutate(self, req_id, cmd: str, params: dict) -> dict:
+        try:
+            if cmd == "topic_groups_save":
+                write_topic_groups(params.get("groups"))
+                msg = "Saved topic groups."
+            elif cmd == "topic_groups_reset":
+                write_topic_groups(None)
+                msg = "Reset topic groups to defaults."
+            elif cmd == "topic_group_add":
+                _groups, created = add_topic_group(
+                    params.get("name") or "",
+                    params.get("color") or "",
+                    params.get("icon") or "",
+                )
+                return self._result(
+                    req_id, cmd, True, "Added topic group.",
+                    group_id=created["id"],
+                    **self._settings_payload(),
+                    uncategorised_topics=self._uncategorised_topics(),
+                )
+            elif cmd == "topic_group_update":
+                gid = params.get("group_id")
+                if not isinstance(gid, str) or not gid:
+                    raise SettingsError("group_id is required.")
+                update_topic_group(
+                    gid,
+                    name=params["name"] if "name" in params else None,
+                    color=params["color"] if "color" in params else None,
+                    icon=params["icon"] if "icon" in params else None,
+                )
+                msg = "Updated topic group."
+            elif cmd == "topic_group_move":
+                gid = params.get("group_id")
+                direction = params.get("direction")
+                if not isinstance(gid, str) or not gid:
+                    raise SettingsError("group_id is required.")
+                move_topic_group(gid, direction)
+                msg = "Moved topic group."
+            elif cmd == "topic_group_delete":
+                if params.get("confirm") is not True:
+                    raise SettingsError("Deleting a group needs confirm: true.")
+                gid = params.get("group_id")
+                if not isinstance(gid, str) or not gid:
+                    raise SettingsError("group_id is required.")
+                delete_topic_group(gid)
+                msg = "Deleted topic group."
+            elif cmd == "topic_group_pin":
+                topic = self._clean_topic_param(params)
+                if topic is None:
+                    raise SettingsError("Which topic? The topic is empty.")
+                gid = params.get("group_id")
+                if gid is not None and not isinstance(gid, str):
+                    raise SettingsError("group_id must be text or null.")
+                pin_topic_to_group(topic, gid)
+                msg = "Updated topic group assignment."
+            elif cmd == "topic_group_rule_add":
+                gid = params.get("group_id")
+                if not isinstance(gid, str) or not gid:
+                    raise SettingsError("group_id is required.")
+                add_topic_group_rule(gid, params.get("field"), params.get("match"), params.get("text"))
+                msg = "Added rule."
+            elif cmd == "topic_group_rule_update":
+                gid = params.get("group_id")
+                if not isinstance(gid, str) or not gid:
+                    raise SettingsError("group_id is required.")
+                update_topic_group_rule(
+                    gid, params.get("index"), params.get("field"), params.get("match"), params.get("text")
+                )
+                msg = "Updated rule."
+            elif cmd == "topic_group_rule_delete":
+                gid = params.get("group_id")
+                if not isinstance(gid, str) or not gid:
+                    raise SettingsError("group_id is required.")
+                delete_topic_group_rule(gid, params.get("index"))
+                msg = "Removed rule."
+            else:
+                raise SettingsError("Unknown topic group command.")
+        except SettingsError as exc:
+            log_diag(f"{cmd} failed: {exc}", self._err)
+            return self._result(req_id, cmd, False, str(exc), **self._settings_payload())
+        return self._result(
+            req_id, cmd, True, msg,
+            **self._settings_payload(),
+            uncategorised_topics=self._uncategorised_topics(),
+        )
 
     @staticmethod
     def _clean_topic_param(params: dict):

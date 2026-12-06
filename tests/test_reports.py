@@ -116,7 +116,7 @@ class TestEmptyDatabase(ReportsTestBase):
     def test_json_export_is_gone(self):
         with self.assertRaises(reports.ReportError):
             reports.export(self.st, fmt="json")
-        self.assertEqual(reports.VALID_FORMATS, ("markdown",))
+        self.assertEqual(reports.VALID_FORMATS, ("markdown", "csv"))
 
 
 class TestTodayAndLive(ReportsTestBase):
@@ -500,6 +500,128 @@ class TestM6ReviewFixes(ReportsTestBase):
     def test_markdown_uses_the_store_escaper(self):
         self.assertIs(reports.md_escape, store_module.md_escape)
         self.assertEqual(reports._md_inline("Tom & *Jerry*"), "Tom \\& \\*Jerry\\*")
+
+
+class TestTopicGroupReportsAndCsv(ReportsTestBase):
+    """Task 07: group-filtered stats, weekly/agent/trend series, Markdown By group, CSV export."""
+
+    def test_stats_group_series_and_group_filter(self):
+        # Current 7d period
+        self.st.log("App feature", "Done", topic="Maprisma App", agent="Claude Code",
+                    started_at=_iso(T0 - 1 * DAY), duration_minutes=40, cost_usd=0.40)
+        self.st.log("Site tweaks", "Done", topic="Website", agent="Antigravity",
+                    started_at=_iso(T0 - 2 * DAY), duration_minutes=20, cost_usd=0.10)
+        self.st.log("Reply email", "Done", topic="Email", agent="Claude Code",
+                    started_at=_iso(T0 - 1 * DAY), duration_minutes=15)
+        # Previous 7d period (8-14 days ago)
+        self.st.log("Old code", "Done", topic="Script", agent="Claude Code",
+                    started_at=_iso(T0 - 10 * DAY), duration_minutes=25)
+        self.st.log("Old trip", "Done", topic="Holiday trip", agent="Claude Code",
+                    started_at=_iso(T0 - 9 * DAY), duration_minutes=30)
+
+        st7 = reports.stats(self.st, period="7d")
+        by_group = {g["id"]: g for g in st7["by_group"]}
+        self.assertEqual(set(by_group.keys()), {"coding", "mail"})
+        self.assertEqual(by_group["coding"]["seconds"], 60 * 60)
+        self.assertAlmostEqual(by_group["coding"]["cost_usd"], 0.50, places=6)
+        self.assertEqual(len(by_group["coding"]["topics"]), 2)
+
+        # Daily carries by_group alongside by_agent
+        daily_group_sum = sum(sum(d["by_group"].values()) for d in st7["daily"])
+        self.assertEqual(daily_group_sum, 75 * 60)
+
+        # Weekly ISO weeks
+        self.assertGreaterEqual(len(st7["group_weekly"]), 1)
+        self.assertEqual(sum(w["active_seconds"] for w in st7["group_weekly"]), 75 * 60)
+        for w in st7["group_weekly"]:
+            self.assertRegex(w["week"], r"^\d{4}-W\d{2}$")
+
+        # Group x agent matrix
+        ga = {(r["group"], r["agent"]): r for r in st7["group_agent"]}
+        self.assertEqual(ga[("coding", "Claude Code")]["seconds"], 40 * 60)
+        self.assertAlmostEqual(ga[("coding", "Claude Code")]["cost_usd"], 0.40, places=6)
+        self.assertEqual(ga[("coding", "Antigravity")]["seconds"], 20 * 60)
+        self.assertEqual(ga[("mail", "Claude Code")]["seconds"], 15 * 60)
+
+        # Trend: this 7d vs previous 7d
+        trend = {t["id"]: t for t in st7["group_trend"]}
+        self.assertEqual(trend["coding"]["current_seconds"], 60 * 60)
+        self.assertEqual(trend["coding"]["previous_seconds"], 25 * 60)
+        self.assertEqual(trend["coding"]["delta_seconds"], 35 * 60)
+        self.assertEqual(trend["mail"]["delta_seconds"], 15 * 60)
+        self.assertEqual(trend["personal"]["current_seconds"], 0)
+        self.assertEqual(trend["personal"]["previous_seconds"], 30 * 60)
+        self.assertEqual(trend["personal"]["delta_seconds"], -30 * 60)
+
+        # Group filter narrows every stat to that group
+        only_mail = reports.stats(self.st, period="7d", group="mail")
+        self.assertEqual(only_mail["group"], "mail")
+        self.assertEqual(only_mail["totals"]["works"], 1)
+        self.assertEqual(only_mail["totals"]["active_seconds"], 15 * 60)
+        self.assertEqual([g["id"] for g in only_mail["by_group"]], ["mail"])
+        self.assertEqual([r["group"] for r in only_mail["group_agent"]], ["mail"])
+        self.assertEqual([t["id"] for t in only_mail["group_trend"]], ["mail"])
+
+        # "all" period has no previous period -> empty group_trend
+        st_all = reports.stats(self.st, period="all")
+        self.assertEqual(st_all["group_trend"], [])
+
+    def test_markdown_by_group_and_csv_export_with_formula_guard(self):
+        import csv
+        self.st.log(
+            '=HYPERLINK("http://evil")', "Checked formula",
+            topic="Website", agent="Claude Code", model="claude-sonnet",
+            started_at=_iso(T0 - 3600), duration_minutes=15,
+            input_tokens=120, output_tokens=80, cost_usd=0.05,
+        )
+        self.st.log(
+            '+sum, "quoted" title', "Handled quotes",
+            topic="-Admin", agent="@bot",
+            started_at=_iso(T0 - 1800), duration_minutes=10,
+        )
+
+        # Markdown export includes By group
+        md_path = reports.export(self.st, days=7, fmt="markdown")
+        with open(md_path, "r", encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## By group", md)
+        self.assertIn("Vibe coding", md)
+        self.assertIn("Uncategorised", md)
+
+        # CSV export: RFC 4180, UTF-8, 0600, formula injection prefixed with '
+        csv_path = reports.export(self.st, days=7, fmt="csv")
+        self.assertTrue(csv_path.endswith(f"ai-monitor-{_local_day(T0)}.csv"))
+        self.assertEqual(stat.S_IMODE(os.lstat(csv_path).st_mode), 0o600)
+        with open(csv_path, "rb") as raw_fh:
+            raw_bytes = raw_fh.read()
+        self.assertIn(b"\r\n", raw_bytes)
+        rows = list(csv.DictReader(raw_bytes.decode("utf-8").splitlines()))
+        self.assertEqual(
+            list(rows[0].keys()),
+            ["started_at", "ended_at", "title", "topic", "group", "agent", "model",
+             "active_seconds", "input_tokens", "output_tokens", "cost_usd", "outcome"],
+        )
+        self.assertEqual(len(rows), 2)
+        # Newest first: '+sum, "quoted" title' then '=HYPERLINK(...)'
+        self.assertEqual(rows[0]["title"], '\'+sum, "quoted" title')
+        self.assertEqual(rows[0]["topic"], "'-Admin")
+        self.assertEqual(rows[0]["agent"], "'@bot")
+        self.assertEqual(rows[0]["group"], "Uncategorised")
+        self.assertEqual(rows[1]["title"], '\'=HYPERLINK("http://evil")')
+        self.assertEqual(rows[1]["group"], "Vibe coding")
+        self.assertEqual(rows[1]["model"], "claude-sonnet")
+        self.assertEqual(rows[1]["active_seconds"], "900")
+        self.assertEqual(rows[1]["input_tokens"], "120")
+        self.assertEqual(rows[1]["output_tokens"], "80")
+        self.assertEqual(rows[1]["cost_usd"], "0.05")
+
+        # CSV export respects group filter
+        csv_coding = reports.export(self.st, days=7, fmt="csv", group="coding",
+                                    target_dir=os.path.join(self.root, "only-coding"))
+        with open(csv_coding, "r", encoding="utf-8", newline="") as fh:
+            filtered_rows = list(csv.DictReader(fh))
+        self.assertEqual(len(filtered_rows), 1)
+        self.assertEqual(filtered_rows[0]["group"], "Vibe coding")
 
 
 if __name__ == "__main__":

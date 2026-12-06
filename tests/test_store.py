@@ -1517,5 +1517,101 @@ class AgentsReadHistoryTest(StoreTestCase):
         self.assertFalse(store.agents_read_history())
 
 
+class TopicGroupsTest(StoreTestCase):
+    """Task 07: shared fixture docs/topic_groups_cases.json + group filter & reports."""
+
+    def test_shared_fixture_cases(self):
+        fixture_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "docs", "topic_groups_cases.json",
+        )
+        with open(fixture_path, "r", encoding="utf-8") as fh:
+            fixture = json.load(fh)
+        self.assertGreaterEqual(len(fixture["cases"]), 5)
+        for case in fixture["cases"]:
+            with self.subTest(case=case["name"]):
+                cleaned = store.clean_topic_groups(case["config"])
+                self.assertEqual([g["id"] for g in cleaned], case["ids"])
+                by_id = {g["id"]: g for g in cleaned}
+                for gid, expected_fields in case.get("clean", {}).items():
+                    self.assertIn(gid, by_id)
+                    for field, expected_val in expected_fields.items():
+                        self.assertEqual(by_id[gid][field], expected_val)
+                for item in case["items"]:
+                    got = store.group_of(item, cleaned)
+                    self.assertEqual(got, item["group"], item)
+
+    def test_report_group_by_group_and_group_filter(self):
+        s = self.open()
+        s.log("Fix plugin", "Fixed bug", topic="Maprisma Settings", agent="Claude Code",
+              started_at=store._iso(T0 - 3600), duration_minutes=30,
+              input_tokens=1000, output_tokens=500, cost_usd=0.25)
+        s.log("Home page", "Tweaked CSS", topic="Website", agent="Antigravity",
+              started_at=store._iso(T0 - 1800), duration_minutes=15,
+              input_tokens=400, output_tokens=100, cost_usd=0.10)
+        s.log("Flights", "Booked flights", topic="Holiday trip", agent="Claude Code",
+              started_at=store._iso(T0 - 900), duration_minutes=20)
+        s.log("Chat", "General note", topic="General", agent="Gemini CLI",
+              started_at=store._iso(T0 - 300), duration_minutes=10)
+
+        rep = s.report(days=7, group_by="group")
+        self.assertEqual(rep["group_by"], "group")
+        self.assertIsNone(rep["filters"]["group"])
+        by_id = {g["id"]: g for g in rep["groups"]}
+        self.assertEqual(set(by_id.keys()), {"coding", "personal", "uncategorised"})
+
+        coding = by_id["coding"]
+        self.assertEqual(coding["name"], "Vibe coding")
+        self.assertEqual(coding["color"], "#4dd6c8")
+        self.assertEqual(coding["icon"], "code")
+        self.assertEqual(coding["works"], 2)
+        self.assertEqual(coding["seconds"], 45 * 60)
+        self.assertEqual(coding["tokens"], 2000)
+        self.assertAlmostEqual(coding["cost_usd"], 0.35, places=6)
+        self.assertAlmostEqual(coding["share"], 45 / 75, places=4)
+        self.assertEqual([t["topic"] for t in coding["topics"]], ["Maprisma Settings", "Website"])
+        self.assertEqual(coding["topics"][0]["seconds"], 30 * 60)
+        self.assertAlmostEqual(coding["topics"][0]["cost"], 0.25, places=6)
+
+        md = s.report_markdown(rep)
+        self.assertIn("## By group", md)
+        self.assertIn("| Group | Works | Active time |", md)
+        self.assertIn("| Vibe coding | 2 | 45 min |", md)
+
+        # Group filter on report() and list(), including uncategorised
+        only_coding = s.report(days=7, group_by="topic", group="coding")
+        self.assertEqual(only_coding["filters"]["group"], "coding")
+        self.assertEqual(only_coding["totals"]["works"], 2)
+        self.assertEqual(len(s.list(days=7, group="coding")), 2)
+        self.assertEqual([w["title"] for w in s.list(days=7, group="uncategorised")], ["Chat"])
+        self.assertEqual(s.list(days=7, group="mail"), [])
+
+    def test_report_topic_rows_grouped_by_key_most_recent_spelling(self):
+        s = self.open()
+        s.log("First", "x", topic="Website", started_at=store._iso(T0 - 7200), duration_minutes=10)
+        s.log("Second", "y", topic="  website ", started_at=store._iso(T0 - 1800), duration_minutes=20)
+        s.log("Third", "z", topic="WEBSITE", started_at=store._iso(T0 - 3600), duration_minutes=5)
+
+        rep = s.report(days=7, group_by="topic")
+        self.assertEqual(len(rep["groups"]), 1)
+        row = rep["groups"][0]
+        self.assertEqual(row["key"], "website")  # most recent started_at spelling
+        self.assertEqual(row["topic_key"], "website")
+        self.assertEqual(row["works"], 3)
+        self.assertEqual(row["active_seconds"], 35 * 60)
+        self.assertEqual(row["group"], "coding")
+        self.assertEqual(row["color"], "#4dd6c8")
+
+    def test_group_top_topics_capped_at_ten(self):
+        s = self.open()
+        for i in range(12):
+            s.log(f"Task {i}", "done", topic=f"App {i}",
+                  started_at=store._iso(T0 - (i + 1) * 60), duration_minutes=i + 1)
+        rep = s.report(days=7, group_by="group")
+        self.assertEqual(len(rep["groups"]), 1)
+        self.assertEqual(len(rep["groups"][0]["topics"]), 10)
+        self.assertEqual(rep["groups"][0]["topics"][0]["topic"], "App 11")
+
+
 if __name__ == "__main__":
     unittest.main()
