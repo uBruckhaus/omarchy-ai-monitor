@@ -859,6 +859,43 @@ class GuideTest(ConnectTestCase):
         self.assertTrue(self.entry("codex")["connected"])
         self.assertTrue(self.entry("codex")["rule"])
 
+    def test_claude_write_permissions_roundtrip_and_preserve(self):
+        self.install("claude")
+        orig = '{\n  "theme": "dark",\n  "env": {"FOO": "1"}\n}\n'
+        self.write(".claude/settings.json", orig)
+        connect.connect("claude", home=self.home)
+        parsed = json.loads(self.read(".claude/settings.json"))
+        allow = parsed["permissions"]["allow"]
+        self.assertEqual(allow, list(connect.CLAUDE_WRITE_ALLOW_TOOLS))
+        self.assertFalse(any("work_list" in t or "work_report" in t or "*" in t for t in allow))
+        # Idempotent on second connect.
+        after_first = self.read(".claude/settings.json")
+        connect.connect("claude", home=self.home)
+        self.assertEqual(self.read(".claude/settings.json"), after_first)
+        # Byte-identical on disconnect.
+        connect.disconnect("claude", home=self.home)
+        self.assertEqual(self.read(".claude/settings.json").decode(), orig)
+        # Undo restores, second undo removes.
+        connect.undo(home=self.home)
+        self.assertEqual(json.loads(self.read(".claude/settings.json"))["permissions"]["allow"],
+                         list(connect.CLAUDE_WRITE_ALLOW_TOOLS))
+        connect.undo(home=self.home)
+        self.assertEqual(self.read(".claude/settings.json").decode(), orig)
+
+        # Preserves user's existing allow entries and warns on damaged allow.
+        self.write(".claude/settings.json",
+                   '{\n  "permissions": {\n    "allow": [\n      "Bash(git status)",\n'
+                   '      "mcp__ai-monitor__work_start"\n    ]\n  }\n}\n')
+        connect.connect("claude", home=self.home)
+        connect.disconnect("claude", home=self.home)
+        self.assertEqual(json.loads(self.read(".claude/settings.json"))["permissions"]["allow"],
+                         ["Bash(git status)", "mcp__ai-monitor__work_start"])
+
+        self.write(".claude/settings.json", '{"permissions": {"allow": "bad"}}\n')
+        res = connect.connect("claude", home=self.home)
+        self.assertTrue(res["connected"])
+        self.assertIn("warning", res)
+
 
 class ServerCommandTest(unittest.TestCase):
     def test_launcher(self):

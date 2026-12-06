@@ -122,6 +122,11 @@ Drag the top of the panel (or ⠿) to move it; **Reset position** puts it back u
   connecting, and check on the Map that it has a line to AI Monitor.
 - **Still nothing**: ask the agent “please log this work in AI Monitor”. A
   connected agent can do that at any time.
+- **No earlier history or skipped tasks**: AI Monitor only records new work
+  after you connect and restart an agent — older chats are not imported. Agents
+  with many tools enabled may also hide extra tools or ask for permission first;
+  approve the AI Monitor prompt once, or disconnect and reconnect the agent to
+  update its rules and tool permissions.
 - **“Agent not found”**: the program is not installed on this computer.
   Install it, then open the panel again.
 - **“Connect is not possible”**: the reason is shown next to it (for example
@@ -258,7 +263,7 @@ agent you act on; read while the panel is open, see above):
 
 | Agent | MCP server entry `ai-monitor` | Short rule text |
 | --- | --- | --- |
-| Claude Code | `~/.claude.json` (`mcpServers`) | `~/.claude/CLAUDE.md` |
+| Claude Code | `~/.claude.json` (`mcpServers`); `~/.claude/settings.json` (`permissions.allow` for the 4 write-only logging tools only) | `~/.claude/CLAUDE.md` |
 | Antigravity | `~/.gemini/config/mcp_config.json` (`mcpServers`) | `~/.gemini/GEMINI.md` |
 | Gemini CLI | `~/.gemini/settings.json` (`mcpServers`) | `~/.gemini/GEMINI.md` |
 | OpenCode | `~/.config/opencode/opencode.json` (`mcp`; `opencode.jsonc` is only checked for) | `~/.config/opencode/AGENTS.md` |
@@ -267,13 +272,16 @@ agent you act on; read while the panel is open, see above):
 | Codex (by hand) | `~/.codex/config.toml` (`[mcp_servers.ai-monitor]`) | `~/.codex/AGENTS.md` |
 | Goose (by hand) | `~/.config/goose/config.yaml` (`extensions.ai-monitor`) | `~/.config/goose/.goosehints` |
 
-- Connect adds one entry named `ai-monitor` and a short rule block between
-  `<!-- ai-monitor:start -->` and `<!-- ai-monitor:end -->`. Everything else
-  in these files stays as it was.
+- Connect adds one entry named `ai-monitor`, a short rule block between
+  `<!-- ai-monitor:start -->` and `<!-- ai-monitor:end -->`, and for Claude Code
+  pre-allows only the four write-only AI Monitor tools (`work_start`, `work_update`,
+  `work_finish`, `work_log`) in `~/.claude/settings.json` (never read tools).
+  Everything else in these files stays as it was.
 - Before the first change to a file, a copy is saved next to it as
   `<file>.ai-monitor.bak`.
-- **Disconnect** removes only that entry and that rule block (and a file or
-  section AI Monitor created itself, when nothing else is left in it).
+- **Disconnect** removes only that entry, that rule block, and the write-only
+  permissions AI Monitor added (and a file or section AI Monitor created itself,
+  when nothing else is left in it).
 - **Undo** reverses the last connect or disconnect.
 - Symlinked, foreign-owned, group-writable or damaged settings files are not
   touched; the Map shows the reason instead. AI Monitor never changes the

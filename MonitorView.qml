@@ -1646,8 +1646,8 @@ PanelKeyCatcher {
             }
             HelpSection {
               title: root.t("helpTroubleTitle")
-              lines: [root.t("helpTrouble1"), root.t("helpTrouble2"), root.t("helpTrouble3"),
-                      root.t("helpTrouble4"), root.t("helpTrouble5")]
+              lines: [root.t("helpTrouble1"), root.t("helpTrouble2"), root.t("helpTrouble6"),
+                      root.t("helpTrouble3"), root.t("helpTrouble4"), root.t("helpTrouble5")]
             }
             HelpSection {
               title: root.t("helpManualTitle")

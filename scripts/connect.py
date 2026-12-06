@@ -51,13 +51,25 @@ RULE_START = "<!-- ai-monitor:start -->"
 RULE_END = "<!-- ai-monitor:end -->"
 RULE_BODY = (
     "## AI Monitor\n"
-    "When you begin a real task of any kind (writing, research, planning, learning, coding, "
-    "...), call the `work_start` tool of the `ai-monitor` MCP server with a short, plain title "
-    "and a topic of one or two words. When the task is done, call `work_finish` with a short "
-    "summary in simple words, in the user's language, that anyone can follow. Never put code, "
-    "secrets, passwords, private details or the user's prompts into titles, notes or summaries."
+    "Always log every task (writing, research, checks, planning, learning, coding, ...) with "
+    "the `ai-monitor` MCP server \u2014 only skip trivial one-line greetings. If the `ai-monitor` "
+    "MCP tools are deferred or lazy-loaded, load them first (e.g. via tool search). Call "
+    "`work_start` at the start with a short, plain title and a one- or two-word topic, and "
+    "call `work_finish` when done with a short plain-language summary in the user's language "
+    "(or `work_log` once for a brief completed task). Never put code, file paths, secrets, "
+    "passwords, private details or the user's prompts into titles, notes or summaries."
 )
 RULE_BLOCK = f"{RULE_START}\n{RULE_BODY}\n{RULE_END}"
+
+# Write-only AI Monitor tools pre-allowed in Claude Code's user settings so
+# Claude can log work without prompting on every task (read tools are never
+# pre-allowed here).
+CLAUDE_WRITE_ALLOW_TOOLS = (
+    "mcp__ai-monitor__work_start",
+    "mcp__ai-monitor__work_update",
+    "mcp__ai-monitor__work_finish",
+    "mcp__ai-monitor__work_log",
+)
 
 MAX_BYTES = 1024 * 1024
 CLAUDE_MAX_BYTES = 8 * 1024 * 1024
@@ -97,7 +109,8 @@ _AGENTS = (
     {"id": "claude", "label": "Claude Code", "mode": "auto",
      "bins": ("claude",), "dirs": (("home", ".claude"),),
      "config": ("home", ".claude.json"), "key": "mcpServers", "style": "claude",
-     "rule": ("home", ".claude/CLAUDE.md"), "max": CLAUDE_MAX_BYTES},
+     "rule": ("home", ".claude/CLAUDE.md"), "max": CLAUDE_MAX_BYTES,
+     "perms_config": ("home", ".claude/settings.json"), "allow_tools": CLAUDE_WRITE_ALLOW_TOOLS},
     {"id": "agy", "label": "Antigravity", "mode": "auto",
      "bins": ("agy",), "dirs": (("home", ".gemini/antigravity-cli"),),
      "config": ("home", ".gemini/config/mcp_config.json"), "key": "mcpServers", "style": "plain",
@@ -529,7 +542,7 @@ def _remove(text: str, open_i: int, members: list, close_i: int, j: int) -> str:
 class _JsonDoc:
     """A validated JSON settings file and the spans that matter to us."""
 
-    def __init__(self, text: str, key: str, show: str):
+    def __init__(self, text: str, key: str, show: str, entry_key: str = SERVER_NAME):
         try:
             root = json.loads(text)
         except (ValueError, RecursionError):
@@ -552,12 +565,12 @@ class _JsonDoc:
                     raise ConnectError(f'"{key}" in {show} is not a JSON object. AI Monitor does '
                                        "not repair other apps' files.")
                 self.inner, self.inner_close = _members(text, self.container.val_start)
-                ours = [m for m in self.inner if m.key == SERVER_NAME]
+                ours = [m for m in self.inner if m.key == entry_key]
                 if len(ours) > 1:
-                    raise ConnectError(f'{show} has "{SERVER_NAME}" more than once. Please fix it by hand.')
+                    raise ConnectError(f'{show} has "{entry_key}" more than once. Please fix it by hand.')
                 if ours:
                     self.ours = ours[0]
-                    self.ours_value = root[key][SERVER_NAME]
+                    self.ours_value = root[key][entry_key]
         except (ValueError, IndexError, RecursionError):
             raise ConnectError(f"{show} could not be read as JSON.") from None
         self.text = text
@@ -818,6 +831,120 @@ def _remove_rule(spec, ctx, data) -> bool:
     return changed
 
 
+def _add_permissions(spec, ctx, data) -> bool:
+    perms_cfg = spec.get("perms_config")
+    tools = list(spec.get("allow_tools") or ())
+    if not perms_cfg or not tools:
+        return False
+    path = ctx.path(perms_cfg)
+    show = ctx.show(path)
+    flags = {}
+
+    def transform(text):
+        flags.clear()
+        if text is None or not text.strip():
+            flags.update(created_file=text is None, created_container=True,
+                         created_allow=True, added_allow=list(tools))
+            return json.dumps({"permissions": {"allow": tools}}, indent=2, ensure_ascii=False) + "\n"
+        doc = _JsonDoc(text, "permissions", show, entry_key="allow")
+        if doc.container is None:
+            flags.update(created_container=True, created_allow=True, added_allow=list(tools))
+            return _insert(text, doc.open_i, doc.top, doc.close_i,
+                           "permissions", {"allow": tools}, doc.unit)
+        if doc.ours is None:
+            flags.update(created_allow=True, added_allow=list(tools))
+            return _insert(text, doc.container.val_start, doc.inner, doc.inner_close,
+                           "allow", tools, doc.unit)
+        if not isinstance(doc.ours_value, list):
+            raise ConnectError(f'"permissions.allow" in {show} is not a JSON list. '
+                               "AI Monitor does not repair other apps' files.")
+        missing = [t for t in tools if t not in doc.ours_value]
+        if not missing:
+            return None
+        flags["added_allow"] = missing
+        next_allow = list(doc.ours_value) + missing
+        m = doc.ours
+        lead = text[m.lead_start:m.key_start]
+        unit = doc.unit if "\n" in lead else None
+        if unit is None and "\n" in lead:
+            unit = "  "
+        return text[:m.val_start] + _fmt(next_allow, unit, _line_indent(text, m.key_start)) + text[m.val_end:]
+
+    changed = _edit(path, MAX_BYTES, ctx, transform)
+    if changed:
+        state = data.file_state(path)
+        for k in ("created_file", "created_container", "created_allow"):
+            if flags.get(k):
+                state[k] = True
+        prev = [x for x in state.get("added_allow", []) if isinstance(x, str)]
+        merged = list(prev)
+        for item in flags.get("added_allow", []):
+            if item not in merged:
+                merged.append(item)
+        if merged:
+            state["added_allow"] = merged
+        data.set_file_state(path, state)
+    return changed
+
+
+def _remove_permissions(spec, ctx, data) -> bool:
+    perms_cfg = spec.get("perms_config")
+    tools = list(spec.get("allow_tools") or ())
+    if not perms_cfg or not tools:
+        return False
+    path = ctx.path(perms_cfg)
+    show = ctx.show(path)
+    state = data.file_state(path)
+    tracked = state.get("added_allow")
+    if isinstance(tracked, list):
+        to_remove = {x for x in tracked if isinstance(x, str)} & set(tools)
+    else:
+        to_remove = set(tools)
+    if not to_remove:
+        return False
+
+    def transform(text):
+        if text is None or not text.strip():
+            return None
+        doc = _JsonDoc(text, "permissions", show, entry_key="allow")
+        if doc.ours is None:
+            return None
+        if not isinstance(doc.ours_value, list):
+            raise ConnectError(f'"permissions.allow" in {show} is not a JSON list. '
+                               "AI Monitor does not repair other apps' files.")
+        remaining = [item for item in doc.ours_value if item not in to_remove]
+        if len(remaining) == len(doc.ours_value):
+            return None
+        if not remaining and state.get("created_allow"):
+            if state.get("created_container") and len(doc.inner) == 1:
+                j = doc.top.index(doc.container)
+                new = _remove(text, doc.open_i, doc.top, doc.close_i, j)
+            else:
+                j = doc.inner.index(doc.ours)
+                new = _remove(text, doc.container.val_start, doc.inner, doc.inner_close, j)
+        else:
+            m = doc.ours
+            lead = text[m.lead_start:m.key_start]
+            unit = doc.unit if "\n" in lead else None
+            if unit is None and "\n" in lead:
+                unit = "  "
+            new = text[:m.val_start] + _fmt(remaining, unit, _line_indent(text, m.key_start)) + text[m.val_end:]
+        if state.get("created_file"):
+            try:
+                if json.loads(new) == {}:
+                    return _DELETE
+            except ValueError:
+                pass
+        return new
+
+    changed = _edit(path, MAX_BYTES, ctx, transform)
+    if changed:
+        for k in ("created_file", "created_container", "created_allow", "added_allow"):
+            state.pop(k, None)
+        data.set_file_state(path, state)
+    return changed
+
+
 # --------------------------------------------------------------------------
 # Inspection
 # --------------------------------------------------------------------------
@@ -920,23 +1047,26 @@ def detect(*, home=None) -> list:
     return [_detect_one(spec, ctx) for spec in _AGENTS]
 
 
-def _do(spec, ctx, data, *, add_entry=False, add_rule=False, remove_entry=False, remove_rule=False):
-    """Apply the requested changes; returns (entry_changed, rule_changed, error, warning).
+def _do(spec, ctx, data, *, add_entry=False, add_rule=False, add_perms=False,
+        remove_entry=False, remove_rule=False, remove_perms=False):
+    """Apply the requested changes; returns (entry_changed, rule_changed, perms_changed, error, warning).
 
     error: the rule could not be added after the entry was changed.
-    warning: our rule block could not be removed; the entry removal happened anyway,
-    so Disconnect always works even with a broken or symlinked rule file."""
+    warning: our rule block or tool permissions could not be changed; the entry change
+    happened anyway, so Disconnect always works even with a broken or symlinked file."""
     if spec["mode"] != "auto":
         raise ConnectError(f"{spec['label']} is connected by hand; AI Monitor does not change its files.")
     has_rule = spec["rule"] is not None
+    has_perms = bool(spec.get("perms_config") and spec.get("allow_tools"))
     if add_rule and has_rule:
         # Check the rule file first so a broken rule file stops Connect before any change.
         rule_path = ctx.path(spec["rule"])
         text, _st = _read(rule_path, MAX_BYTES, ctx)
         if text is not None:
             _find_block(text, ctx.show(rule_path))
-    entry_changed = rule_changed = False
-    error = warning = None
+    entry_changed = rule_changed = perms_changed = False
+    error = None
+    warnings = []
     if add_entry:
         entry_changed = _add_entry(spec, ctx, data)
     elif remove_entry:
@@ -952,16 +1082,33 @@ def _do(spec, ctx, data, *, add_entry=False, add_rule=False, remove_entry=False,
         try:
             rule_changed = _remove_rule(spec, ctx, data)
         except ConnectError as exc:
-            warning = (f"The AI Monitor rule block was not removed: {exc} You can delete it by hand "
-                       "(the lines from the AI Monitor start mark to its end mark).")
-    return entry_changed, rule_changed, error, warning
-
-
-def _finish(spec, ctx, data, action, entry_changed, rule_changed, error, warning):
-    if entry_changed or rule_changed:
+            warnings.append(
+                f"The AI Monitor rule block was not removed: {exc} You can delete it by hand "
+                "(the lines from the AI Monitor start mark to its end mark).")
+    if add_perms and has_perms:
         try:
-            data.push({"action": action, "agent": spec["id"],
-                       "entry": entry_changed, "rule": rule_changed})
+            perms_changed = _add_permissions(spec, ctx, data)
+        except ConnectError as exc:
+            warnings.append(
+                f"Tool permissions were not added automatically: {exc} "
+                f"{spec['label']} may ask for permission before logging a task.")
+    elif remove_perms and has_perms:
+        try:
+            perms_changed = _remove_permissions(spec, ctx, data)
+        except ConnectError as exc:
+            warnings.append(f"The AI Monitor tool permissions were not removed: {exc}")
+    warning = " ".join(warnings) if warnings else None
+    return entry_changed, rule_changed, perms_changed, error, warning
+
+
+def _finish(spec, ctx, data, action, entry_changed, rule_changed, perms_changed, error, warning):
+    if entry_changed or rule_changed or perms_changed:
+        try:
+            rec = {"action": action, "agent": spec["id"],
+                   "entry": entry_changed, "rule": rule_changed}
+            if perms_changed:
+                rec["perms"] = True
+            data.push(rec)
         except ConnectError:
             pass  # the change itself is done; only Undo will not know about it
     if error is not None:
@@ -983,7 +1130,7 @@ def connect(agent_id, *, with_rule=True, home=None) -> dict:
     if not _installed(spec, ctx):
         raise ConnectError(f"{spec['label']} is not installed on this computer.")
     data = _Data(ctx)
-    result = _do(spec, ctx, data, add_entry=True, add_rule=bool(with_rule))
+    result = _do(spec, ctx, data, add_entry=True, add_rule=bool(with_rule), add_perms=True)
     return _finish(spec, ctx, data, "connect", *result)
 
 
@@ -998,7 +1145,7 @@ def disconnect(agent_id, *, home=None) -> dict:
         raise ConnectError(f"{spec['label']} was connected by hand. To disconnect it, delete the "
                            "AI Monitor lines from its files again (see the guide).")
     data = _Data(ctx)
-    result = _do(spec, ctx, data, remove_entry=True, remove_rule=True)
+    result = _do(spec, ctx, data, remove_entry=True, remove_rule=True, remove_perms=True)
     return _finish(spec, ctx, data, "disconnect", *result)
 
 
@@ -1018,14 +1165,16 @@ def undo(*, home=None):
             continue
         if last.get("action") == "connect":
             changed = _do(spec, ctx, data, remove_entry=bool(last.get("entry")),
-                          remove_rule=bool(last.get("rule")))
+                          remove_rule=bool(last.get("rule")),
+                          remove_perms=bool(last.get("perms")))
         elif last.get("action") == "disconnect":
             changed = _do(spec, ctx, data, add_entry=bool(last.get("entry")),
-                          add_rule=bool(last.get("rule")))
+                          add_rule=bool(last.get("rule")),
+                          add_perms=bool(last.get("perms")))
         else:
             data.pop()
             continue
-        _entry_changed, _rule_changed, error, warning = changed
+        _entry_changed, _rule_changed, _perms_changed, error, warning = changed
         if error is not None:
             raise ConnectError(f"Undo for {spec['label']} was only partly done: {error}")
         data.pop()
@@ -1097,8 +1246,15 @@ def guide(agent_id, *, home=None) -> dict:
     else:
         shared = [a["label"] for a in _AGENTS if a["rule"] == spec["rule"] and a["id"] != spec["id"]]
         also = f" (a file that {shared[0]} reads too)" if shared else ""
-        sentence = (where + f" and a short AI Monitor rule block to {rule}{also}, and Disconnect "
-                    "removes both again without touching anything else in these files.")
+        perms_path = ctx.path(spec.get("perms_config")) if spec.get("perms_config") else None
+        if perms_path and spec.get("allow_tools"):
+            sentence = (where + f", allows the four write-only AI Monitor tools in {perms_path} so "
+                        f"{label} can log work without prompting each time, and adds a short AI Monitor "
+                        f"rule block to {rule}{also}. Disconnect removes all three again without touching "
+                        "anything else in these files.")
+        else:
+            sentence = (where + f" and a short AI Monitor rule block to {rule}{also}, and Disconnect "
+                        "removes both again without touching anything else in these files.")
         rule_text = RULE_BLOCK
     return {"title": f"What Connect changes for {label}", "steps": [sentence],
             "config_snippet": snippet, "rule_text": rule_text}
