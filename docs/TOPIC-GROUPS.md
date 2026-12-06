@@ -130,8 +130,12 @@ build`.
    group colour; clicking it offers "Put into group…" with an "always (pin the
    topic)" meaning; an "N topics uncategorised — Sort now" banner opens a list of
    the uncategorised topics (count, time) with a group picker per topic.
-3. **Stats:** "By group" (bar + share, expandable to top topics), "Groups by
-   week" (stacked bars), "This period vs last", "Group × agent" table.
+3. **Stats** (Uwe: "also in stats"): a **group filter** like History's (all
+   KPIs, charts and lists then show only that group); the daily stacked chart can
+   be coloured **by agent or by group** (toggle, remembered); new cards "By group"
+   (bar + share, expandable to top topics), "Groups by week" (stacked bars),
+   "This period vs last" (delta per group), "Group × agent" table; the existing
+   "By topic" list shows each topic's group colour and is grouped by topic key.
 4. **Export:** Markdown with "By group"; CSV (same filters as the view).
 5. **AI suggestions (step 6):** "Suggest with AI" in the sort list: sends only
    topic strings and the group names to the shared AI helper (Maprisma: the
