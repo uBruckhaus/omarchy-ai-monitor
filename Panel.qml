@@ -23,7 +23,11 @@ Panel {
   property var settingsInfo: ({ retention_days: 365, agents_read_history: false, problem: "" })
 
   readonly property color fg: Commons.Color.popups.text
+  readonly property color dim: Qt.darker(fg, 1.45)
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
+  readonly property string lang: hostWidget ? hostWidget.lang : "en"
+  readonly property var corners: hostWidget ? hostWidget.corners : ({ radius: Style.cornerRadius, control: Math.min(Style.cornerRadius, 8), small: Math.min(Style.cornerRadius, 4), pill: Style.cornerRadius > 0 ? 999 : 0 })
+  readonly property bool screenshotKey: hostWidget ? hostWidget.screenshotKey : false
   function t(key, args) { return root.view ? root.view.t(key, args) : key }
 
   // ------------------------------------------------------------------ panel size
@@ -186,12 +190,12 @@ Panel {
     owner: root.barIdentity
     bar: root.bar
     open: root.opened
-    focusTarget: root.view
+    focusTarget: shot.overlayOpen ? shot : root.view
     contentWidth: panel.fittedContentWidth(Style.space(root.effectivePanelWidth))
     // A set height is the whole card (the page scrolls inside); auto fits the page.
     contentHeight: root.effectivePanelHeight > 0
-      ? panel.cappedContentHeight(Style.space(root.effectivePanelHeight))
-      : panel.fittedContentHeight(root.view ? root.view.pageHeight : 0)
+      ? panel.cappedContentHeight(Math.max(Style.space(root.effectivePanelHeight), shot.neededHeight))
+      : panel.fittedContentHeight(Math.max(root.view ? root.view.pageHeight : 0, shot.neededHeight))
     // After the shell's own handlers (Qt.callLater): report the moved card.
     onCardTargetChanged: Qt.callLater(root.publishCard)
     onOpenChanged: {
@@ -200,23 +204,39 @@ Panel {
       Qt.callLater(root.publishCard)
     }
 
-    Loader {
-      id: viewLoader
+    PanelShot {
+      id: shot
       anchors.fill: parent
-      focus: true
-      source: Qt.resolvedUrl("MonitorView.qml") + "?load=" + Date.now()
-      onLoaded: {
-        var v = viewLoader.item
-        v.hostWidget = Qt.binding(function() { return root.hostWidget })
-        v.bar = Qt.binding(function() { return root.bar })
-        v.snapshotAt = Qt.binding(function() { return root.snapshotAt })
-        v.snapshot = Qt.binding(function() { return root.snapshot })
-        v.settingsInfo = Qt.binding(function() { return root.settingsInfo })
-        v.active = Qt.binding(function() { return root.opened })
-        v.fixedHeight = Qt.binding(function() { return root.effectivePanelHeight > 0 })
-        v.popOutAvailable = true
-        v.movable = true
-        v.moving = Qt.binding(function() { return root.moving })
+      pluginId: "ubruckhaus.ai-monitor"
+      folderName: "AI Monitor"
+      active: root.screenshotKey
+      panelOpen: root.opened
+      returnFocus: root.view
+      lang: root.lang
+      fg: root.fg
+      dim: root.dim
+      fontFamily: root.font
+      corners: root.corners
+
+      Loader {
+        id: viewLoader
+        anchors.fill: parent
+        focus: true
+        source: Qt.resolvedUrl("MonitorView.qml") + "?load=" + Date.now()
+        onLoaded: {
+          var v = viewLoader.item
+          v.hostWidget = Qt.binding(function() { return root.hostWidget })
+          v.bar = Qt.binding(function() { return root.bar })
+          v.snapshotAt = Qt.binding(function() { return root.snapshotAt })
+          v.snapshot = Qt.binding(function() { return root.snapshot })
+          v.settingsInfo = Qt.binding(function() { return root.settingsInfo })
+          v.active = Qt.binding(function() { return root.opened })
+          v.fixedHeight = Qt.binding(function() { return root.effectivePanelHeight > 0 })
+          v.popOutAvailable = true
+          v.movable = true
+          v.moving = Qt.binding(function() { return root.moving })
+          v.shotOverlayOpen = Qt.binding(function() { return shot.overlayOpen })
+        }
       }
     }
 

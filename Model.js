@@ -378,21 +378,35 @@ function distance(ax, ay, bx, by) { return Math.sqrt((ax - bx) * (ax - bx) + (ay
 
 // The map's sizes for a map area of width x height (unit = one Style.space step,
 // so the minimums follow the shell's scale): hub and agent circles grow with the
-// shorter side between a minimum and a maximum; the ring keeps enough room
-// outside it to pull a connected agent clearly away from the hub, and below the
-// lowest agent for its name. reach = how far an agent's centre can be dragged
-// from the hub straight up or down (or sideways when that side is shorter).
-function mapGeometry(width, height, unit) {
-  var u = Number(unit) > 0 ? Number(unit) : 1
-  var w = Math.max(0, Number(width) || 0)
-  var h = Math.max(0, Number(height) || 0)
-  var side = Math.min(w, h)
+// shorter side (or width in fit mode) between a minimum and a maximum; the ring
+// fits horizontally with labelW and vertically with nodeD + labelH inside pad on
+// every side, capped at maxR = 180 * u. In fit mode (fit = true), height is
+// computed tightly around the ring so the top node sits at y = pad and the lowest
+// label ends at height - pad. reach = how far an agent's centre can be dragged
+// from the hub straight up/down/sideways before hitting the map edge.
+function mapGeometry(width, height, unit, labelH, fit) {
+  var u = unit > 0 ? unit : 1
+  var lh = labelH > 0 ? labelH : 0
+  var w = width > 0 ? width : 0
+  var h = height > 0 ? height : 0
+  var side = fit ? w : Math.min(w, h)
   var hubR = Math.max(36 * u, Math.min(56 * u, side * 0.12))
   var nodeD = Math.max(40 * u, Math.min(54 * u, side * 0.135))
-  var reach = Math.max(0, side / 2 - nodeD / 2)
-  var outside = Math.max(18 * u, hubR * 0.6 + 6 * u)
-  var ringR = Math.max(hubR + nodeD, reach - outside)
-  return { cx: w / 2, cy: h / 2, hubR: hubR, nodeD: nodeD, ringR: ringR, reach: reach }
+  var labelW = Math.max(96 * u, 2.4 * nodeD)
+  var pad = Math.max(14 * u, 0.3 * nodeD)
+  var minR = hubR + nodeD
+  var maxR = 180 * u
+  var rW = (w - 2 * pad) / 2 - labelW / 2
+  var rH = fit ? Infinity : (h - 2 * pad - nodeD - lh) / 2
+  var ringR = Math.max(minR, Math.min(maxR, rW, rH))
+  var outH = fit ? 2 * ringR + nodeD + lh + 2 * pad : h
+  var cx = w / 2
+  var cy = outH / 2 - lh / 2
+  var reach = Math.max(0, Math.min(cx, w - cx, cy, outH - cy) - nodeD / 2)
+  return {
+    cx: cx, cy: cy, hubR: hubR, nodeD: nodeD,
+    ringR: ringR, reach: reach, labelW: labelW, pad: pad, height: outH
+  }
 }
 
 // What dropping a dragged agent means: "connect" when it lands on the hub,

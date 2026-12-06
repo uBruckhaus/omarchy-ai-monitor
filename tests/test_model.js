@@ -54,17 +54,37 @@ const g0 = M.mapGeometry(410, 300, 1)
 assert.strictEqual(g0.hubR, 36)
 assert.ok(g0.nodeD >= 40 && g0.nodeD < 41)
 assert.ok(Math.abs(g0.cx - 205) < 1e-9 && Math.abs(g0.cy - 150) < 1e-9)
+assert.strictEqual(g0.height, 300)
 const gBig = M.mapGeometry(900, 900, 1)
 assert.strictEqual(gBig.hubR, 56)
 assert.strictEqual(gBig.nodeD, 54)
+assert.strictEqual(gBig.ringR, 180)
 assert.ok(M.mapGeometry(410, 300, 2).hubR === 72, "minimums follow the shell's scale")
-// Wide panel: the map sits in the left pane (56 % of 680..900 px).
+// Fit mode (narrow auto-height): height wraps the ring tightly with equal top/bottom pad.
+const gFit = M.mapGeometry(400, 0, 1, 19, true)
+assert.strictEqual(gFit.nodeD, 54)
+assert.strictEqual(gFit.hubR, 48)
+assert.ok(Math.abs(gFit.ringR - 119) < 1e-6, `expected ringR ~119, got ${gFit.ringR}`)
+assert.ok(Math.abs(gFit.height - 343.4) < 1e-6, `expected height ~343.4, got ${gFit.height}`)
+assert.ok(Math.abs(gFit.cy - 162.2) < 1e-6, `expected cy ~162.2, got ${gFit.cy}`)
+assert.ok(Math.abs((gFit.cy - gFit.ringR - gFit.nodeD / 2) - gFit.pad) < 1e-6, "top node top === pad")
+assert.ok(Math.abs((gFit.cy + gFit.ringR + gFit.nodeD / 2 + 19) - (gFit.height - gFit.pad)) < 1e-6, "bottom label fits inside pad")
+// Tall wide pane & 4K maximized screens: ringR stays capped at 180 * u, centered vertically.
+const gWide = M.mapGeometry(700, 800, 1, 19, false)
+assert.strictEqual(gWide.ringR, 180)
+assert.strictEqual(gWide.cy, 390.5)
+assert.strictEqual(gWide.height, 800)
+const g4k = M.mapGeometry(2000, 1800, 1, 19, false)
+assert.strictEqual(g4k.ringR, 180)
+assert.strictEqual(g4k.cy, 890.5)
+assert.strictEqual(g4k.height, 1800)
+// Wide panel & fixed-height sizes: agents, labels and pull-away stay inside.
 for (const [w, h] of [[340, 300], [410, 300], [560, 380], [860, 585], [860, 900], [600, 1000], [300, 300],
                       [374, 340], [496, 460], [496, 520], [374, 900],
                       // exact left-pane sizes: auto height at 680/790/900 px, a set height (square)
                       [374, 344], [435, 400], [496, 456], [374, 374], [496, 496]]) {
-  const g = M.mapGeometry(w, h, 1)
   const label = 16
+  const g = M.mapGeometry(w, h, 1, 2 + label)
   assert.ok(g.ringR > g.hubR + g.nodeD / 2, `ring clear of the hub at ${w}x${h}`)
   assert.ok(g.cy + g.ringR + g.nodeD / 2 + 2 + label <= h, `name below the lowest agent fits at ${w}x${h}`)
   assert.ok(g.cy - g.ringR - g.nodeD / 2 >= 0, `top agent inside at ${w}x${h}`)

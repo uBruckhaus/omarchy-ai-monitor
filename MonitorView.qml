@@ -39,6 +39,9 @@ PanelKeyCatcher {
   property bool popOutAvailable: false
   property bool movable: false
   property bool moving: false
+  property bool shotOverlayOpen: false
+  readonly property bool screenshotKey: hostWidget ? hostWidget.screenshotKey : false
+  blocked: root.shotOverlayOpen
   readonly property real pageHeight: column.implicitHeight
   // Esc on the main page (the panel closes), a "More plugins" card opened, and
   // the "Open in window" button: the host decides what they do.
@@ -82,8 +85,9 @@ PanelKeyCatcher {
   readonly property bool tall: root.fixedHeight && scroller !== null && scroller.height >= Style.space(700)
   readonly property real colGap: Style.space(12)
   readonly property real halfWidth: Math.max(0, Math.floor((root.pageWidth - root.colGap) / 2))
-  readonly property real mapLeftW: Math.max(0, Math.floor((root.pageWidth - root.colGap) * 0.56))
-  readonly property real mapRightW: Math.max(0, root.pageWidth - root.colGap - root.mapLeftW)
+  readonly property real mapRowW: Math.min(pageWidth, Style.space(1280))
+  readonly property real mapRightW: Math.round(Math.max(Style.space(320), Math.min(Style.space(520), mapRowW * 0.42)))
+  readonly property real mapLeftW: Math.max(0, mapRowW - colGap - mapRightW)
 
   readonly property string lang: hostWidget ? hostWidget.lang : "en"
   readonly property string languageSetting: hostWidget ? hostWidget.languageSetting : "auto"
@@ -2306,6 +2310,41 @@ PanelKeyCatcher {
               }
             }
 
+            // F12 screenshot shortcut (disabled by default, stored in shell.json).
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+              Row {
+                width: parent.width
+                spacing: Style.space(10)
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: root.settingsLabelWidth
+                  textFormat: Text.PlainText
+                  text: root.t("shotKey")
+                  wrapMode: Text.WordWrap
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+                ToggleSwitch {
+                  anchors.verticalCenter: parent.verticalCenter
+                  checked: root.screenshotKey
+                  rounded: root.corners.pill > 0
+                  cursorRing: false
+                  foreground: root.fg
+                  accent: Commons.Color.accent
+                  onToggled: if (root.hostWidget && typeof root.hostWidget.setScreenshotKey === "function")
+                    root.hostWidget.setScreenshotKey(!root.screenshotKey)
+                }
+              }
+              Caption {
+                x: root.settingsLabelWidth + Style.space(10)
+                width: parent.width - x
+                text: root.t("shotKeyHint", ["AI Monitor"])
+              }
+            }
+
             // Panel size (also set by dragging the panel's corner grip), in the
             // widget's shell.json entry; Reset size goes back to 450 px and auto height.
             Column {
@@ -3407,6 +3446,8 @@ PanelKeyCatcher {
         Grid {
           id: mapPage
           visible: root.page === "map"
+          width: root.wide ? root.mapRowW : root.pageWidth
+          anchors.horizontalCenter: parent.horizontalCenter
           columns: root.wide ? 2 : 1
           columnSpacing: root.colGap
           rowSpacing: Style.space(10)
@@ -3420,34 +3461,55 @@ PanelKeyCatcher {
             width: root.wide ? root.mapLeftW : root.pageWidth
             spacing: Style.space(10)
 
-            // The map grows with the panel: with the width when the height is
-            // automatic, and into the free height when a height is set (never
-            // below the old 300 px, never much taller than wide). In the wide
-            // left pane it stays about square.
+            // The map sizes tightly around the ring when height is automatic,
+            // fills the free height (centering the ring vertically as well as
+            // horizontally) in wide fixed-height windows, and shrinks smoothly
+            // in small fixed-height narrow windows without forcing overflow.
             Item {
               id: mapArea
+              FontMetrics {
+                id: mapLabelFm
+                font.family: root.font
+                font.pixelSize: Style.font.caption
+              }
+              readonly property real labelH: Style.space(2) + Math.ceil(mapLabelFm.height)
               readonly property real minHeight: Style.space(300)
-              readonly property real freeHeight: mapPage.freeHeight - mapHint.height - mapLeft.spacing
+              readonly property real bannerReserve: mapBanner.visible ? mapBanner.height + mapLeft.spacing : 0
+              readonly property real freeHeight: Math.max(0, mapPage.freeHeight - mapHint.height - mapLeft.spacing - bannerReserve)
               width: parent.width
-              height: root.wide
-                ? (root.fixedHeight
-                   ? Math.max(minHeight, Math.min(width, freeHeight))
-                   : Math.max(Style.space(320), Math.min(width * 0.92, Style.space(480))))
-                : (root.fixedHeight
-                   ? Math.max(minHeight, Math.min(width * 0.9, freeHeight))
-                   : Math.max(minHeight, Math.min(width * 0.68, Style.space(620))))
-              readonly property var geometry: Model.mapGeometry(width, height, Style.effectiveSpacingScale)
+              readonly property var fitGeometry: Model.mapGeometry(width, 0, Style.effectiveSpacingScale, mapArea.labelH, true)
+              height: root.fixedHeight
+                ? (root.wide
+                   ? Math.max(minHeight, freeHeight)
+                   : Math.max(Math.min(minHeight, Math.max(Style.space(220), freeHeight)), Math.min(fitGeometry.height, freeHeight)))
+                : fitGeometry.height
+              readonly property var geometry: (height < fitGeometry.height - 0.5 || (root.wide && root.fixedHeight))
+                ? Model.mapGeometry(width, height, Style.effectiveSpacingScale, mapArea.labelH, false)
+                : fitGeometry
               readonly property real cx: geometry.cx
               readonly property real cy: geometry.cy
               readonly property real hubR: geometry.hubR
               readonly property real nodeD: geometry.nodeD
               readonly property real ringR: geometry.ringR
               readonly property real reach: geometry.reach
-              readonly property real labelWidth: Math.max(Style.space(96), nodeD * 2.4)
+              readonly property real labelWidth: geometry.labelW
               readonly property var points: Model.ring(root.agents.length, cx, cy, ringR)
               property bool dragging: false
               property bool overHub: false
               property bool overDisconnect: false
+
+              // Subtle orbital ring guide behind the lines, nodes and hub.
+              Rectangle {
+                z: 0
+                x: mapArea.cx - mapArea.ringR
+                y: mapArea.cy - mapArea.ringR
+                width: mapArea.ringR * 2
+                height: width
+                radius: mapArea.ringR
+                color: "transparent"
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, mapArea.dragging ? 0.28 : 0.14)
+              }
 
               // Agents around the hub; each draws its own line to the centre.
               Repeater {
@@ -3723,6 +3785,7 @@ PanelKeyCatcher {
 
             // The last change, its Undo, and any warning.
             Rectangle {
+              id: mapBanner
               visible: root.mapMessage !== ""
               width: parent.width
               height: messageColumn.implicitHeight + Style.space(12)

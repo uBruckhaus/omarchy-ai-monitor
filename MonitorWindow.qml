@@ -78,25 +78,41 @@ Item {
     // Loaded with a per-load query like the panel, so a plugin reload picks up a
     // changed MonitorView.qml. No corner grip here: the window manager resizes.
     // Map drag and drop works as in the panel (local coordinates of the map).
-    Loader {
-      id: viewLoader
+    PanelShot {
+      id: shot
       anchors.fill: parent
       anchors.margins: Style.spacing.popupPadding
-      focus: true
-      source: Qt.resolvedUrl("MonitorView.qml") + "?load=" + Date.now()
-      onLoaded: {
-        var v = viewLoader.item
-        v.hostWidget = Qt.binding(function() { return root.hostWidget })
-        v.bar = Qt.binding(function() { return root.hostWidget ? root.hostWidget.bar : null })
-        v.snapshotAt = Qt.binding(function() { return root.hostWidget ? root.hostWidget.snapshotAt : Date.now() })
-        v.snapshot = Qt.binding(function() { return root.hostWidget ? root.hostWidget.snapshot : ({}) })
-        v.settingsInfo = Qt.binding(function() {
-          return root.hostWidget ? root.hostWidget.settingsInfo : ({ retention_days: 365, agents_read_history: false, problem: "" })
-        })
-        v.active = Qt.binding(function() { return window.visible })
-        v.fixedHeight = true
-        v.popOutAvailable = false
-        Qt.callLater(function() { if (root.view) root.view.forceActiveFocus() })
+      pluginId: "ubruckhaus.ai-monitor"
+      folderName: "AI Monitor"
+      active: root.hostWidget ? root.hostWidget.screenshotKey : false
+      panelOpen: window.visible
+      returnFocus: root.view
+      lang: root.hostWidget ? root.hostWidget.lang : "en"
+      fg: Commons.Color.popups.text
+      dim: Qt.darker(Commons.Color.popups.text, 1.45)
+      fontFamily: (root.hostWidget && root.hostWidget.bar) ? root.hostWidget.bar.fontFamily : Style.font.family
+      corners: root.hostWidget ? root.hostWidget.corners : ({ radius: Style.cornerRadius, control: Math.min(Style.cornerRadius, 8), small: Math.min(Style.cornerRadius, 4), pill: Style.cornerRadius > 0 ? 999 : 0 })
+
+      Loader {
+        id: viewLoader
+        anchors.fill: parent
+        focus: true
+        source: Qt.resolvedUrl("MonitorView.qml") + "?load=" + Date.now()
+        onLoaded: {
+          var v = viewLoader.item
+          v.hostWidget = Qt.binding(function() { return root.hostWidget })
+          v.bar = Qt.binding(function() { return root.hostWidget ? root.hostWidget.bar : null })
+          v.snapshotAt = Qt.binding(function() { return root.hostWidget ? root.hostWidget.snapshotAt : Date.now() })
+          v.snapshot = Qt.binding(function() { return root.hostWidget ? root.hostWidget.snapshot : ({}) })
+          v.settingsInfo = Qt.binding(function() {
+            return root.hostWidget ? root.hostWidget.settingsInfo : ({ retention_days: 365, agents_read_history: false, problem: "" })
+          })
+          v.active = Qt.binding(function() { return window.visible })
+          v.fixedHeight = true
+          v.popOutAvailable = false
+          v.shotOverlayOpen = Qt.binding(function() { return shot.overlayOpen })
+          Qt.callLater(function() { if (root.view) root.view.forceActiveFocus() })
+        }
       }
     }
     // The view's dismissRequested (Esc on the main page, a "More plugins" card

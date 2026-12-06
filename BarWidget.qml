@@ -67,6 +67,10 @@ Ui.BarWidget {
   }
   function setCorners(code) { saveSetting("corners", Corners.choice(code), "windows") }
 
+  // F12 saves a screenshot (disabled by default; stored as true only when enabled).
+  readonly property bool screenshotKey: root.setting("screenshotKey", false) === true
+  function setScreenshotKey(on) { saveSetting("screenshotKey", on === true, false) }
+
   // Stats daily stacked chart colouring ("agent" or "group"), remembered in shell.json.
   readonly property string statsChartBySetting: String(root.setting("statsChartBy", "agent")) === "group" ? "group" : "agent"
   function setStatsChartBy(mode) { saveSetting("statsChartBy", mode === "group" ? "group" : "agent", "agent") }

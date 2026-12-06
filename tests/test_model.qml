@@ -168,6 +168,30 @@ Item {
             harness.snap = { topic_groups_custom: true }
             check(harness.topicGroupsCustom === true, "snapshot true overrides fallback false")
 
+            // 5. mapGeometry: fit mode, wide pane cap, 4K cap, backward-compatible defaults.
+            const gFit = M.mapGeometry(400, 0, 1, 19, true)
+            check(gFit.nodeD === 54, "fit nodeD === 54 (got " + gFit.nodeD + ")")
+            check(gFit.hubR === 48, "fit hubR === 48 (got " + gFit.hubR + ")")
+            check(Math.abs(gFit.ringR - 119) < 1e-6, "fit ringR ~119 (got " + gFit.ringR + ")")
+            check(Math.abs(gFit.height - 343.4) < 1e-6, "fit height ~343.4 (got " + gFit.height + ")")
+            check(Math.abs(gFit.cy - 162.2) < 1e-6, "fit cy ~162.2 (got " + gFit.cy + ")")
+            check(Math.abs((gFit.cy - gFit.ringR - gFit.nodeD / 2) - gFit.pad) < 1e-6, "fit top node top === pad")
+            check(Math.abs((gFit.cy + gFit.ringR + gFit.nodeD / 2 + 19) - (gFit.height - gFit.pad)) < 1e-6, "fit bottom label inside pad")
+
+            const gWide = M.mapGeometry(700, 800, 1, 19, false)
+            check(gWide.ringR === 180, "wide 700x800 ringR === 180 (got " + gWide.ringR + ")")
+            check(gWide.cy === 390.5, "wide 700x800 cy === 390.5 (got " + gWide.cy + ")")
+            check(gWide.height === 800, "wide 700x800 height === 800")
+
+            const g4k = M.mapGeometry(2000, 1800, 1, 19, false)
+            check(g4k.ringR === 180, "4K 2000x1800 ringR === 180 (got " + g4k.ringR + ")")
+            check(g4k.cy === 890.5, "4K 2000x1800 cy === 890.5 (got " + g4k.cy + ")")
+            check(g4k.height === 1800, "4K 2000x1800 height === 1800")
+
+            const gCompat = M.mapGeometry(410, 300, 1)
+            check(gCompat.hubR === 36 && Math.abs(gCompat.cx - 205) < 1e-9 && Math.abs(gCompat.cy - 150) < 1e-9 && gCompat.height === 300,
+                  "mapGeometry 3-arg backward compatibility")
+
             if (failures === 0) {
                 console.log("Model.js (QML): all checks passed (" + fixture.regex_syntax.length + " regex_syntax cases)")
             }

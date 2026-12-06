@@ -4,24 +4,30 @@ An Omarchy bar widget that keeps a simple diary of the work your AI assistants
 do for you: writing and editing texts, research, planning, learning,
 translating, emails, spreadsheets, home automation, pictures, websites and more.
 
-![AI Monitor: the bar panel, the window and the topic switches](preview.png)
+![AI Monitor: Map, History with CSV export, custom group reporting in Stats, and Manage topic groups](preview.png)
 
 **Made for everyone, not only for developers.** You don't need to know what
 an MCP server is or edit any settings file:
 
 - **Connect by dragging.** Drag an agent onto AI Monitor in the middle of the
   map. AI Monitor makes the change for you, and **Undo** puts it back.
+- **Custom reporting with your own topic groups.** Define your own groups with
+  custom colours, symbols, topic pins and matching rules, then slice your work
+  in **Stats** (daily/weekly group bars, period trends, Group × agent tables)
+  and **History** (group filter, **Sort now** banner, filtered Markdown & CSV
+  exports).
 - **Plain words.** Every finished task comes back as a short note: what was
   done, a summary and how long it took. No code, no diffs.
 - **Private topics stay private.** In Settings → Topics you switch a topic
   off, and AI Monitor stores nothing about it from then on.
 - **Where you want it.** A quick look from the bar, or the same pages as a
   normal window that you move, tile or maximize.
-- **Built-in help in 8 languages**, with a 3-step start.
+- **Built-in help in 8 languages**, with a 3-step start and a dedicated topic
+  groups guide.
 
-| The window | Statistics | Choose what is recorded |
-|---|---|---|
-| ![Map in the window](docs/screenshots/window-map.png) | ![Stats](docs/screenshots/window-stats.png) | ![Settings with topics](docs/screenshots/window-settings.png) |
+| Map & Today | Custom group Stats | History & CSV | Settings & Topics |
+|---|---|---|---|
+| ![Map in the window](docs/screenshots/window-map.png) | ![Stats](docs/screenshots/window-stats.png) | ![History with group filters](docs/screenshots/window-history.png) | ![Settings with topics](docs/screenshots/window-settings.png) |
 
 ## For everyone
 
@@ -159,6 +165,9 @@ Settings:
 - **Keep history**: 30, 90 or 365 days, or forever. A shorter choice deletes
   older finished tasks right away.
 - **Corners**: the shape of cards and controls.
+- **F12 takes a screenshot**: off by default. Switched on, pressing **F12**
+  captures the current panel or window, lets you add an optional note, and
+  saves it to `~/Pictures/AI Monitor`.
 - **Panel size**: width 380 to 900 px (450 by default) and height (Auto, or
   360 to 1000 px), also set by dragging the panel's corner; **Reset size**, and
   **Reset position** for a panel you moved.
@@ -185,7 +194,7 @@ Settings:
 - **Clear all history…**: asks twice, then deletes every finished task.
   Tasks still running stay until they finish.
 
-Language, corners, panel size and position are kept in the widget's entry in the shell settings;
+Language, corners, the F12 screenshot switch, panel size and position are kept in the widget's entry in the shell settings;
 the rest in `~/.config/ai-monitor/config.json`.
 
 ## Install & remove
@@ -240,6 +249,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | `~/.config/ai-monitor/config.json` (+ `.lock`) | only when you change Keep history or an agent's payment type, switch a topic on or off, edit topic groups, or switch Assistants may read the history | written atomically under an exclusive file lock (`config.json.lock`, 0600, max 64 KiB); a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | only on Connect, Disconnect and Undo | the last 20 changes, and what Connect created (0600) |
 | `~/Documents/AI Monitor/ai-monitor-<date>.md` (or `.csv`) | only when you press Save or Export CSV | the folder is created (or set to) 0700, the file 0600 |
+| `~/Pictures/AI Monitor/<timestamp>.png` (and optional `.txt` note), staged via `$XDG_RUNTIME_DIR/ubruckhaus.ai-monitor-shot` | only when **Settings → F12 takes a screenshot** is switched on (off by default) and you press **F12** | captures the open panel or window via `shot_save.py` |
 | the agent settings and rule files below, and `<file>.ai-monitor.bak` next to each | **only on Connect, Disconnect and Undo**, for that one agent | see below |
 
 Nothing else is written. Language, corners, the panel's size and position and
@@ -322,7 +332,7 @@ for Claude Code):
   - `Model.js`: the panel's pure view logic.
   - `I18n.js`: built from `~/Projects/omarchy-plugin-i18n/strings/ai_monitor.py`
     (do not edit it by hand).
-  - `CompactDropdown.qml`, `MorePlugins.qml`, `PopupGlass.qml`, `corners.js`:
+  - `CompactDropdown.qml`, `KeyTextField.qml`, `MorePlugins.qml`, `PanelShot.qml`, `PopupGlass.qml`, `corners.js`, `shot_save.py`:
     shared kit files.
 - **Contract**: `docs/CONTRACT.md`. **Rules for contributors and agents**:
   `docs/RULES-agents.md`.
