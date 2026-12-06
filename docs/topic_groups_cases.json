@@ -652,6 +652,42 @@
     {
       "pattern": "a\\d{4}-\\d{2}",
       "ok": true
+    },
+    {
+      "pattern": "(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a)(a|a).*!",
+      "ok": false
+    },
+    {
+      "pattern": "(a|b)(c|d)",
+      "ok": false
+    },
+    {
+      "pattern": ".*.{100}.{100}!",
+      "ok": false
+    },
+    {
+      "pattern": "[^!]*[a-z]{100}!",
+      "ok": false
+    },
+    {
+      "pattern": "\\d{60}\\d{60}",
+      "ok": false
+    },
+    {
+      "pattern": "(?:a|b)x(?:c|d)",
+      "ok": false
+    },
+    {
+      "pattern": "(a|b)x|c|d",
+      "ok": true
+    },
+    {
+      "pattern": "x{100}",
+      "ok": true
+    },
+    {
+      "pattern": "\\d{50}\\d{50}",
+      "ok": true
     }
   ]
 }

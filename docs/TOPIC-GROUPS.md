@@ -258,3 +258,8 @@ about n² steps on the 200-character subject:
 3. Numbers in braces stay 1–3 digits, each ≤ 100, n ≤ m.
 4. Error text (8 languages): "Too complex: use at most one ?, *, + or {n,m}, and
    only after a single character or class."
+5. **At most one group that contains `|`** (a `|` at the top level, outside any
+   group, stays fine): `(a|b)(c|d)` is refused, `(gimp|krita) .*` is fine.
+6. **All brace numbers together ≤ 100** (each `{n}` counts n, each `{n,m}` counts
+   m): `.{100}.{100}` and `\d{60}\d{60}` are refused, `\d{4}-\d{2}` is fine.
+   Both use the §11.4 "Too complex" error text.
