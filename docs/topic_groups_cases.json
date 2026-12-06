@@ -4,67 +4,487 @@
     {
       "name": "absent key: default groups and default rules",
       "config": null,
-      "ids": ["coding", "mail", "media", "system", "writing", "research", "home", "personal"],
+      "ids": [
+        "coding",
+        "mail",
+        "media",
+        "system",
+        "writing",
+        "research",
+        "home",
+        "personal"
+      ],
       "items": [
-        {"topic": "Maprisma Settings", "title": "Plugins page", "agent": "claude", "group": "coding"},
-        {"topic": "Website", "title": "x", "agent": "agy", "group": "coding"},
-        {"topic": "Holiday trip", "title": "Flights", "agent": "claude", "group": "personal"},
-        {"topic": "Home Assistant", "title": "Lights", "agent": "claude", "group": "home"},
-        {"topic": "General", "title": "Hello", "agent": "claude", "group": "uncategorised"},
-        {"topic": "", "title": "", "agent": "", "group": "uncategorised"}
+        {
+          "topic": "Maprisma Settings",
+          "title": "Plugins page",
+          "agent": "claude",
+          "group": "coding"
+        },
+        {
+          "topic": "Website",
+          "title": "x",
+          "agent": "agy",
+          "group": "coding"
+        },
+        {
+          "topic": "Holiday trip",
+          "title": "Flights",
+          "agent": "claude",
+          "group": "personal"
+        },
+        {
+          "topic": "Home Assistant",
+          "title": "Lights",
+          "agent": "claude",
+          "group": "home"
+        },
+        {
+          "topic": "General",
+          "title": "Hello",
+          "agent": "claude",
+          "group": "uncategorised"
+        },
+        {
+          "topic": "",
+          "title": "",
+          "agent": "",
+          "group": "uncategorised"
+        }
       ]
     },
     {
       "name": "pinned topic beats an earlier group's rule; first pin wins",
-      "config": {"version": 1, "groups": [
-        {"id": "coding", "name": "", "color": "", "icon": "", "topics": [], "rules": [{"field": "topic", "match": "contains", "text": "maprisma"}]},
-        {"id": "g-0a1b2c3d", "name": "  Maprisma\tstuff ", "color": "#AABBCC", "icon": "star", "topics": ["maprisma settings", "Maprisma  Settings"], "rules": []},
-        {"id": "mail", "name": "", "color": "", "icon": "", "topics": ["maprisma settings", "inbox"], "rules": []}
-      ]},
-      "ids": ["coding", "g-0a1b2c3d", "mail"],
-      "clean": {"g-0a1b2c3d": {"name": "Maprisma stuff", "color": "#aabbcc", "topics": ["maprisma settings"]}, "mail": {"topics": ["inbox"]}},
+      "config": {
+        "version": 1,
+        "groups": [
+          {
+            "id": "coding",
+            "name": "",
+            "color": "",
+            "icon": "",
+            "topics": [],
+            "rules": [
+              {
+                "field": "topic",
+                "match": "contains",
+                "text": "maprisma"
+              }
+            ]
+          },
+          {
+            "id": "g-0a1b2c3d",
+            "name": "  Maprisma\tstuff ",
+            "color": "#AABBCC",
+            "icon": "star",
+            "topics": [
+              "maprisma settings",
+              "Maprisma  Settings"
+            ],
+            "rules": []
+          },
+          {
+            "id": "mail",
+            "name": "",
+            "color": "",
+            "icon": "",
+            "topics": [
+              "maprisma settings",
+              "inbox"
+            ],
+            "rules": []
+          }
+        ]
+      },
+      "ids": [
+        "coding",
+        "g-0a1b2c3d",
+        "mail"
+      ],
+      "clean": {
+        "g-0a1b2c3d": {
+          "name": "Maprisma stuff",
+          "color": "#aabbcc",
+          "topics": [
+            "maprisma settings"
+          ]
+        },
+        "mail": {
+          "topics": [
+            "inbox"
+          ]
+        }
+      },
       "items": [
-        {"topic": "Maprisma  SETTINGS", "title": "t", "agent": "claude", "group": "g-0a1b2c3d"},
-        {"topic": "Maprisma Launcher", "title": "t", "agent": "claude", "group": "coding"},
-        {"topic": "Inbox", "title": "t", "agent": "claude", "group": "mail"},
-        {"topic": "Other", "title": "t", "agent": "claude", "group": "uncategorised"}
+        {
+          "topic": "Maprisma  SETTINGS",
+          "title": "t",
+          "agent": "claude",
+          "group": "g-0a1b2c3d"
+        },
+        {
+          "topic": "Maprisma Launcher",
+          "title": "t",
+          "agent": "claude",
+          "group": "coding"
+        },
+        {
+          "topic": "Inbox",
+          "title": "t",
+          "agent": "claude",
+          "group": "mail"
+        },
+        {
+          "topic": "Other",
+          "title": "t",
+          "agent": "claude",
+          "group": "uncategorised"
+        }
       ]
     },
     {
       "name": "rule fields and match kinds; invalid entries dropped",
-      "config": {"version": 1, "groups": [
-        {"id": "uncategorised", "name": "reserved", "topics": [], "rules": []},
-        {"id": "Bad Id", "name": "x", "topics": [], "rules": []},
-        {"id": "a", "name": "A", "topics": [], "rules": [
-          {"field": "title", "match": "is", "text": "Fix  The Bar"},
-          {"field": "agent", "match": "contains", "text": "agy"},
-          {"field": "nope", "match": "contains", "text": "x"},
-          {"field": "topic", "match": "regex", "text": "("}
-        ]},
-        {"id": "b", "name": "B", "topics": [], "rules": [{"field": "topic", "match": "regex", "text": "^(gimp|krita)\\b"}]},
-        {"id": "a", "name": "duplicate", "topics": [], "rules": []}
-      ]},
-      "ids": ["a", "b"],
+      "config": {
+        "version": 1,
+        "groups": [
+          {
+            "id": "uncategorised",
+            "name": "reserved",
+            "topics": [],
+            "rules": []
+          },
+          {
+            "id": "Bad Id",
+            "name": "x",
+            "topics": [],
+            "rules": []
+          },
+          {
+            "id": "a",
+            "name": "A",
+            "topics": [],
+            "rules": [
+              {
+                "field": "title",
+                "match": "is",
+                "text": "Fix  The Bar"
+              },
+              {
+                "field": "agent",
+                "match": "contains",
+                "text": "agy"
+              },
+              {
+                "field": "nope",
+                "match": "contains",
+                "text": "x"
+              },
+              {
+                "field": "topic",
+                "match": "regex",
+                "text": "("
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "topics": [],
+            "rules": [
+              {
+                "field": "topic",
+                "match": "regex",
+                "text": "^(gimp|krita)\\b"
+              }
+            ]
+          },
+          {
+            "id": "a",
+            "name": "duplicate",
+            "topics": [],
+            "rules": []
+          }
+        ]
+      },
+      "ids": [
+        "a",
+        "b"
+      ],
       "items": [
-        {"topic": "Bar", "title": "fix the BAR", "agent": "claude", "group": "a"},
-        {"topic": "Bar", "title": "fix the bar now", "agent": "claude", "group": "uncategorised"},
-        {"topic": "Notes", "title": "t", "agent": "Antigravity agy", "group": "a"},
-        {"topic": "Krita brushes", "title": "t", "agent": "claude", "group": "b"},
-        {"topic": "my gimp", "title": "t", "agent": "claude", "group": "uncategorised"},
-        {"topic": "(", "title": "t", "agent": "claude", "group": "uncategorised"}
+        {
+          "topic": "Bar",
+          "title": "fix the BAR",
+          "agent": "claude",
+          "group": "a"
+        },
+        {
+          "topic": "Bar",
+          "title": "fix the bar now",
+          "agent": "claude",
+          "group": "uncategorised"
+        },
+        {
+          "topic": "Notes",
+          "title": "t",
+          "agent": "Antigravity agy",
+          "group": "a"
+        },
+        {
+          "topic": "Krita brushes",
+          "title": "t",
+          "agent": "claude",
+          "group": "b"
+        },
+        {
+          "topic": "my gimp",
+          "title": "t",
+          "agent": "claude",
+          "group": "uncategorised"
+        },
+        {
+          "topic": "(",
+          "title": "t",
+          "agent": "claude",
+          "group": "uncategorised"
+        }
       ]
     },
     {
       "name": "invalid top-level value means defaults",
-      "config": {"version": 1, "groups": "nope"},
-      "ids": ["coding", "mail", "media", "system", "writing", "research", "home", "personal"],
-      "items": [{"topic": "Photo edit", "title": "t", "agent": "claude", "group": "media"}]
+      "config": {
+        "version": 1,
+        "groups": "nope"
+      },
+      "ids": [
+        "coding",
+        "mail",
+        "media",
+        "system",
+        "writing",
+        "research",
+        "home",
+        "personal"
+      ],
+      "items": [
+        {
+          "topic": "Photo edit",
+          "title": "t",
+          "agent": "claude",
+          "group": "media"
+        }
+      ]
     },
     {
       "name": "empty group list: everything uncategorised",
-      "config": {"version": 1, "groups": []},
+      "config": {
+        "version": 1,
+        "groups": []
+      },
       "ids": [],
-      "items": [{"topic": "Maprisma Settings", "title": "t", "agent": "claude", "group": "uncategorised"}]
+      "items": [
+        {
+          "topic": "Maprisma Settings",
+          "title": "t",
+          "agent": "claude",
+          "group": "uncategorised"
+        }
+      ]
+    },
+    {
+      "name": "round 2: regex on folded text, unicode topic key, rule text cleaning",
+      "config": {
+        "version": 1,
+        "groups": [
+          {
+            "id": "a",
+            "name": "A",
+            "color": " #aabbcc",
+            "icon": " code",
+            "topics": [
+              "İstanbul Trip"
+            ],
+            "rules": [
+              {
+                "field": "title",
+                "match": "regex",
+                "text": "^fix the bar"
+              },
+              {
+                "field": "agent",
+                "match": "contains",
+                "text": "  Anti \t gravity "
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "color": "",
+            "icon": "",
+            "topics": [],
+            "rules": [
+              {
+                "field": "topic",
+                "match": "regex",
+                "text": "strasse"
+              },
+              {
+                "field": "topic",
+                "match": "regex",
+                "text": "(a+)+"
+              }
+            ]
+          }
+        ]
+      },
+      "ids": [
+        "a",
+        "b"
+      ],
+      "clean": {
+        "a": {
+          "color": "",
+          "icon": ""
+        }
+      },
+      "items": [
+        {
+          "topic": "İstanbul trip",
+          "title": "t",
+          "agent": "claude",
+          "group": "a"
+        },
+        {
+          "topic": "x",
+          "title": "Fix  THE   bar now",
+          "agent": "claude",
+          "group": "a"
+        },
+        {
+          "topic": "x",
+          "title": "t",
+          "agent": "Anti Gravity agy",
+          "group": "a"
+        },
+        {
+          "topic": "Straße",
+          "title": "t",
+          "agent": "claude",
+          "group": "b"
+        },
+        {
+          "topic": "aaaa",
+          "title": "t",
+          "agent": "claude",
+          "group": "uncategorised"
+        }
+      ]
+    }
+  ],
+  "regex_syntax": [
+    {
+      "pattern": "^(gimp|krita)",
+      "ok": true
+    },
+    {
+      "pattern": "photo|image",
+      "ok": true
+    },
+    {
+      "pattern": "v\\d+\\.\\d+",
+      "ok": true
+    },
+    {
+      "pattern": "[a-c]x{2,3}?",
+      "ok": true
+    },
+    {
+      "pattern": "(?:ab)+",
+      "ok": true
+    },
+    {
+      "pattern": "a\\.b\\/c",
+      "ok": true
+    },
+    {
+      "pattern": "[^0-9]+\\s",
+      "ok": true
+    },
+    {
+      "pattern": "x{1,100}",
+      "ok": true
+    },
+    {
+      "pattern": "(",
+      "ok": false
+    },
+    {
+      "pattern": "\\w+",
+      "ok": false
+    },
+    {
+      "pattern": "é\\b",
+      "ok": false
+    },
+    {
+      "pattern": "\\-",
+      "ok": false
+    },
+    {
+      "pattern": "a{,3}",
+      "ok": false
+    },
+    {
+      "pattern": "\\Z",
+      "ok": false
+    },
+    {
+      "pattern": "(?P<n>a)",
+      "ok": false
+    },
+    {
+      "pattern": "(?i)x",
+      "ok": false
+    },
+    {
+      "pattern": "[[:alpha:]]",
+      "ok": false
+    },
+    {
+      "pattern": "a++",
+      "ok": false
+    },
+    {
+      "pattern": "\\p{L}+",
+      "ok": false
+    },
+    {
+      "pattern": "(?<n>a)",
+      "ok": false
+    },
+    {
+      "pattern": "\\cA",
+      "ok": false
+    },
+    {
+      "pattern": "(a+)+$",
+      "ok": false
+    },
+    {
+      "pattern": "(a|b*)*",
+      "ok": false
+    },
+    {
+      "pattern": "x{1,101}",
+      "ok": false
+    },
+    {
+      "pattern": "",
+      "ok": false
+    },
+    {
+      "pattern": "a\u0001b",
+      "ok": false
     }
   ]
 }

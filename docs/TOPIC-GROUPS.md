@@ -155,3 +155,57 @@ All new strings in en, de, fr, es, it, pt, nl, pl.
 Shared fixture `topic_groups_cases.json` (in both repos, identical): config
 values → expected cleaned config, and items `{topic, title, agent}` → expected
 group id. Both test suites run it, so Dart and Python assign identically.
+
+## 8. Round 2 decisions (2026-12-06, after cross-review; these override §2–§6 where they differ)
+
+1. **Locked config writes.** Every write of `config.json` (any key, not only
+   `topic_groups`) takes an exclusive `flock` on `~/.config/ai-monitor/config.json.lock`
+   (created 0600, must be a regular file owned by the user, never followed through
+   a symlink) around read → change → atomic replace. Readers don't lock.
+2. **Size.** A write whose encoded JSON is over 64 KiB is refused with an error
+   ("Too many topic groups, topics or rules"); nothing is written. At most 1000
+   pinned topics in all groups together (500 per group still).
+3. **Unknown `version`.** Missing or `1`: normal. Any other value: the groups are
+   still read and used as far as they clean, but every change to `topic_groups` is
+   refused ("made by a newer version"), except Reset (which the user confirms).
+4. **List limits on read:** the first 32 groups, the first 20 rules of a group and
+   the first 500 topics of a group are read; the rest is ignored.
+5. **Rule text.** `contains`/`is`: control chars → space, spaces folded, trimmed;
+   stored cleaned; 1–80 chars after cleaning. `regex`: stored exactly as typed
+   (no trim); refused if it has control chars, is empty or longer than 80.
+6. **Regex syntax (shared subset)** — both validators refuse anything else, so a rule
+   saved by one app works the same in the other:
+   literals; `.` `^` `$` `|`; groups `( … )` and `(?: … )`; classes `[ … ]`, `[^ … ]`
+   with ranges; quantifiers `*` `+` `?` `{n}` `{n,}` `{n,m}` (n,m ≤ 100), each
+   optionally lazy `?`; escapes `\d \s \D \S` and `\` before one of
+   `. \ ( ) [ ] { } * + ? | ^ $ /`. Not allowed: `\w \W \b \B`, other escapes,
+   `(?` forms other than `(?:`, possessive quantifiers, POSIX classes, and a
+   quantifier on a group that itself contains a quantifier (`(a+)+`), to avoid
+   runaway matching. Valid patterns are compiled case-insensitive (Dart
+   `unicode: true`). Shared fixture: `regex_syntax` list of `{pattern, ok}`.
+7. **Regex subject** = the same folded value `contains`/`is` use: the topic key for
+   `topic`, the casefolded + space-folded text for `title`/`agent`, cut to 200 chars.
+8. **Group names:** cleaned like stored text (control chars, secret redaction), at
+   most 40 chars, a cut name ends in "…" (Dart's current behaviour).
+9. **Colour/icon:** exact values only (no trimming); anything else becomes `""`.
+   Writing the defaults (first change while the key is absent) writes `""` colour
+   and icon.
+10. **topicKey** must be identical in both apps; Python's `store.topic_key()` is the
+    reference (e.g. "İstanbul" → Python's result). Fixture covers it.
+11. **Report rows** (`group_by: "group"`): `key` = group id; `tokens` = in+out, `0`
+    when none; sorted by seconds (desc), then group position. Top topics inside:
+    `{topic, topic_key, works, seconds, cost_usd}`, sorted by seconds (desc), then
+    `topic_key`. A topic row's `group` = the group of the topic's latest work.
+12. **Export:** CSV and Markdown both follow the view's filters (range, topic,
+    agent, group); Help/README say so. CSV: all rows of the range (cap 50000),
+    oldest first; cost as a plain decimal (no exponent, trailing zeros removed, at
+    most 6 decimals); newlines kept inside quoted cells; `outcome` empty for open
+    works; `group` column = the shown (translated) name.
+13. **MCP `group`:** string ≤ 32 chars, not case-changed; empty = no filter; an
+    unknown id is a tool error.
+14. **Sort now** lists the uncategorised topics of all time (not only the range).
+15. **UI:** Esc first cancels an open confirmation (Reset, delete) or editor, then
+    leaves the section; any change of `topic_groups` (also by the other app) regroups
+    the view; edit-then-delete of a rule must not leave a stale editor.
+16. **Speed:** the matcher is built once per config content (cache), not per item;
+    stats series are computed in one pass.
