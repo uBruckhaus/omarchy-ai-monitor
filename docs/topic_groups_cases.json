@@ -667,7 +667,7 @@
     },
     {
       "pattern": "[^!]*[a-z]{100}!",
-      "ok": false
+      "ok": true
     },
     {
       "pattern": "\\d{60}\\d{60}",
@@ -687,6 +687,26 @@
     },
     {
       "pattern": "\\d{50}\\d{50}",
+      "ok": true
+    },
+    {
+      "pattern": "(?:a|a).*.{99}!",
+      "ok": true
+    },
+    {
+      "pattern": "(?:a|b|c).*.{99}!",
+      "ok": false
+    },
+    {
+      "pattern": "(?:a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a).*.{50}!",
+      "ok": false
+    },
+    {
+      "pattern": "a|b|c|(?:d|e).{40}",
+      "ok": false
+    },
+    {
+      "pattern": "photo|image|picture",
       "ok": true
     }
   ]

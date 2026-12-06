@@ -263,3 +263,7 @@ about n² steps on the 200-character subject:
 6. **All brace numbers together ≤ 100** (each `{n}` counts n, each `{n,m}` counts
    m): `.{100}.{100}` and `\d{60}\d{60}` are refused, `\d{4}-\d{2}` is fine.
    Both use the §11.4 "Too complex" error text.
+7. **Branch budget:** k × (brace total + 1) ≤ 200, where k = (number of top-level
+   alternatives) × (number of alternatives in the one `|` group), each 1 when
+   absent, and brace total as in §11.6. `(?:a|a).*.{99}!` is fine (2 × 100),
+   `(?:a|b|c).*.{99}!` and `(?:a|…32×).*.{50}!` are refused ("Too complex").
