@@ -234,8 +234,7 @@ group id. Both test suites run it, so Dart and Python assign identically.
 ## 10. Stats "all": This period vs last (Uwe, 2026-12-06)
 
 For the range "all", `group_trend` is no longer empty: it compares the **last 30
-days** (today and the 29 days before, local time, same day boundaries as the 30-day
-range) with the **30 days before that**. Same fields `{group, seconds,
+days** (the same rolling 30 × 24 h cutoff the 30-day range uses) with the **30 days before that**. Same fields `{group, seconds,
 previous_seconds, delta_seconds}` and sorting as for the other ranges, and the
 group filter applies. The card title adds the window, e.g. "This period vs last
 (last 30 days)", replacing the old "not for all" note. Markdown export and MCP
@@ -260,8 +259,8 @@ about n² steps on the 200-character subject:
    only after a single character or class."
 5. **At most one group that contains `|`** (a `|` at the top level, outside any
    group, stays fine): `(a|b)(c|d)` is refused, `(gimp|krita) .*` is fine.
-6. **All brace numbers together ≤ 100** (each `{n}` counts n, each `{n,m}` counts
-   m): `.{100}.{100}` and `\d{60}\d{60}` are refused, `\d{4}-\d{2}` is fine.
+6. **All brace numbers together ≤ 100** (each `{n}` and `{n,}` counts n, each
+   `{n,m}` counts m): `.{100}.{100}` and `\d{60}\d{60}` are refused, `\d{4}-\d{2}` is fine.
    Both use the §11.4 "Too complex" error text.
 7. **Branch budget:** k × (brace total + 1) ≤ 200, where k = (number of top-level
    alternatives) × (number of alternatives in the one `|` group), each 1 when
