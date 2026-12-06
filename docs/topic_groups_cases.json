@@ -379,6 +379,45 @@
           "group": "uncategorised"
         }
       ]
+    },
+    {
+      "name": "round 3: format characters in contains rules fold to spaces",
+      "config": {
+        "version": 1,
+        "groups": [
+          {
+            "id": "a",
+            "name": "A",
+            "color": "",
+            "icon": "",
+            "topics": [],
+            "rules": [
+              {
+                "field": "topic",
+                "match": "contains",
+                "text": "smart​home"
+              }
+            ]
+          }
+        ]
+      },
+      "ids": [
+        "a"
+      ],
+      "items": [
+        {
+          "topic": "Smart Home lights",
+          "title": "t",
+          "agent": "claude",
+          "group": "a"
+        },
+        {
+          "topic": "smarthome",
+          "title": "t",
+          "agent": "claude",
+          "group": "uncategorised"
+        }
+      ]
     }
   ],
   "regex_syntax": [
@@ -484,6 +523,74 @@
     },
     {
       "pattern": "a\u0001b",
+      "ok": false
+    },
+    {
+      "pattern": "(a|a)*b",
+      "ok": false
+    },
+    {
+      "pattern": "(a|aa)*c",
+      "ok": false
+    },
+    {
+      "pattern": ".*.*.*.*.*x",
+      "ok": false
+    },
+    {
+      "pattern": ".*x.+",
+      "ok": false
+    },
+    {
+      "pattern": "a{2,}b*",
+      "ok": false
+    },
+    {
+      "pattern": "a{0005}",
+      "ok": false
+    },
+    {
+      "pattern": "a{1,0100}",
+      "ok": false
+    },
+    {
+      "pattern": "(gimp|krita) .*",
+      "ok": true
+    },
+    {
+      "pattern": "^v\\d{1,3}\\.\\d+",
+      "ok": true
+    },
+    {
+      "pattern": "🚀",
+      "ok": true
+    },
+    {
+      "pattern": "[😀-🙏]",
+      "ok": true
+    },
+    {
+      "pattern": "a​b",
+      "ok": false
+    },
+    {
+      "pattern": "a‮b",
+      "ok": false
+    },
+    {
+      "pattern": "﻿",
+      "ok": false
+    },
+    {
+      "pattern": "a ",
+      "ok": false
+    },
+    {
+      "pattern": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
+      "ok": true
+    },
+    {
+      "pattern": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
       "ok": false
     }
   ]

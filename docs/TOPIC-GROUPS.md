@@ -209,3 +209,22 @@ group id. Both test suites run it, so Dart and Python assign identically.
     the view; edit-then-delete of a rule must not leave a stale editor.
 16. **Speed:** the matcher is built once per config content (cache), not per item;
     stats series are computed in one pass.
+
+## 9. Round 3 decisions (2026-12-06, after the second cross-review; override §8 where they differ)
+
+1. **No runaway regexes (adds to §8.6).** Besides nested quantifiers, refuse:
+   a quantified group that contains `|` (`(a|aa)*`), and more than **one**
+   unbounded quantifier (`*`, `+`, `{n,}`) in the whole pattern (`.*.*x`).
+   Numbers inside `{ }` are 1–3 digits (`a{0005}` refused), each ≤ 100.
+2. **One control-character set** for rule text (§8.5) and the rule-text folding of
+   `contains`/`is`: U+0000–U+001F, U+007F–U+009F, U+200B, U+200E, U+200F,
+   U+2028, U+2029, U+202A–U+202E, U+2060, U+2066–U+2069, U+FEFF, U+FFF9–U+FFFB
+   and lone surrogates. `contains`/`is`: each such char → space before folding;
+   `regex`: refused if it has one. Length is counted in code points (emoji = 1).
+3. **CSV cells** are the stored values as they are (only the formula guard and
+   RFC 4180 quoting); topic/group report rows use the stored topic as it is.
+4. **Editors and outside changes (adds to §8.15):** when `topic_groups` changes
+   from outside (the other app), open group/rule editors close; a rule update
+   also carries the rule's old `{field, match, text}` and is refused if the rule
+   at that index no longer matches it.
+5. **"Customised" state** comes from the current config only (no sticky fallback).
