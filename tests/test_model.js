@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, REGEX_TOO_COMPLEX, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, REGEX_TOO_COMPLEX, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey, groupWorksByTopicCluster, clusterTopicStats})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -277,3 +277,55 @@ const wbars = M.weeklyBars([
 assert.strictEqual(wbars.max, 900)
 assert.strictEqual(wbars.bars.length, 2)
 assert.strictEqual(wbars.bars[1].parts.length, 2)
+
+// Topic clustering parity with maprisma-ai-monitor (Today/History + Stats by_topic).
+const workClusters = M.groupWorksByTopicCluster([
+  { id: "w1", topic: "Maprisma Settings", group: "system", agent: "Antigravity", active_seconds: 180, started_at: "2026-12-11T15:00:00Z" },
+  { id: "w2", topic: "Maprisma Settings Release", group: "coding", agent: "Antigravity", active_seconds: 60, started_at: "2026-12-11T14:00:00Z" },
+  { id: "w3", topic: "Maprisma Screenshot", group: "coding", agent: "Claude Code", active_seconds: 1200, started_at: "2026-12-11T13:00:00Z" },
+  { id: "w4", topic: "Gaming", group: "uncategorised", agent: "Antigravity", active_seconds: 60, started_at: "2026-12-11T16:00:00Z" },
+  { id: "w5", topic: "Linux Gaming", group: "uncategorised", agent: "Antigravity", active_seconds: 480, started_at: "2026-12-11T14:30:00Z" },
+  { id: "w6", topic: "Pi CLI", group: "uncategorised", agent: "Antigravity", active_seconds: 30, started_at: "2026-12-11T12:00:00Z" },
+  { id: "w7", topic: "Pi Review", group: "uncategorised", agent: "Antigravity", active_seconds: 60, started_at: "2026-12-11T11:00:00Z" },
+  { id: "w8", topic: "Home Assistant", group: "home", agent: "Antigravity", active_seconds: 100, started_at: "2026-12-11T10:00:00Z" },
+  { id: "w9", topic: "Home Renovation", group: "personal", agent: "Antigravity", active_seconds: 100, started_at: "2026-12-11T09:00:00Z" },
+])
+assert.deepStrictEqual(
+  workClusters.map(c => c.label),
+  ["Gaming", "Maprisma", "Pi", "Home Assistant", "Home Renovation"],
+)
+assert.strictEqual(workClusters[0].totalWorks, 2)
+assert.strictEqual(workClusters[0].totalSeconds, 540)
+assert.strictEqual(workClusters[1].totalWorks, 3)
+assert.strictEqual(workClusters[1].group, "coding")
+assert.strictEqual(workClusters[2].totalWorks, 2)
+
+// Unicode topicKey parity (Straße == Strasse) + id desc tie-break.
+const uniClusters = M.groupWorksByTopicCluster([
+  { id: "w1", topic: "Straße", started_at: "2026-12-11T10:00:00Z" },
+  { id: "w2", topic: "Strasse", started_at: "2026-12-11T10:00:00Z" },
+])
+assert.strictEqual(uniClusters.length, 1)
+assert.deepStrictEqual(uniClusters[0].works.map(w => w.id), ["w2", "w1"])
+
+// Stats clustering handles missing topic_key/group (clean_groups output) and zero-duration share fallback.
+const statClusters = M.clusterTopicStats([
+  { key: "Maprisma", works: 79, active_seconds: 77760, group: "coding", color: "#4dd6c8" },
+  { key: "Maprisma Kit", works: 31, active_seconds: 23940, group: "coding", color: "#4dd6c8" },
+  { key: "Maprisma kits", works: 3, active_seconds: 2400 },
+  { key: "AI Monitor", works: 32, active_seconds: 18480, group: "coding", color: "#4dd6c8" },
+])
+assert.strictEqual(statClusters.length, 2)
+assert.strictEqual(statClusters[0].label, "Maprisma")
+assert.strictEqual(statClusters[0].works, 113)
+assert.strictEqual(statClusters[0].rows.length, 3)
+assert.ok(Math.abs(statClusters[0].share - 104100 / (104100 + 18480)) < 1e-6)
+
+const zeroStats = M.clusterTopicStats([
+  { key: "Maprisma Settings", works: 3, active_seconds: 0 },
+  { key: "Maprisma Mail", works: 1, active_seconds: 0 },
+  { key: "Research", works: 4, active_seconds: 0 },
+])
+assert.strictEqual(zeroStats.length, 2)
+assert.ok(Math.abs(zeroStats[0].share - 0.5) < 1e-6)
+assert.ok(Math.abs(zeroStats[1].share - 0.5) < 1e-6)

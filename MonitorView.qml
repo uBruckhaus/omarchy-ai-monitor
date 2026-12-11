@@ -662,6 +662,21 @@ PanelKeyCatcher {
     next[id] = !next[id]
     root.expanded = next
   }
+  function expandWorkInScope(scope, works, workId) {
+    var next = Object.assign({}, root.expanded)
+    if (scope) {
+      var clusters = Model.groupWorksByTopicCluster(works || [], [], scope === "today")
+      for (var i = 0; i < clusters.length; i++) {
+        var c = clusters[i]
+        if (c.totalWorks > 1 && c.works.some(function(w) { return w && w.id === workId })) {
+          next["cluster:" + scope + "::" + c.id] = true
+          break
+        }
+      }
+    }
+    next[workId] = !next[workId]
+    root.expanded = next
+  }
 
   // Running clocks (Today, and the wide Map's overview): one tick a second, only while they show.
   Timer {
@@ -1583,6 +1598,277 @@ PanelKeyCatcher {
     }
   }
 
+  // Collapsible card summarizing a cluster of tasks sharing a topic family
+  // (e.g. "Maprisma" grouping "Maprisma Settings", "Maprisma Screenshot", ...).
+  component TopicGroupCard: Rectangle {
+    id: groupCard
+    property var cluster: ({})
+    property string expandKey: ""
+    property bool twoColumns: false
+    property bool compact: false
+    property real rowGap: Style.space(8)
+    readonly property bool isOpen: root.expanded[groupCard.expandKey] === true
+    readonly property color gColor: root.groupColor(groupCard.cluster.group)
+    readonly property var subTopics: groupCard.cluster.subTopics || []
+    readonly property var previewSubs: groupCard.subTopics.length > 1 ? groupCard.subTopics.slice(0, 3) : []
+    readonly property int extraSubs: groupCard.subTopics.length > 3 ? groupCard.subTopics.length - 3 : 0
+    readonly property var agentsList: groupCard.cluster.agents || []
+
+    function shortSub(sub) {
+      var label = String(groupCard.cluster.label || "")
+      var prefix = label + " "
+      if (sub.length > prefix.length && sub.toLowerCase().indexOf(prefix.toLowerCase()) === 0)
+        return sub.slice(prefix.length).trim()
+      return sub
+    }
+
+    implicitHeight: groupCol.implicitHeight
+    height: implicitHeight
+    radius: root.corners.medium
+    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, headerMouse.containsMouse ? 0.08 : 0.05)
+    border.width: 1
+    border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+
+    Column {
+      id: groupCol
+      width: parent.width
+
+      Item {
+        id: headerBox
+        width: parent.width
+        height: headerInner.implicitHeight + Style.space(18)
+
+        Column {
+          id: headerInner
+          x: Style.space(12)
+          y: Style.space(9)
+          width: parent.width - Style.space(24)
+          spacing: Style.space(5)
+
+          Item {
+            width: parent.width
+            height: Math.max(clusterTitle.implicitHeight, rightMeta.implicitHeight)
+
+            Row {
+              anchors.left: parent.left
+              anchors.right: rightMeta.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(7)
+
+              Rectangle {
+                width: Style.space(8)
+                height: Style.space(8)
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: groupCard.gColor
+              }
+              Text {
+                id: clusterTitle
+                width: Math.max(0, parent.width - Style.space(15))
+                textFormat: Text.PlainText
+                text: String(groupCard.cluster.label || "")
+                elide: Text.ElideRight
+                color: root.fg
+                font.family: root.font
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+              }
+            }
+
+            Row {
+              id: rightMeta
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(8)
+
+              Rectangle {
+                radius: height / 2
+                color: Qt.rgba(groupCard.gColor.r, groupCard.gColor.g, groupCard.gColor.b, 0.2)
+                implicitWidth: countTxt.implicitWidth + Style.space(12)
+                implicitHeight: countTxt.implicitHeight + Style.space(4)
+                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                  id: countTxt
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: root.tn("worksN", groupCard.cluster.totalWorks || 0)
+                  color: root.fg
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: root.durationText(groupCard.cluster.totalSeconds || 0)
+                color: root.dim
+                font.family: root.font
+                font.pixelSize: Style.font.caption
+              }
+
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: groupCard.isOpen ? "▾" : "▸"
+                color: root.dim
+                font.family: root.font
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+
+          Flow {
+            visible: groupCard.previewSubs.length > 0 || groupCard.agentsList.length > 0
+            width: parent.width
+            spacing: Style.space(6)
+            Repeater {
+              model: groupCard.previewSubs
+              Rectangle {
+                required property var modelData
+                radius: Style.space(5)
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
+                implicitWidth: subTxt.implicitWidth + Style.space(10)
+                implicitHeight: subTxt.implicitHeight + Style.space(3)
+                Text {
+                  id: subTxt
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: groupCard.shortSub(String(modelData || ""))
+                  color: root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+              }
+            }
+            Text {
+              visible: groupCard.extraSubs > 0
+              textFormat: Text.PlainText
+              text: "+" + groupCard.extraSubs
+              color: root.dim
+              font.family: root.font
+              font.pixelSize: Style.font.caption
+            }
+            Row {
+              visible: groupCard.agentsList.length > 0
+              spacing: Style.space(4)
+              height: Style.font.caption + Style.space(3)
+              Repeater {
+                model: groupCard.agentsList
+                Rectangle {
+                  required property var modelData
+                  width: Style.space(7)
+                  height: Style.space(7)
+                  radius: width / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: Model.agentColor(modelData)
+                }
+              }
+            }
+          }
+        }
+
+        MouseArea {
+          id: headerMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.toggleExpanded(groupCard.expandKey)
+        }
+      }
+
+      Rectangle {
+        visible: groupCard.isOpen
+        width: parent.width
+        height: 1
+        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.1)
+      }
+
+      Item {
+        visible: groupCard.isOpen
+        width: parent.width
+        implicitHeight: visible ? nestedGrid.implicitHeight + Style.space(18) : 0
+        height: implicitHeight
+        WorkGrid {
+          id: nestedGrid
+          x: Style.space(10)
+          y: Style.space(9)
+          width: parent.width - Style.space(20)
+          twoColumns: groupCard.twoColumns
+          compact: groupCard.compact
+          rowGap: groupCard.rowGap
+          works: groupCard.isOpen ? (groupCard.cluster.works || []) : []
+        }
+      }
+    }
+  }
+
+  // Groups works into full-width collapsed TopicGroupCards (for >= 2 tasks)
+  // and 1/2-column WorkGrids for consecutive singletons.
+  component GroupedWorkList: Column {
+    id: groupedList
+    property var works: []
+    property string scopeKey: ""
+    property bool preserveOrder: false
+    property bool twoColumns: false
+    property bool compact: false
+    property real rowGap: Style.space(8)
+    readonly property var segments: {
+      var clusters = Model.groupWorksByTopicCluster(groupedList.works || [], [], groupedList.preserveOrder)
+      var out = []
+      var singletons = []
+      function flush() {
+        if (singletons.length === 0) return
+        out.push({ kind: "singletons", works: singletons.slice() })
+        singletons = []
+      }
+      for (var i = 0; i < clusters.length; i++) {
+        var c = clusters[i]
+        if (c.totalWorks === 1) {
+          singletons.push(c.works[0])
+        } else {
+          flush()
+          out.push({ kind: "cluster", cluster: c })
+        }
+      }
+      flush()
+      return out
+    }
+    spacing: groupedList.rowGap
+    Repeater {
+      model: groupedList.segments
+      Item {
+        id: segWrap
+        required property var modelData
+        width: groupedList ? groupedList.width : 0
+        implicitHeight: segWrap.modelData.kind === "cluster" ? groupItem.implicitHeight : singleGrid.implicitHeight
+        height: implicitHeight
+        TopicGroupCard {
+          id: groupItem
+          visible: segWrap.modelData.kind === "cluster"
+          width: parent.width
+          cluster: segWrap.modelData.kind === "cluster" ? segWrap.modelData.cluster : ({})
+          expandKey: segWrap.modelData.kind === "cluster"
+            ? ("cluster:" + groupedList.scopeKey + "::" + segWrap.modelData.cluster.id) : ""
+          twoColumns: groupedList.twoColumns
+          compact: groupedList.compact
+          rowGap: groupedList.rowGap
+        }
+        WorkGrid {
+          id: singleGrid
+          visible: segWrap.modelData.kind === "singletons"
+          width: parent.width
+          twoColumns: groupedList.twoColumns
+          compact: groupedList.compact
+          rowGap: groupedList.rowGap
+          works: segWrap.modelData.kind === "singletons" ? segWrap.modelData.works : []
+        }
+      }
+    }
+  }
+
   // The day from 0 to 24 h, one coloured block per work (colour = agent). On a
   // wide panel: a taller bar, overlapping works in two lanes, 3-hour guides, the
   // title inside blocks wide enough for it, and a click opens the work's card.
@@ -1590,9 +1876,11 @@ PanelKeyCatcher {
   component DayTimeline: Item {
     id: timeline
     property var works: []
+    property var clusterWorks: timeline.works
     property string day: ""
     property real nowMs: 0
     property bool wideMode: false
+    property string expandScope: ""
     // Hidden pages build no blocks (a live resize would rebuild them all).
     readonly property var blocks: timeline.visible ? Model.dayBlocks(timeline.works, timeline.day, timeline.nowMs, timeline.wideMode) : []
     readonly property int lanes: timeline.blocks.length > 0 ? timeline.blocks[0].lanes : 1
@@ -1647,7 +1935,8 @@ PanelKeyCatcher {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: timeline.wideMode ? Qt.PointingHandCursor : Qt.ArrowCursor
-            onClicked: if (timeline.wideMode && block.modelData.work.id) root.toggleExpanded(block.modelData.work.id)
+            onClicked: if (timeline.wideMode && block.modelData.work.id)
+              root.expandWorkInScope(timeline.expandScope, timeline.clusterWorks, block.modelData.work.id)
           }
           PanelToolTip {
             visible: blockMouse.containsMouse
@@ -4156,9 +4445,11 @@ PanelKeyCatcher {
             visible: root.wide && root.liveWorks.length + root.doneToday.length > 0
             width: todayPage.width
             works: root.liveWorks.concat(root.doneToday)
+            clusterWorks: root.doneToday
             day: root.todayDay
             nowMs: root.minuteMs
             wideMode: true
+            expandScope: "today"
           }
 
           PanelSectionHeader { text: root.t("runningNow").toUpperCase(); foreground: root.fg; fontFamily: root.font }
@@ -4190,9 +4481,11 @@ PanelKeyCatcher {
             width: parent.width
             text: root.t("nothingFinished")
           }
-          WorkGrid {
+          GroupedWorkList {
             visible: root.doneToday.length > 0
             width: todayPage.width
+            scopeKey: "today"
+            preserveOrder: true
             twoColumns: root.wide
             works: root.doneToday
           }
@@ -4484,11 +4777,13 @@ PanelKeyCatcher {
                 day: dayBlock.modelData.day
                 nowMs: root.minuteMs
                 wideMode: root.wide
+                expandScope: dayBlock.modelData.day
               }
 
-              WorkGrid {
+              GroupedWorkList {
                 visible: dayBlock.works.length > 0
                 width: dayBlock.width
+                scopeKey: dayBlock.modelData.day
                 twoColumns: root.wide
                 compact: !root.wide
                 rowGap: dayBlock.spacing
@@ -4660,14 +4955,56 @@ PanelKeyCatcher {
               spacing: Style.space(8)
               PanelSectionHeader { text: root.t("byTopic").toUpperCase(); foreground: root.fg; fontFamily: root.font }
               Repeater {
-                model: root.statsView.by_topic || []
-                Meter {
+                model: Model.clusterTopicStats(root.statsView.by_topic || [], [], root.statsView.totals)
+                Column {
+                  id: topicClusterRow
                   required property var modelData
+                  readonly property var subRows: topicClusterRow.modelData.rows || []
+                  readonly property bool expandable: topicClusterRow.subRows.length > 1
+                  readonly property string expandKey: "stats-topic:" + topicClusterRow.modelData.id
+                  readonly property bool isExpanded: root.expanded[topicClusterRow.expandKey] === true
+                  readonly property color barFill: topicClusterRow.modelData.color || root.groupColor(topicClusterRow.modelData.group)
                   width: topicShares ? topicShares.width : 0
-                  label: modelData.key
-                  value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
-                  fraction: modelData.share || 0
-                  fill: modelData.color || root.groupColor(modelData.group)
+                  spacing: Style.space(4)
+
+                  Item {
+                    width: parent.width
+                    height: topicClusterMeter.height
+                    Meter {
+                      id: topicClusterMeter
+                      width: parent.width
+                      label: (topicClusterRow.expandable ? (topicClusterRow.isExpanded ? "▾ " : "▸ ") : "")
+                        + topicClusterRow.modelData.label
+                        + (topicClusterRow.expandable ? (" (" + topicClusterRow.subRows.length + ")") : "")
+                      value: root.durationText(topicClusterRow.modelData.active_seconds) + " · " + root.tn("worksN", topicClusterRow.modelData.works || 0)
+                      fraction: topicClusterRow.modelData.share || 0
+                      fill: topicClusterRow.barFill
+                    }
+                    MouseArea {
+                      anchors.fill: parent
+                      visible: topicClusterRow.expandable
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.toggleExpanded(topicClusterRow.expandKey)
+                    }
+                  }
+
+                  Column {
+                    visible: topicClusterRow.expandable && topicClusterRow.isExpanded
+                    x: Style.space(14)
+                    width: Math.max(0, parent.width - Style.space(14))
+                    spacing: Style.space(5)
+                    Repeater {
+                      model: (topicClusterRow.expandable && topicClusterRow.isExpanded) ? topicClusterRow.subRows : []
+                      Meter {
+                        required property var modelData
+                        width: parent ? parent.width : 0
+                        label: modelData.key
+                        value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
+                        fraction: modelData.share || 0
+                        fill: modelData.color || root.groupColor(modelData.group)
+                      }
+                    }
+                  }
                 }
               }
             }

@@ -609,3 +609,350 @@ function signature(snapshot) {
   var tgroups = topicGroupsSignature(snapshot)
   return [today.day || "", ids(today.live), ids(today.done), totals.works || 0, tgroups].join("|")
 }
+
+// ------------------------------------------------------------------ topic clusters
+function _makeSet(list) {
+  var s = Object.create(null)
+  for (var i = 0; i < list.length; i++) s[list[i]] = 1
+  return s
+}
+
+var _PREFIX_STOPWORDS = _makeSet([
+  "the", "a", "an", "my", "new", "old", "all",
+  "fix", "add", "update", "general", "misc", "other",
+  "local", "linux", "home"
+])
+
+var _SUFFIX_STOPWORDS = _makeSet([
+  "the", "a", "an", "my", "new", "old", "all",
+  "fix", "add", "update", "general", "misc", "other",
+  "local", "linux", "home",
+  "review", "release", "releases", "setup", "test", "tests",
+  "monitor", "app", "apps", "cli", "ui", "bug", "task",
+  "work", "help", "info", "tool", "tools"
+])
+
+function _normGroupId(raw) {
+  var s = String(raw || "").trim()
+  return s === "" ? "uncategorised" : s
+}
+
+function _displayTopic(raw) {
+  var s = String(raw || "").trim()
+  return s === "" ? "General" : s
+}
+
+function _compareWorkRecency(a, b) {
+  var sa = String((a && a.started_at) || "")
+  var sb = String((b && b.started_at) || "")
+  if (sb !== sa) return sb < sa ? -1 : 1
+  var ia = String((a && a.id) || "")
+  var ib = String((b && b.id) || "")
+  if (ib !== ia) return ib < ia ? -1 : 1
+  return 0
+}
+
+function _standaloneKnownMap(knownTopics) {
+  var out = Object.create(null)
+  ;(knownTopics || []).forEach(function(raw) {
+    var display = String(raw || "").trim()
+    if (display === "") return
+    var key = topicKey(display)
+    var tokens = key.split(/\s+/)
+    if (tokens.length === 1 && key.length >= 3 && !_SUFFIX_STOPWORDS[key]) {
+      if (!out[key]) out[key] = display
+    }
+  })
+  return out
+}
+
+function _buildTopicClusters(topicsMap, standaloneKnown) {
+  var keys = Object.keys(topicsMap)
+  var byFirst = Object.create(null)
+  keys.forEach(function(key) {
+    var tokens = key.split(/\s+/)
+    var first = tokens[0] || ""
+    if (first.length >= 2 && !_PREFIX_STOPWORDS[first]) {
+      if (!byFirst[first]) byFirst[first] = []
+      byFirst[first].push(key)
+    }
+  })
+
+  var familyRoots = Object.create(null)
+  Object.keys(byFirst).forEach(function(first) {
+    if (byFirst[first].length >= 2) familyRoots[first] = true
+  })
+
+  var standalone = Object.assign(Object.create(null), standaloneKnown)
+  keys.forEach(function(key) {
+    var tokens = key.split(/\s+/)
+    if (tokens.length === 1 && key.length >= 3 && !_SUFFIX_STOPWORDS[key]) {
+      standalone[key] = topicsMap[key].display
+    }
+  })
+
+  var keyToRoot = Object.create(null)
+  var rootMembers = Object.create(null)
+  keys.forEach(function(key) {
+    var tokens = key.split(/\s+/)
+    var first = tokens[0] || key
+    var last = tokens[tokens.length - 1] || key
+    var root = familyRoots[first]
+      ? first
+      : (tokens.length >= 2 && standalone[last] ? last : key)
+    keyToRoot[key] = root
+    if (!rootMembers[root]) rootMembers[root] = []
+    rootMembers[root].push(key)
+  })
+
+  var rootLabel = Object.create(null)
+  Object.keys(rootMembers).forEach(function(root) {
+    var members = rootMembers[root]
+    if (topicsMap[root]) {
+      rootLabel[root] = topicsMap[root].display
+    } else if (standalone[root] && members.length > 1) {
+      rootLabel[root] = standalone[root]
+    } else if (members.length === 1) {
+      var only = members[0]
+      rootLabel[root] = (root !== only && standalone[root])
+        ? standalone[root]
+        : topicsMap[only].display
+    } else {
+      members.sort(function(a, b) {
+        var wa = topicsMap[a].weight
+        var wb = topicsMap[b].weight
+        if (wb !== wa) return wb - wa
+        var da = topicsMap[a].display
+        var db = topicsMap[b].display
+        return da < db ? -1 : da > db ? 1 : 0
+      })
+      rootLabel[root] = topicsMap[members[0]].display.split(/\s+/)[0]
+    }
+  })
+
+  var mapping = Object.create(null)
+  keys.forEach(function(key) {
+    var root = keyToRoot[key]
+    mapping[key] = { rootKey: root, label: rootLabel[root] }
+  })
+  return mapping
+}
+
+function _dominantGroup(groupTotals) {
+  var ids = Object.keys(groupTotals)
+  if (ids.length === 0) return "uncategorised"
+  ids.sort(function(a, b) {
+    var ga = groupTotals[a]
+    var gb = groupTotals[b]
+    if (gb.secs !== ga.secs) return gb.secs - ga.secs
+    if (gb.count !== ga.count) return gb.count - ga.count
+    var aUncat = a === "uncategorised" ? 1 : 0
+    var bUncat = b === "uncategorised" ? 1 : 0
+    if (aUncat !== bUncat) return aUncat - bUncat
+    return a < b ? -1 : a > b ? 1 : 0
+  })
+  return ids[0]
+}
+
+// Groups finished works into deterministic collapsible topic clusters.
+// Pass preserveOrder=true (e.g. Today's finished list) to keep input completion order.
+function groupWorksByTopicCluster(works, knownTopics, preserveOrder) {
+  if (!Array.isArray(works) || works.length === 0) return []
+  var standaloneKnown = _standaloneKnownMap(knownTopics)
+
+  var topicDisplays = Object.create(null)
+  works.forEach(function(w) {
+    var display = _displayTopic(w && w.topic)
+    var key = topicKey(display)
+    if (!topicDisplays[key]) topicDisplays[key] = Object.create(null)
+    topicDisplays[key][display] = (topicDisplays[key][display] || 0) + 1
+  })
+
+  var summary = Object.create(null)
+  Object.keys(topicDisplays).forEach(function(key) {
+    var variants = Object.keys(topicDisplays[key]).map(function(d) {
+      return { display: d, count: topicDisplays[key][d] }
+    })
+    variants.sort(function(a, b) {
+      if (b.count !== a.count) return b.count - a.count
+      return a.display < b.display ? -1 : a.display > b.display ? 1 : 0
+    })
+    var total = variants.reduce(function(s, v) { return s + v.count }, 0)
+    summary[key] = { display: variants[0].display, weight: total }
+  })
+
+  var mapping = _buildTopicClusters(summary, standaloneKnown)
+  var bucketWorks = Object.create(null)
+  var bucketLabel = Object.create(null)
+  works.forEach(function(w) {
+    var display = _displayTopic(w && w.topic)
+    var key = topicKey(display)
+    var info = mapping[key]
+    var id = info.rootKey
+    if (!bucketWorks[id]) bucketWorks[id] = []
+    bucketWorks[id].push(w)
+    if (!bucketLabel[id]) bucketLabel[id] = info.label
+  })
+
+  var clusters = Object.keys(bucketWorks).map(function(id) {
+    var sorted = bucketWorks[id].slice()
+    if (!preserveOrder) sorted.sort(_compareWorkRecency)
+    var totalSeconds = 0
+    var groupTotals = Object.create(null)
+    var subCounts = Object.create(null)
+    var subDisplay = Object.create(null)
+    var seenAgents = Object.create(null)
+    var agents = []
+
+    sorted.forEach(function(w) {
+      var secs = Number(w && w.active_seconds) || 0
+      totalSeconds += secs
+      var g = _normGroupId(w && w.group)
+      if (!groupTotals[g]) groupTotals[g] = { secs: 0, count: 0 }
+      groupTotals[g].secs += secs
+      groupTotals[g].count += 1
+      var d = _displayTopic(w && w.topic)
+      var k = topicKey(d)
+      subCounts[k] = (subCounts[k] || 0) + 1
+      if (!subDisplay[k]) subDisplay[k] = d
+      var agent = String((w && w.agent) || "").trim()
+      if (agent !== "" && !seenAgents[agent.toLowerCase()]) {
+        seenAgents[agent.toLowerCase()] = true
+        agents.push(agent)
+      }
+    })
+
+    var subKeys = Object.keys(subCounts).sort(function(a, b) {
+      if (subCounts[b] !== subCounts[a]) return subCounts[b] - subCounts[a]
+      return subDisplay[a] < subDisplay[b] ? -1 : subDisplay[a] > subDisplay[b] ? 1 : 0
+    })
+
+    return {
+      id: id,
+      rootKey: id,
+      label: bucketLabel[id],
+      group: _dominantGroup(groupTotals),
+      works: sorted,
+      totalWorks: sorted.length,
+      totalSeconds: totalSeconds,
+      subTopics: subKeys.map(function(k) { return subDisplay[k] }),
+      agents: agents
+    }
+  })
+
+  if (!preserveOrder) {
+    clusters.sort(function(a, b) { return _compareWorkRecency(a.works[0], b.works[0]) })
+  }
+  return clusters
+}
+
+// Groups Stats by_topic rows into deterministic collapsible topic clusters.
+// Optional totals ({ active_seconds, works }) prevents truncated lists from overstating shares.
+function clusterTopicStats(rows, knownTopics, totals) {
+  if (!Array.isArray(rows) || rows.length === 0) return []
+  var standaloneKnown = _standaloneKnownMap(knownTopics)
+
+  var rowSeconds = 0
+  var rowWorks = 0
+  var topics = Object.create(null)
+
+  rows.forEach(function(r) {
+    var display = _displayTopic(r && r.key)
+    var key = topicKey((r && r.topic_key) || display)
+    var secs = Number(r && r.active_seconds) || 0
+    var w = Number(r && r.works) || 0
+    rowSeconds += secs
+    rowWorks += w
+    var weight = secs > 0 ? secs : (w > 0 ? w : 1)
+    var prev = topics[key]
+    if (!prev || weight > prev.weight) {
+      topics[key] = { display: display, weight: (prev ? prev.weight : 0) + weight }
+    } else {
+      topics[key] = { display: prev.display, weight: prev.weight + weight }
+    }
+  })
+
+  var totSecs = totals && Number(totals.active_seconds)
+  var totWorks = totals && Number(totals.works)
+  var grandSeconds = (totSecs >= rowSeconds) ? totSecs : rowSeconds
+  var grandWorks = (totWorks >= rowWorks) ? totWorks : rowWorks
+
+  var mapping = _buildTopicClusters(topics, standaloneKnown)
+  var bucketRows = Object.create(null)
+  var bucketLabel = Object.create(null)
+  rows.forEach(function(r) {
+    var display = _displayTopic(r && r.key)
+    var key = topicKey((r && r.topic_key) || display)
+    var info = mapping[key]
+    var id = info.rootKey
+    if (!bucketRows[id]) bucketRows[id] = []
+    bucketRows[id].push(r)
+    if (!bucketLabel[id]) bucketLabel[id] = info.label
+  })
+
+  var clusters = Object.keys(bucketRows).map(function(id) {
+    var subRows = bucketRows[id].slice().sort(function(a, b) {
+      var sa = Number(a && a.active_seconds) || 0
+      var sb = Number(b && b.active_seconds) || 0
+      if (sb !== sa) return sb - sa
+      var wa = Number(a && a.works) || 0
+      var wb = Number(b && b.works) || 0
+      if (wb !== wa) return wb - wa
+      var da = _displayTopic(a && a.key)
+      var db = _displayTopic(b && b.key)
+      return da < db ? -1 : da > db ? 1 : 0
+    })
+
+    var secs = 0
+    var w = 0
+    var groupTotals = Object.create(null)
+    var dominantColor = ""
+    var dominantColorSecs = -1
+    subRows.forEach(function(r) {
+      var rSecs = Number(r && r.active_seconds) || 0
+      var rWorks = Number(r && r.works) || 0
+      secs += rSecs
+      w += rWorks
+      var g = _normGroupId(r && r.group)
+      if (!groupTotals[g]) groupTotals[g] = { secs: 0, count: 0 }
+      groupTotals[g].secs += rSecs
+      groupTotals[g].count += rWorks
+      if (r && r.color && rSecs > dominantColorSecs) {
+        dominantColorSecs = rSecs
+        dominantColor = r.color
+      }
+    })
+
+    var share = grandSeconds > 0
+      ? Math.min(1, Math.max(0, secs / grandSeconds))
+      : (grandWorks > 0 ? Math.min(1, Math.max(0, w / grandWorks)) : 0)
+
+    var enrichedRows = subRows.map(function(r) {
+      var rSecs = Number(r && r.active_seconds) || 0
+      var rWorks = Number(r && r.works) || 0
+      var rShare = grandSeconds > 0
+        ? Math.min(1, Math.max(0, rSecs / grandSeconds))
+        : (grandWorks > 0 ? Math.min(1, Math.max(0, rWorks / grandWorks)) : 0)
+      return Object.assign({}, r, { share: rShare })
+    })
+
+    return {
+      id: id,
+      rootKey: id,
+      label: bucketLabel[id],
+      group: _dominantGroup(groupTotals),
+      color: dominantColor,
+      rows: enrichedRows,
+      works: w,
+      active_seconds: secs,
+      share: share
+    }
+  })
+
+  clusters.sort(function(a, b) {
+    if (b.active_seconds !== a.active_seconds) return b.active_seconds - a.active_seconds
+    if (b.works !== a.works) return b.works - a.works
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+  return clusters
+}

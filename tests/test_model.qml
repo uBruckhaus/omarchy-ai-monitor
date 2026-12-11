@@ -192,6 +192,46 @@ Item {
             check(gCompat.hubR === 36 && Math.abs(gCompat.cx - 205) < 1e-9 && Math.abs(gCompat.cy - 150) < 1e-9 && gCompat.height === 300,
                   "mapGeometry 3-arg backward compatibility")
 
+            // 6. Topic clustering for Today/History and Stats by_topic.
+            const wc = M.groupWorksByTopicCluster([
+                { id: "w1", topic: "Maprisma Settings", group: "system", agent: "Antigravity", active_seconds: 180, started_at: "2026-12-11T15:00:00Z" },
+                { id: "w2", topic: "Maprisma Screenshot", group: "coding", agent: "Claude Code", active_seconds: 1200, started_at: "2026-12-11T13:00:00Z" },
+                { id: "w3", topic: "Gaming", group: "uncategorised", agent: "Antigravity", active_seconds: 60, started_at: "2026-12-11T16:00:00Z" },
+                { id: "w4", topic: "Linux Gaming", group: "uncategorised", agent: "Antigravity", active_seconds: 480, started_at: "2026-12-11T14:30:00Z" },
+                { id: "w5", topic: "Home Assistant", group: "home", agent: "Antigravity", active_seconds: 100, started_at: "2026-12-11T10:00:00Z" },
+                { id: "w6", topic: "Home Renovation", group: "personal", agent: "Antigravity", active_seconds: 100, started_at: "2026-12-11T09:00:00Z" }
+            ])
+            check(wc.map(function(x) { return x.label }).join(",") === "Gaming,Maprisma,Home Assistant,Home Renovation",
+                  "groupWorksByTopicCluster labels")
+            check(wc[0].totalWorks === 2 && wc[0].totalSeconds === 540, "Gaming cluster aggregates Linux Gaming")
+            check(wc[1].totalWorks === 2 && wc[1].group === "coding", "Maprisma cluster dominant group")
+
+            const sc = M.clusterTopicStats([
+                { key: "Maprisma", works: 79, active_seconds: 77760, group: "coding", color: "#4dd6c8" },
+                { key: "Maprisma Kit", works: 31, active_seconds: 23940, group: "coding", color: "#4dd6c8" },
+                { key: "AI Monitor", works: 32, active_seconds: 18480, group: "coding", color: "#4dd6c8" }
+            ])
+            check(sc.length === 2 && sc[0].label === "Maprisma" && sc[0].works === 110, "clusterTopicStats merges Maprisma family")
+
+            const zc = M.clusterTopicStats([
+                { key: "Maprisma Settings", works: 3, active_seconds: 0 },
+                { key: "Maprisma Mail", works: 1, active_seconds: 0 },
+                { key: "Research", works: 4, active_seconds: 0 }
+            ])
+            check(zc.length === 2 && Math.abs(zc[0].share - 0.5) < 1e-6, "clusterTopicStats zero-duration fallback")
+
+            // Prototype-key safety (constructor / toString must never collide with Object.prototype).
+            const pc = M.groupWorksByTopicCluster([
+                { id: "p1", topic: "Setup Constructor", active_seconds: 60, started_at: "2026-12-11T10:00:00Z" },
+                { id: "p2", topic: "Constructor", active_seconds: 60, started_at: "2026-12-11T11:00:00Z" }
+            ])
+            check(pc.length === 1 && pc[0].totalWorks === 2, "prototype-safe work clustering")
+            const ps = M.clusterTopicStats([
+                { key: "Constructor", works: 2, active_seconds: 120 },
+                { key: "toString", works: 1, active_seconds: 60 }
+            ])
+            check(ps.length === 2, "prototype-safe stats clustering")
+
             if (failures === 0) {
                 console.log("Model.js (QML): all checks passed (" + fixture.regex_syntax.length + " regex_syntax cases)")
             }
