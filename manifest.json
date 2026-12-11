@@ -4,7 +4,7 @@
   "name": "AI Monitor",
   "version": "0.2.5",
   "author": "uBruckhaus",
-  "description": "A simple diary of what your AI assistants do for you, in plain words. Drag Claude Code, Antigravity, Gemini CLI, OpenCode, Copilot CLI, LM Studio or Pi onto a map (plus installed Maprisma add-ons automatically) to track today's work, history, time, tokens and payment type. Define custom topic groups and rules for reporting, group trends, History sorting and Markdown or CSV exports. Private topics stay private. Opens from the bar or as a window.",
+  "description": "A simple diary of what your AI assistants do for you, in plain words. Drag Claude Code, Antigravity, Gemini CLI, OpenCode, Copilot CLI, LM Studio or Pi onto a map (plus installed Maprisma add-ons) to track live work, timelines and stats. Collapsible topic group cards summarize related tasks in Today, History and Stats, alongside custom topic groups, rules, and Markdown/CSV export. Private topics stay private. Opens from the bar or as a window.",
   "kinds": [
     "bar-widget"
   ],
