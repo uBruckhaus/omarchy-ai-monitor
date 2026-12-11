@@ -63,9 +63,15 @@ class ConnectTestCase(unittest.TestCase):
 
     def _guarded(self, name, real):
         def wrapper(*args, **kwargs):
+            dir_fd = kwargs.get("dir_fd")
             for arg in args[:2]:
                 if isinstance(arg, (str, bytes, os.PathLike)) and not isinstance(arg, int):
-                    path = os.path.abspath(os.fsdecode(arg))
+                    raw = os.fsdecode(arg)
+                    if dir_fd is not None and not os.path.isabs(raw):
+                        base = os.readlink(f"/proc/self/fd/{dir_fd}")
+                        path = os.path.abspath(os.path.join(base, raw))
+                    else:
+                        path = os.path.abspath(raw)
                     if not (path == self.root or path.startswith(self.root + os.sep)):
                         self.violations.append((name, path))
                     break
@@ -1042,13 +1048,41 @@ class DynamicAddonsTest(ConnectTestCase):
         with open(self.p(".dottedtoml/config.toml"), "w") as fh:
             fh.write('[a.b.ai-monitor]\ncommand = "/bin/true"\nargs = []\n')
 
+        # Hostile keys (newline injection, dots-only, deep nesting) must be rejected.
+        for bad_id, bad_key in (
+            ("badkey1", "mcp\\n[evil]"),
+            ("badkey2", "..."),
+            ("badkey3", ".".join(["a"] * 12)),
+        ):
+            d = os.path.join(addons, f"agent-{bad_id}")
+            os.makedirs(d, mode=0o700)
+            with open(os.path.join(d, "agent.toml"), "w") as fh:
+                fh.write(f'command = "{bad_id}"\nname = "{bad_id}"\ndata = ["~/.{bad_id}"]\n\n[mcp]\npath = "~/.{bad_id}/cfg.toml"\nformat = "toml"\nkey = "{bad_key}"\n')
+            os.makedirs(self.p(f".{bad_id}"), mode=0o700)
+
+        # Deeply nested json-manual file must not crash detect() with RecursionError.
+        os.makedirs(os.path.join(addons, "agent-deepjson"), mode=0o700)
+        with open(os.path.join(addons, "agent-deepjson", "agent.toml"), "w") as fh:
+            fh.write('command = "deepjson"\nname = "DeepJson"\ndata = ["~/.deepjson"]\n\n[mcp]\npath = "~/.deepjson/cfg.json"\nkey = "mcp.servers"\nwrite = "hook"\n')
+        os.makedirs(self.p(".deepjson"), mode=0o700)
+        with open(self.p(".deepjson/cfg.json"), "w") as fh:
+            fh.write("[" * 2000 + "]" * 2000)
+
         ids1 = [a["id"] for a in connect.detect(home=self.home)]
         self.assertNotIn("cursor-agent", ids1)
         self.assertNotIn("evil", ids1)
         self.assertNotIn("weirdfmt", ids1)
+        self.assertNotIn("badkey1", ids1)
+        self.assertNotIn("badkey2", ids1)
+        self.assertNotIn("badkey3", ids1)
+        self.assertIn("deepjson", ids1)
+        self.assertFalse(self.entry("deepjson")["connected"])
         self.assertIn("dottedtoml", ids1)
         self.assertTrue(self.entry("dottedtoml")["connected"])
         self.assertIn("openclaw", ids1)
+
+        # Trailing newline in agent ID is rejected.
+        self.assertFalse(connect.store.is_valid_agent_id("cursor\n"))
         self.assertTrue(self.entry("openclaw")["connected"])
         self.assertEqual(self.entry("openclaw")["mode"], "manual")
         self.assertIn('"servers"', connect.guide("openclaw", home=self.home)["config_snippet"])

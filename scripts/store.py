@@ -261,12 +261,12 @@ LABEL_PATTERNS = (
     ("Pi", re.compile(r"^pi(?:[\s_-]+(?:coding[\s_-]*)?agent)?$", re.I)),
 )
 
-_DYNAMIC_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+_DYNAMIC_AGENT_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,39}\Z")
 
 
 def is_valid_agent_id(agent_id) -> bool:
     """Whether agent_id is a safe normalized identifier (built-in or dynamic)."""
-    return isinstance(agent_id, str) and bool(_DYNAMIC_AGENT_ID_RE.match(agent_id))
+    return isinstance(agent_id, str) and bool(_DYNAMIC_AGENT_ID_RE.fullmatch(agent_id))
 
 
 def normalize_agent_slug(name) -> str | None:

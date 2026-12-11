@@ -213,7 +213,8 @@ To remove it:
 
 1. **Disconnect your agents first** (Map → drag each agent away, or press
    Disconnect). Otherwise their settings keep an `ai-monitor` entry that points
-   to the removed plugin folder. For Codex and Goose, delete the lines you
+   to the removed plugin folder. For Codex, Goose and any hand-configured
+   add-on agents, delete the lines you
    pasted.
 2. `omarchy plugin remove ubruckhaus.ai-monitor`
 3. Delete what AI Monitor kept, if you want to:
@@ -241,7 +242,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | `/proc/self/stat` | when an agent starts its AI Monitor server | the server's own start time, to tell its tasks apart |
 | file names in `~/.config/omarchy/theme-manager` and `~/.local/state/omarchy/toggles/hypr` | while the bar runs (the folders are watched) | whether the panel should be see-through (only the names `popup-glass`, `window-glassy.lua`, `window-opaque.lua`; no content) |
 | `PATH` and the agents' own folders (`~/.claude`, `~/.gemini/antigravity-cli`, `~/.config/opencode`, `~/.copilot`, `~/.lmstudio`, `~/.codex`, `~/.config/goose`, `~/.pi/agent`, plus any data folders declared by trusted Maprisma add-ons) | while the panel is open | is the agent installed? |
-| `~/.local/lib/maprisma/addons/agent-*/agent.toml` and `/usr/share/maprisma/addons/agent-*/agent.toml` (max 64 KiB each, non-symlink regular files owned by your account or root inside non-group/other-writable directories) | while the panel is open, and when changing agent connections or billing | discovers installed Maprisma agent add-ons dynamically (only `[mcp]` path/format/key/shape under `~` or `$XDG_CONFIG_HOME`, `command`, `name`/`label`, and `data`) |
+| `~/.local/lib/maprisma/addons/agent-*/agent.toml` and `/usr/share/maprisma/addons/agent-*/agent.toml` (max 64 KiB each, non-symlink regular files owned by your account or root inside non-group/other-writable directories) | while the panel is open, and when changing agent connections or billing | discovers installed Maprisma agent add-ons dynamically (only `[mcp]` path/format/key/shape/write under `~` or `$XDG_CONFIG_HOME`, `command`, `name`/`label`, and `data`) |
 | every agent MCP config and rule file in the table below (up to 8 MiB for `~/.claude.json`, 1 MiB for the others) | **only while the panel is open** (when it opens, and at most once a minute when the panel refreshes), and on Connect, Disconnect and Undo | is the `ai-monitor` entry and the rule block there? Nothing else from these files is kept, shown or exported. (`~/.claude/settings.json` is not read while the panel is open; it is read and updated only on Connect, Disconnect and Undo for Claude Code.) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | on Connect, Disconnect and Undo | what the last changes were |
 
@@ -315,7 +316,7 @@ for Claude Code):
 - **Undo** reverses the last connect or disconnect.
 - Symlinked, foreign-owned, group-writable or damaged settings files are not
   touched; the Map shows the reason instead. AI Monitor never changes the
-  agents set up by hand (Codex, Goose); you paste their texts yourself and
+  agents set up by hand (Codex, Goose, or manual add-on agents); you paste their texts yourself and
   delete them to disconnect.
 
 ## For developers
@@ -345,7 +346,7 @@ for Claude Code):
 - **Tests**:
 
   ```sh
-  python3 -m unittest tests.test_store tests.test_mcp_server tests.test_connect tests.test_reports tests.test_monitor
+  python3 -m unittest tests.test_store tests.test_mcp_server tests.test_connect tests.test_reports tests.test_monitor tests.test_shot_save
   node tests/test_model.js
   ```
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -148,16 +149,24 @@ _AGENTS = (
 AGENT_IDS = tuple(a["id"] for a in _AGENTS)
 
 _ADDON_TOML_MAX_BYTES = 64 * 1024
+_ADDON_MAX_PATH_LEN = 512
+_ADDON_MAX_DATA_DIRS = 16
+_ADDON_MAX_DISCOVERED = 64
 _SAFE_AUTO_JSON_SHAPES = frozenset(
     {"", "plain", "claude", "copilot", "opencode", "gemini", "antigravity", "omp"}
 )
+_SAFE_AUTO_WRITE_MODES = frozenset({"", "json", "file"})
+_MCP_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64}){0,7}\Z")
+_BARE_CMD_RE = re.compile(r"\A[A-Za-z0-9._+-]{1,64}\Z")
 
 
 def _parse_home_or_xdg_ref(raw, ctx):
     if not isinstance(raw, str):
         return None
     trimmed = raw.strip()
-    if not trimmed or "\x00" in trimmed:
+    if not trimmed or len(trimmed) > _ADDON_MAX_PATH_LEN:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in trimmed):
         return None
     if trimmed.startswith("~/.config/"):
         base, rel = "xdg", trimmed[len("~/.config/"):]
@@ -174,24 +183,51 @@ def _parse_home_or_xdg_ref(raw, ctx):
     return (base, norm)
 
 
-def _is_trusted_addon_dir(path: str) -> bool:
+def _open_trusted_dir_chain(base_dir: str, rel_parts: tuple[str, ...]) -> int | None:
+    """Walk base_dir/rel_parts with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, checking uid & mode at every step."""
+    if not os.path.isdir(os.path.join(base_dir, *rel_parts)):
+        return None
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    allowed_uids = (_euid(), 0)
     try:
-        st = os.lstat(path)
+        cur_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
     except OSError:
-        return False
-    if not stat.S_ISDIR(st.st_mode):
-        return False
-    if st.st_uid not in (_euid(), 0):
-        return False
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        return False
-    return True
-
-
-def _read_addon_toml_safe(path: str):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        return None
     try:
-        fd = os.open(path, flags)
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            os.close(cur_fd)
+            return None
+        for part in rel_parts:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError:
+                os.close(cur_fd)
+                return None
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                os.close(cur_fd)
+                return None
+        return cur_fd
+    except OSError:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        return None
+
+
+def _read_addon_toml_at(dir_fd: int, filename: str):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
     except OSError:
         return None
     try:
@@ -204,10 +240,17 @@ def _read_addon_toml_safe(path: str):
             return None
         if st.st_size > _ADDON_TOML_MAX_BYTES:
             return None
-        raw = os.read(fd, _ADDON_TOML_MAX_BYTES + 1)
-        if len(raw) > _ADDON_TOML_MAX_BYTES:
-            return None
-        return raw.decode("utf-8")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _ADDON_TOML_MAX_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _ADDON_TOML_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     finally:
@@ -229,21 +272,25 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     dirs = []
     raw_dirs = data.get("data")
     if isinstance(raw_dirs, list):
-        for item in raw_dirs:
+        for item in raw_dirs[:_ADDON_MAX_DATA_DIRS]:
             ref = _parse_home_or_xdg_ref(item, ctx)
             if ref is not None:
                 dirs.append(ref)
 
     cmd = data.get("command")
-    bins = (cmd.strip(),) if isinstance(cmd, str) and cmd.strip() else ()
+    cmd_clean = cmd.strip() if isinstance(cmd, str) else ""
+    bins = (cmd_clean,) if _BARE_CMD_RE.fullmatch(cmd_clean) else ()
     label = data.get("label") or data.get("name") or agent_id
-    label = label.strip() if isinstance(label, str) and label.strip() else agent_id
+    label = label.strip()[:60] if isinstance(label, str) and label.strip() else agent_id
 
     fmt = str(mcp.get("format") or "json").strip().lower()
     raw_key = mcp.get("key")
-    key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else (
-        "mcp_servers" if fmt == "toml" else "mcpServers"
-    )
+    if raw_key is None or (isinstance(raw_key, str) and not raw_key.strip()):
+        key = "mcp_servers" if fmt == "toml" else "mcpServers"
+    elif isinstance(raw_key, str) and _MCP_KEY_RE.fullmatch(raw_key.strip()):
+        key = raw_key.strip()
+    else:
+        return None
     shape = str(mcp.get("shape") or "").strip().lower()
     write_mode = str(mcp.get("write") or "").strip().lower()
 
@@ -252,7 +299,11 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     elif fmt in ("yaml", "yml"):
         mode, style = "manual", "yaml"
     elif fmt in ("json", "claude"):
-        if write_mode == "hook" or "." in key or shape not in _SAFE_AUTO_JSON_SHAPES:
+        if (
+            write_mode not in _SAFE_AUTO_WRITE_MODES
+            or "." in key
+            or shape not in _SAFE_AUTO_JSON_SHAPES
+        ):
             mode, style = "manual", "json-manual"
         else:
             mode = "auto"
@@ -284,32 +335,51 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
 def _discover_dynamic_specs(ctx) -> list:
     seen = {a["id"] for a in _AGENTS}
     found = []
-    roots = [os.path.join(ctx.home, ".local", "lib", "maprisma", "addons")]
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    allowed_uids = (_euid(), 0)
+    roots = [(ctx.home, (".local", "lib", "maprisma", "addons"))]
     if not ctx.explicit_home:
-        roots.append("/usr/share/maprisma/addons")
-    for root in roots:
-        if not _is_trusted_addon_dir(root):
+        roots.append(("/", ("usr", "share", "maprisma", "addons")))
+    for base_dir, rel_parts in roots:
+        root_fd = _open_trusted_dir_chain(base_dir, rel_parts)
+        if root_fd is None:
             continue
         try:
-            names = sorted(os.listdir(root))
-        except OSError:
-            continue
-        for name in names:
-            if not name.startswith("agent-"):
+            try:
+                names = sorted(os.listdir(root_fd))
+            except OSError:
                 continue
-            agent_id = name[len("agent-"):]
-            if not store.is_valid_agent_id(agent_id) or agent_id in seen:
-                continue
-            entry_path = os.path.join(root, name)
-            if not _is_trusted_addon_dir(entry_path):
-                continue
-            text = _read_addon_toml_safe(os.path.join(entry_path, "agent.toml"))
-            if text is None:
-                continue
-            spec = _parse_addon_spec(agent_id, text, ctx)
-            if spec is not None:
-                seen.add(agent_id)
-                found.append(spec)
+            for name in names:
+                if len(found) >= _ADDON_MAX_DISCOVERED:
+                    break
+                if not name.startswith("agent-"):
+                    continue
+                agent_id = name[len("agent-"):]
+                if not store.is_valid_agent_id(agent_id) or agent_id in seen:
+                    continue
+                try:
+                    entry_fd = os.open(name, dir_flags, dir_fd=root_fd)
+                except OSError:
+                    continue
+                try:
+                    st = os.fstat(entry_fd)
+                    if (
+                        not stat.S_ISDIR(st.st_mode)
+                        or st.st_uid not in allowed_uids
+                        or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                    ):
+                        continue
+                    text = _read_addon_toml_at(entry_fd, "agent.toml")
+                finally:
+                    os.close(entry_fd)
+                if text is None:
+                    continue
+                spec = _parse_addon_spec(agent_id, text, ctx)
+                if spec is not None:
+                    seen.add(agent_id)
+                    found.append(spec)
+        finally:
+            os.close(root_fd)
     return found
 
 
@@ -1172,7 +1242,7 @@ def _manual_state(spec, ctx):
     if spec["style"] == "json-manual":
         try:
             cursor = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             return False, None
         for seg in spec["key"].split("."):
             if not seg:

@@ -1258,49 +1258,30 @@ PanelKeyCatcher {
   }
 
   // Single-line themed text field that cooperates with PanelKeyCatcher.
-  component PlainTextField: Rectangle {
+  // Uses KeyTextField (key-event-only, never a raw Qt Quick TextInput) so it never
+  // subscribes to unbounded Wayland clipboard updates in the shared shell.
+  component PlainTextField: Item {
     id: tf
     property string text: ""
     property string placeholder: ""
     property int maximumLength: 80
     signal edited(string value)
     signal accepted()
-    height: Style.font.caption + Style.space(12)
-    radius: root.corners.control
-    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
-    border.width: 1
-    border.color: input.activeFocus ? Commons.Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.22)
-    clip: true
-    Text {
-      visible: input.text === "" && tf.placeholder !== ""
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(8)
-      anchors.rightMargin: Style.space(8)
-      textFormat: Text.PlainText
-      text: tf.placeholder
-      elide: Text.ElideRight
-      color: root.dim
-      font.family: root.font
-      font.pixelSize: Style.font.caption
-    }
-    TextInput {
+    implicitHeight: Style.font.caption + Style.space(12)
+    height: implicitHeight
+    KeyTextField {
       id: input
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(8)
-      anchors.rightMargin: Style.space(8)
+      anchors.fill: parent
       text: tf.text
+      placeholderText: tf.placeholder
       maximumLength: tf.maximumLength
-      color: root.fg
-      selectionColor: Commons.Color.accent
-      selectedTextColor: Commons.Color.popups.background
-      font.family: root.font
-      font.pixelSize: Style.font.caption
-      selectByMouse: true
-      onTextEdited: tf.edited(text)
+      foreground: root.fg
+      accent: Commons.Color.accent
+      radius: root.corners.control
+      horizontalPadding: Style.space(8)
+      verticalPadding: Style.space(4)
+      font: Qt.font({ family: root.font, pixelSize: Style.font.caption })
+      onTextChanged: if (activeFocus && text !== tf.text) tf.edited(text)
       onAccepted: tf.accepted()
       onActiveFocusChanged: root.textInputActive = activeFocus
       Keys.onEscapePressed: {

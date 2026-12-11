@@ -337,13 +337,13 @@ function validateRegex(text) {
 function matchAgent(name) {
   var text = String(name || "")
   if (text === "") return ""
-  if (AGENTS[text]) return text
+  if (Object.prototype.hasOwnProperty.call(AGENTS, text)) return text
   for (var i = 0; i < ORDER.length; i++) if (AGENTS[ORDER[i]].pattern.test(text)) return ORDER[i]
   return ""
 }
 
 function initials(id, label) {
-  if (AGENTS[id]) return AGENTS[id].short
+  if (Object.prototype.hasOwnProperty.call(AGENTS, id)) return AGENTS[id].short
   var words = String(label || id || "?").replace(/[^A-Za-z0-9 ]/g, " ").trim().split(/\s+/)
   if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase()
   var word = words[0] || "?"
