@@ -862,8 +862,11 @@ def read_billing() -> dict:
     out = {}
     if not isinstance(billing, dict):
         return out
-    for key in BILLING_AGENT_IDS:
-        entry = billing.get(key)
+    for key, entry in billing.items():
+        if not isinstance(key, str):
+            continue
+        if key not in BILLING_AGENT_IDS and not store_module.is_valid_agent_id(key):
+            continue
         if not isinstance(entry, dict) or entry.get("type") not in store_module.BILLING_TYPES:
             continue
         plan = entry.get("plan") if entry.get("type") == "subscription" else None
@@ -2089,9 +2092,18 @@ class Monitor:
     def _cmd_billing(self, req_id, params: dict) -> dict:
         """How the user pays for an agent; new works of that agent copy it (store)."""
         agent = params.get("agent")
-        if not isinstance(agent, str) or agent not in BILLING_AGENT_IDS:
-            return self._result(req_id, "billing", False, "Unknown agent.")
         kind = params.get("type")
+        allowed = set(BILLING_AGENT_IDS)
+        conn = self._load_connect()
+        if conn is not None and hasattr(conn, "known_agent_ids"):
+            try:
+                allowed.update(conn.known_agent_ids())
+            except Exception:  # noqa: BLE001
+                pass
+        if not isinstance(agent, str) or (
+            agent not in allowed and not (kind is None and store_module.is_valid_agent_id(agent))
+        ):
+            return self._result(req_id, "billing", False, "Unknown agent.")
         if kind is not None and kind not in store_module.BILLING_TYPES:
             return self._result(req_id, "billing", False,
                                 "The payment type must be subscription, per_use, local, free or none.")

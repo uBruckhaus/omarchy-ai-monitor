@@ -14,10 +14,11 @@ var AGENTS = {
   copilot:  { short: "Co", color: "#56b6c2", pattern: /copilot/i },
   lmstudio: { short: "LM", color: "#e0b45e", pattern: /lm.?studio|(^|[^a-z])lms([^a-z]|$)/i },
   codex:    { short: "Cx", color: "#5fb38f", pattern: /codex/i },
-  goose:    { short: "Go", color: "#e06c75", pattern: /goose/i }
+  goose:    { short: "Go", color: "#e06c75", pattern: /goose/i },
+  pi:       { short: "Pi", color: "#4ec9b0", pattern: /^pi(?:[\s_-]+(?:coding[\s_-]*)?agent)?$/i }
 }
 // Checked in this order: Antigravity before Gemini (its client may mention Gemini).
-var ORDER = ["agy", "claude", "gemini", "opencode", "copilot", "lmstudio", "codex", "goose"]
+var ORDER = ["agy", "claude", "gemini", "opencode", "copilot", "lmstudio", "codex", "goose", "pi"]
 var EXTRA_COLORS = ["#c678dd", "#61afef", "#d19a66", "#98c379", "#be5046", "#7f848e"]
 
 // Topic group icons (docs/TOPIC-GROUPS.md §5) -> Nerd Font MDI glyphs.
@@ -360,8 +361,20 @@ function agentColor(name) {
 }
 
 // Works (from today.live) that belong to the agent with this id.
+function _agentSlug(name) {
+  var text = String(name || "").trim().toLowerCase()
+  if (!text) return ""
+  return text.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "")
+}
+
 function worksOf(works, id) {
-  return (works || []).filter(function(w) { return matchAgent(w.agent) === id })
+  var target = String(id || "").toLowerCase()
+  return (works || []).filter(function(w) {
+    var matched = matchAgent(w.agent)
+    if (matched) return matched === id
+    var slug = _agentSlug(w.agent)
+    return slug !== "" && slug === target
+  })
 }
 
 // Points on a circle for n nodes, the first at the top, going clockwise.

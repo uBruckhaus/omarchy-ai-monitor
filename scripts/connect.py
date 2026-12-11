@@ -140,19 +140,193 @@ _AGENTS = (
      "bins": ("goose",), "dirs": (("xdg", "goose"),),
      "config": ("xdg", "goose/config.yaml"), "key": "extensions", "style": "yaml",
      "rule": ("xdg", "goose/.goosehints"), "max": MAX_BYTES},
+    {"id": "pi", "label": "Pi", "mode": "auto",
+     "bins": ("pi",), "dirs": (("home", ".pi/agent"),),
+     "config": ("home", ".pi/agent/mcp.json"), "key": "mcpServers", "style": "pi",
+     "rule": ("home", ".pi/agent/AGENTS.md"), "max": MAX_BYTES},
 )
 AGENT_IDS = tuple(a["id"] for a in _AGENTS)
 
+_ADDON_TOML_MAX_BYTES = 64 * 1024
+_SAFE_AUTO_JSON_SHAPES = frozenset(
+    {"", "plain", "claude", "copilot", "opencode", "gemini", "antigravity", "omp"}
+)
 
-def _spec(agent_id) -> dict:
+
+def _parse_home_or_xdg_ref(raw, ctx):
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed or "\x00" in trimmed:
+        return None
+    if trimmed.startswith("~/.config/"):
+        base, rel = "xdg", trimmed[len("~/.config/"):]
+    elif trimmed.startswith("~/"):
+        base, rel = "home", trimmed[2:]
+    else:
+        return None
+    norm = os.path.normpath(rel)
+    if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
+        return None
+    resolved = ctx.path((base, norm))
+    if not _within(resolved, (ctx.home, ctx.xdg)):
+        return None
+    return (base, norm)
+
+
+def _is_trusted_addon_dir(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid not in (_euid(), 0):
+        return False
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return False
+    return True
+
+
+def _read_addon_toml_safe(path: str):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_uid not in (_euid(), 0):
+            return None
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return None
+        if st.st_size > _ADDON_TOML_MAX_BYTES:
+            return None
+        raw = os.read(fd, _ADDON_TOML_MAX_BYTES + 1)
+        if len(raw) > _ADDON_TOML_MAX_BYTES:
+            return None
+        return raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _parse_addon_spec(agent_id: str, text: str, ctx):
+    try:
+        data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, RecursionError):
+        return None
+    mcp = data.get("mcp")
+    if not isinstance(mcp, dict):
+        return None
+    config_ref = _parse_home_or_xdg_ref(mcp.get("path"), ctx)
+    if config_ref is None:
+        return None
+
+    dirs = []
+    raw_dirs = data.get("data")
+    if isinstance(raw_dirs, list):
+        for item in raw_dirs:
+            ref = _parse_home_or_xdg_ref(item, ctx)
+            if ref is not None:
+                dirs.append(ref)
+
+    cmd = data.get("command")
+    bins = (cmd.strip(),) if isinstance(cmd, str) and cmd.strip() else ()
+    label = data.get("label") or data.get("name") or agent_id
+    label = label.strip() if isinstance(label, str) and label.strip() else agent_id
+
+    fmt = str(mcp.get("format") or "json").strip().lower()
+    raw_key = mcp.get("key")
+    key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else (
+        "mcp_servers" if fmt == "toml" else "mcpServers"
+    )
+    shape = str(mcp.get("shape") or "").strip().lower()
+    write_mode = str(mcp.get("write") or "").strip().lower()
+
+    if fmt == "toml":
+        mode, style = "manual", "toml"
+    elif fmt in ("yaml", "yml"):
+        mode, style = "manual", "yaml"
+    elif fmt in ("json", "claude"):
+        if write_mode == "hook" or "." in key or shape not in _SAFE_AUTO_JSON_SHAPES:
+            mode, style = "manual", "json-manual"
+        else:
+            mode = "auto"
+            if shape == "claude" or fmt == "claude":
+                style = "claude"
+            elif shape == "copilot":
+                style = "copilot"
+            elif shape == "opencode":
+                style = "opencode"
+            else:
+                style = "plain"
+    else:
+        return None
+
+    return {
+        "id": agent_id,
+        "label": label,
+        "mode": mode,
+        "bins": bins,
+        "dirs": tuple(dirs),
+        "config": config_ref,
+        "key": key,
+        "style": style,
+        "rule": None,
+        "max": MAX_BYTES,
+    }
+
+
+def _discover_dynamic_specs(ctx) -> list:
+    seen = {a["id"] for a in _AGENTS}
+    found = []
+    roots = [os.path.join(ctx.home, ".local", "lib", "maprisma", "addons")]
+    if not ctx.explicit_home:
+        roots.append("/usr/share/maprisma/addons")
+    for root in roots:
+        if not _is_trusted_addon_dir(root):
+            continue
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for name in names:
+            if not name.startswith("agent-"):
+                continue
+            agent_id = name[len("agent-"):]
+            if not store.is_valid_agent_id(agent_id) or agent_id in seen:
+                continue
+            entry_path = os.path.join(root, name)
+            if not _is_trusted_addon_dir(entry_path):
+                continue
+            text = _read_addon_toml_safe(os.path.join(entry_path, "agent.toml"))
+            if text is None:
+                continue
+            spec = _parse_addon_spec(agent_id, text, ctx)
+            if spec is not None:
+                seen.add(agent_id)
+                found.append(spec)
+    return found
+
+
+def _spec(agent_id, ctx=None) -> dict:
     for spec in _AGENTS:
         if spec["id"] == agent_id:
             return spec
+    if ctx is not None and isinstance(agent_id, str):
+        for spec in _discover_dynamic_specs(ctx):
+            if spec["id"] == agent_id:
+                return spec
     raise ConnectError(f"Unknown agent: {str(agent_id)[:40]!r}.")
 
 
 class _Ctx:
     def __init__(self, home):
+        self.explicit_home = home is not None
         if home is None:
             self.home = os.path.abspath(os.path.expanduser("~"))
             xdg = os.environ.get("XDG_CONFIG_HOME", "")
@@ -197,6 +371,8 @@ def _entry(style: str) -> dict:
         return {"type": "local", "command": cmd[0], "args": cmd[1:], "tools": ["*"]}
     if style == "opencode":
         return {"type": "local", "command": cmd, "enabled": True}
+    if style == "pi":
+        return {"command": cmd[0], "args": cmd[1:], "exposure": "direct"}
     return {"command": cmd[0], "args": cmd[1:]}
 
 
@@ -993,12 +1169,30 @@ def _manual_state(spec, ctx):
         return False, str(exc)
     if not text:
         return False, None
+    if spec["style"] == "json-manual":
+        try:
+            cursor = json.loads(text)
+        except ValueError:
+            return False, None
+        for seg in spec["key"].split("."):
+            if not seg:
+                continue
+            if not isinstance(cursor, dict):
+                return False, None
+            cursor = cursor.get(seg)
+        return isinstance(cursor, dict) and SERVER_NAME in cursor, None
     if spec["style"] == "toml":
         try:
-            servers = tomllib.loads(text).get(spec["key"])
+            cursor = tomllib.loads(text)
         except (tomllib.TOMLDecodeError, RecursionError):
             return False, f"{ctx.show(path)} is not valid TOML."
-        return isinstance(servers, dict) and SERVER_NAME in servers, None
+        for seg in spec["key"].split("."):
+            if not seg:
+                continue
+            if not isinstance(cursor, dict):
+                return False, None
+            cursor = cursor.get(seg)
+        return isinstance(cursor, dict) and SERVER_NAME in cursor, None
     # YAML without a parser: an "ai-monitor:" key indented below a top-level "extensions:".
     inside = False
     for line in text.splitlines():
@@ -1059,9 +1253,20 @@ def _rule_shared_in_use(spec, ctx) -> bool:
 # --------------------------------------------------------------------------
 
 def detect(*, home=None) -> list:
-    """One entry per known agent, fixed order. Reads only; never changes a file."""
+    """Built-in agents plus any installed/connected dynamic Maprisma add-on agents. Reads only."""
     ctx = _Ctx(home)
-    return [_detect_one(spec, ctx) for spec in _AGENTS]
+    out = [_detect_one(spec, ctx) for spec in _AGENTS]
+    for spec in _discover_dynamic_specs(ctx):
+        det = _detect_one(spec, ctx)
+        if det["installed"] or det["connected"]:
+            out.append(det)
+    return out
+
+
+def known_agent_ids(*, home=None) -> tuple:
+    """Built-in agent IDs plus any dynamically discovered Maprisma add-on IDs."""
+    ctx = _Ctx(home)
+    return AGENT_IDS + tuple(spec["id"] for spec in _discover_dynamic_specs(ctx))
 
 
 def _do(spec, ctx, data, *, add_entry=False, add_rule=False, add_perms=False,
@@ -1139,8 +1344,8 @@ def _finish(spec, ctx, data, action, entry_changed, rule_changed, perms_changed,
 
 def connect(agent_id, *, with_rule=True, home=None) -> dict:
     """Add our MCP entry (and the rule block) for an auto agent; returns its detect() entry."""
-    spec = _spec(agent_id)
     ctx = _Ctx(home)
+    spec = _spec(agent_id, ctx)
     if spec["mode"] != "auto":
         raise ConnectError(f"{spec['label']} is connected by hand in this version. "
                            "Open the guide and follow the steps.")
@@ -1156,8 +1361,8 @@ def disconnect(agent_id, *, home=None) -> dict:
 
     When the rule block cannot be removed safely, the entry is still removed and
     the result carries a readable "warning"."""
-    spec = _spec(agent_id)
     ctx = _Ctx(home)
+    spec = _spec(agent_id, ctx)
     if spec["mode"] != "auto":
         raise ConnectError(f"{spec['label']} was connected by hand. To disconnect it, delete the "
                            "AI Monitor lines from its files again (see the guide).")
@@ -1173,7 +1378,7 @@ def undo(*, home=None):
     while data.journal:
         last = data.journal[-1]
         try:
-            spec = _spec(last.get("agent"))
+            spec = _spec(last.get("agent"), ctx)
         except ConnectError:
             data.pop()
             continue
@@ -1204,54 +1409,94 @@ def undo(*, home=None):
 
 
 def guide(agent_id, *, home=None) -> dict:
-    """Plain-language help: manual steps for Codex/Goose, 'what Connect changes' for the others."""
-    spec = _spec(agent_id)
+    """Plain-language help: manual steps for Codex/Goose/manual add-ons, 'what Connect changes' for auto."""
     ctx = _Ctx(home)
+    spec = _spec(agent_id, ctx)
     config = ctx.path(spec["config"])
     rule = ctx.path(spec["rule"])
     cmd = server_command()[0]
     label = spec["label"]
     if spec["style"] == "toml":
-        snippet = (f"[mcp_servers.{SERVER_NAME}]\n"
+        snippet = (f"[{spec['key']}.{SERVER_NAME}]\n"
                    f"command = {json.dumps(cmd, ensure_ascii=False)}\n"
                    "args = []\n")
         steps = [
             f"Open the file {config} in a text editor. If it does not exist yet, create it. "
             "The folder name starts with a dot, so your file manager may hide it.",
             "Copy the settings below, paste them at the end of the file and save it.",
-            f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
-            "at the end and save it.",
-            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
-            "for each task.",
-            "To disconnect later, delete the pasted lines from both files again.",
         ]
+        if rule is not None:
+            steps.append(
+                f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
+                "at the end and save it."
+            )
+        steps.append(
+            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
+            "for each task."
+        )
+        steps.append(
+            "To disconnect later, delete the pasted lines from both files again."
+            if rule is not None
+            else "To disconnect later, delete the pasted lines from the file again."
+        )
         return {"title": f"Connect {label} to AI Monitor", "steps": steps,
-                "config_snippet": snippet, "rule_text": RULE_BLOCK}
+                "config_snippet": snippet, "rule_text": RULE_BLOCK if rule is not None else ""}
     if spec["style"] == "yaml":
-        snippet = ("extensions:\n"
-                   f"  {SERVER_NAME}:\n"
-                   "    enabled: true\n"
-                   "    type: stdio\n"
-                   f"    name: {SERVER_NAME}\n"
-                   f"    cmd: {json.dumps(cmd, ensure_ascii=False)}\n"
-                   "    args: []\n"
-                   "    envs: {}\n"
-                   "    timeout: 300\n")
+        if spec["key"] == "extensions":
+            snippet = ("extensions:\n"
+                       f"  {SERVER_NAME}:\n"
+                       "    enabled: true\n"
+                       "    type: stdio\n"
+                       f"    name: {SERVER_NAME}\n"
+                       f"    cmd: {json.dumps(cmd, ensure_ascii=False)}\n"
+                       "    args: []\n"
+                       "    envs: {}\n"
+                       "    timeout: 300\n")
+        else:
+            snippet = (f"{spec['key']}:\n"
+                       f"  {SERVER_NAME}:\n"
+                       f"    command: {json.dumps(cmd, ensure_ascii=False)}\n"
+                       "    args: []\n")
         steps = [
             f"Open the file {config} in a text editor. If it does not exist yet, create it. "
             "The folder name starts with a dot, so your file manager may hide it.",
-            "If the file already has a line that says extensions:, paste the settings below "
+            f"If the file already has a line that says {spec['key']}:, paste the settings below "
             "without their first line, directly under that line. Otherwise paste all of them "
             "at the end of the file.",
             "Keep the spaces at the start of each line exactly as they are, then save the file.",
-            f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
-            "at the end and save it.",
-            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
-            "for each task.",
-            "To disconnect later, delete the pasted lines from both files again.",
         ]
+        if rule is not None:
+            steps.append(
+                f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
+                "at the end and save it."
+            )
+        steps.append(
+            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
+            "for each task."
+        )
+        steps.append(
+            "To disconnect later, delete the pasted lines from both files again."
+            if rule is not None
+            else "To disconnect later, delete the pasted lines from the file again."
+        )
         return {"title": f"Connect {label} to AI Monitor", "steps": steps,
-                "config_snippet": snippet, "rule_text": RULE_BLOCK}
+                "config_snippet": snippet, "rule_text": RULE_BLOCK if rule is not None else ""}
+    if spec["style"] == "json-manual":
+        nested = {SERVER_NAME: _entry("plain")}
+        for seg in reversed(spec["key"].split(".")):
+            if seg:
+                nested = {seg: nested}
+        snippet = json.dumps(nested, indent=2, ensure_ascii=False) + "\n"
+        return {
+            "title": f"Connect {label} to AI Monitor",
+            "steps": [
+                f'Open the file {config} in a text editor and add the "{SERVER_NAME}" entry under "{spec["key"]}".',
+                f"Close {label} and start it again. From now on it writes a short note to AI Monitor for each task.",
+                f'To disconnect later, remove the "{SERVER_NAME}" entry again.',
+            ],
+            "config_snippet": snippet,
+            "rule_text": "",
+        }
     snippet = json.dumps({spec["key"]: {SERVER_NAME: _entry(spec["style"])}},
                          indent=2, ensure_ascii=False) + "\n"
     where = f'Connect adds an entry named "{SERVER_NAME}" to the "{spec["key"]}" section of {config}'

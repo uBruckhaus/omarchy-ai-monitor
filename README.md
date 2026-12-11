@@ -76,9 +76,12 @@ another workspace; it opens at its last size, and Esc there only goes back.
    the task appears under **Today**.
 
 Agents that connect with one click: Claude Code, Antigravity, Gemini CLI,
-OpenCode, GitHub Copilot CLI and LM Studio. Codex and Goose are set up by hand:
-click them on the Map and their card shows two short texts with **Copy**
-buttons and where to paste them.
+OpenCode, GitHub Copilot CLI, LM Studio and Pi. Codex and Goose are set up by
+hand: click them on the Map and their card shows two short texts with **Copy**
+buttons and where to paste them. If Maprisma agent add-ons are installed on the
+computer, any installed or connected add-on agent also appears automatically on
+the Map (with one-click Connect for standard JSON configs, or copy-and-paste
+steps for TOML, YAML or hook-managed configs).
 
 ### What is stored
 
@@ -237,7 +240,8 @@ the clipboard (text is passed on stdin, never on a command line).
 | `/proc/<pid>/stat` of the process that opened a task | when the bar starts, then every 60 s while a task is open; also when an agent's AI Monitor server starts | is that agent still running? (only processes of your own account; it never sends them signals) |
 | `/proc/self/stat` | when an agent starts its AI Monitor server | the server's own start time, to tell its tasks apart |
 | file names in `~/.config/omarchy/theme-manager` and `~/.local/state/omarchy/toggles/hypr` | while the bar runs (the folders are watched) | whether the panel should be see-through (only the names `popup-glass`, `window-glassy.lua`, `window-opaque.lua`; no content) |
-| `PATH` and the agents' own folders (`~/.claude`, `~/.gemini/antigravity-cli`, `~/.config/opencode`, `~/.copilot`, `~/.lmstudio`, `~/.codex`, `~/.config/goose`) | while the panel is open | is the agent installed? |
+| `PATH` and the agents' own folders (`~/.claude`, `~/.gemini/antigravity-cli`, `~/.config/opencode`, `~/.copilot`, `~/.lmstudio`, `~/.codex`, `~/.config/goose`, `~/.pi/agent`, plus any data folders declared by trusted Maprisma add-ons) | while the panel is open | is the agent installed? |
+| `~/.local/lib/maprisma/addons/agent-*/agent.toml` and `/usr/share/maprisma/addons/agent-*/agent.toml` (max 64 KiB each, non-symlink regular files owned by your account or root inside non-group/other-writable directories) | while the panel is open, and when changing agent connections or billing | discovers installed Maprisma agent add-ons dynamically (only `[mcp]` path/format/key/shape under `~` or `$XDG_CONFIG_HOME`, `command`, `name`/`label`, and `data`) |
 | every agent MCP config and rule file in the table below (up to 8 MiB for `~/.claude.json`, 1 MiB for the others) | **only while the panel is open** (when it opens, and at most once a minute when the panel refreshes), and on Connect, Disconnect and Undo | is the `ai-monitor` entry and the rule block there? Nothing else from these files is kept, shown or exported. (`~/.claude/settings.json` is not read while the panel is open; it is read and updated only on Connect, Disconnect and Undo for Claude Code.) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | on Connect, Disconnect and Undo | what the last changes were |
 
@@ -295,6 +299,8 @@ for Claude Code):
 | LM Studio | `~/.lmstudio/mcp.json` (`mcpServers`) | none |
 | Codex (by hand) | `~/.codex/config.toml` (`[mcp_servers.ai-monitor]`) | `~/.codex/AGENTS.md` |
 | Goose (by hand) | `~/.config/goose/config.yaml` (`extensions.ai-monitor`) | `~/.config/goose/.goosehints` |
+| Pi | `~/.pi/agent/mcp.json` (`mcpServers`, with `"exposure": "direct"`) | `~/.pi/agent/AGENTS.md` |
+| Installed Maprisma agent add-ons (dynamic) | `[mcp].path` from `agent.toml` (bounded inside `~` or `$XDG_CONFIG_HOME`; one-click only for standard JSON configs, copy-and-paste for TOML, YAML, dotted-key, or hook-managed configs) | none |
 
 - Connect adds one entry named `ai-monitor`, a short rule block between
   `<!-- ai-monitor:start -->` and `<!-- ai-monitor:end -->`, and for Claude Code

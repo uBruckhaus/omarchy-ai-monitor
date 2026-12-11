@@ -228,6 +228,7 @@ AGENT_ALIASES = (
     ("lmstudio", re.compile(r"lm.?studio|(^|[^a-z])lms([^a-z]|$)", re.I)),
     ("codex", re.compile(r"codex", re.I)),
     ("goose", re.compile(r"goose", re.I)),
+    ("pi", re.compile(r"^pi(?:[\s_-]+(?:coding[\s_-]*)?agent)?$", re.I)),
 )
 
 # MCP client names (clientInfo.name) of the known agents -> the name people know.
@@ -241,6 +242,8 @@ CLIENT_LABELS = {
     "lmstudio": "LM Studio",
     "lm-studio": "LM Studio",
     "goose": "Goose",
+    "pi": "Pi",
+    "pi-coding-agent": "Pi",
 }
 
 
@@ -255,7 +258,24 @@ LABEL_PATTERNS = (
     ("LM Studio", re.compile(r"lm[\s_-]?studio", re.I)),
     ("Codex", re.compile(r"codex", re.I)),
     ("Goose", re.compile(r"^goose\b", re.I)),
+    ("Pi", re.compile(r"^pi(?:[\s_-]+(?:coding[\s_-]*)?agent)?$", re.I)),
 )
+
+_DYNAMIC_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+
+
+def is_valid_agent_id(agent_id) -> bool:
+    """Whether agent_id is a safe normalized identifier (built-in or dynamic)."""
+    return isinstance(agent_id, str) and bool(_DYNAMIC_AGENT_ID_RE.match(agent_id))
+
+
+def normalize_agent_slug(name) -> str | None:
+    """Normalize an agent display or MCP client name to a safe lowercase slug."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    text = name.strip()[:200].lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", text).strip("-")
+    return slug if is_valid_agent_id(slug) else None
 
 
 def agent_label(name):
@@ -1209,7 +1229,7 @@ def billing_for(agent) -> tuple:
 
     An unknown agent, a missing/unusable config or an unknown type give (None, None);
     the plan is kept only for subscriptions."""
-    key = agent_key(agent)
+    key = agent_key(agent) or normalize_agent_slug(agent)
     if key is None:
         return None, None
     config = _read_config()

@@ -20,8 +20,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import connect  # noqa: E402
 from connect import ConnectError  # noqa: E402
 
-AUTO = ("claude", "agy", "gemini", "opencode", "copilot", "lmstudio")
+AUTO = ("claude", "agy", "gemini", "opencode", "copilot", "lmstudio", "pi")
 MANUAL = ("codex", "goose")
+BUILTINS = ("claude", "agy", "gemini", "opencode", "copilot", "lmstudio", "codex", "goose", "pi")
 KEYS = {"id", "label", "mode", "installed", "connected", "rule", "config_path", "rule_path", "problem"}
 CMD = connect.server_command()
 
@@ -78,7 +79,8 @@ class ConnectTestCase(unittest.TestCase):
 
     def install(self, *ids):
         dirs = {"claude": ".claude", "agy": ".gemini/antigravity-cli", "opencode": ".config/opencode",
-                "copilot": ".copilot", "lmstudio": ".lmstudio", "codex": ".codex", "goose": ".config/goose"}
+                "copilot": ".copilot", "lmstudio": ".lmstudio", "codex": ".codex", "goose": ".config/goose",
+                "pi": ".pi/agent"}
         for agent in ids:
             if agent == "gemini":
                 exe = os.path.join(self.bin, "gemini")
@@ -126,7 +128,7 @@ class ConnectTestCase(unittest.TestCase):
 class DetectTest(ConnectTestCase):
     def test_shape_and_order(self):
         result = connect.detect(home=self.home)
-        self.assertEqual([a["id"] for a in result], list(AUTO + MANUAL))
+        self.assertEqual([a["id"] for a in result], list(BUILTINS))
         for a in result:
             self.assertEqual(set(a), KEYS)
             self.assertEqual(a["mode"], "manual" if a["id"] in MANUAL else "auto")
@@ -152,6 +154,7 @@ class DetectTest(ConnectTestCase):
             "lmstudio": (".lmstudio/mcp.json", None),
             "codex": (".codex/config.toml", ".codex/AGENTS.md"),
             "goose": (".config/goose/config.yaml", ".config/goose/.goosehints"),
+            "pi": (".pi/agent/mcp.json", ".pi/agent/AGENTS.md"),
         }
         for a in connect.detect(home=self.home):
             cfg, rule = expected[a["id"]]
@@ -225,6 +228,7 @@ EXISTING = {
     # Odd spacing kept as is.
     "copilot": '{ "mcpServers" : { "gh" : { "type" : "local" , "command" : "gh" } } , "k":1 }\n',
     "lmstudio": '{\n  "mcpServers": {}\n}',
+    "pi": '{\n  "mcpServers": {}\n}\n',
 }
 RULES = {
     "claude": "# My rules\n\nBe nice.\n",
@@ -995,6 +999,64 @@ class XdgTrailingSlashTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp + "/xdg/"}):
                 ctx = connect._Ctx(None)
             self.assertEqual(ctx.xdg, os.path.abspath(tmp + "/xdg"))
+
+
+class DynamicAddonsTest(ConnectTestCase):
+    def test_pi_direct_exposure_and_dynamic_maprisma_addons(self):
+        self.install("pi")
+        res = connect.connect("pi", home=self.home)
+        self.assertTrue(res["connected"])
+        self.assertTrue(res["rule"])
+        entry = self.servers("pi")["ai-monitor"]
+        self.assertEqual(entry["exposure"], "direct")
+        disc = connect.disconnect("pi", home=self.home)
+        self.assertFalse(disc["connected"])
+        self.assertFalse(disc["rule"])
+
+        addons = self.p(".local/lib/maprisma/addons")
+        os.makedirs(os.path.join(addons, "agent-cursor-agent"), mode=0o700)
+        with open(os.path.join(addons, "agent-cursor-agent", "agent.toml"), "w") as fh:
+            fh.write('command = "cursor-agent"\nname = "Cursor Agent"\ndata = ["~/.cursor"]\n\n[mcp]\npath = "~/.cursor/mcp.json"\n')
+
+        os.makedirs(os.path.join(addons, "agent-openclaw"), mode=0o700)
+        with open(os.path.join(addons, "agent-openclaw", "agent.toml"), "w") as fh:
+            fh.write('command = "openclaw"\nname = "OpenClaw"\ndata = ["~/.openclaw"]\n\n[mcp]\npath = "~/.openclaw/openclaw.json"\nkey = "mcp.servers"\nshape = "openclaw"\nwrite = "hook"\n')
+        os.makedirs(self.p(".openclaw"), mode=0o700)
+        with open(self.p(".openclaw/openclaw.json"), "w") as fh:
+            fh.write('{"mcp": {"servers": {"ai-monitor": {"command": "/bin/true"}}}}\n')
+
+        os.makedirs(os.path.join(addons, "agent-evil"), mode=0o700)
+        with open(os.path.join(addons, "agent-evil", "agent.toml"), "w") as fh:
+            fh.write('command = "evil"\nname = "Evil"\ndata = ["~/.evil"]\n\n[mcp]\npath = "~/../etc/passwd"\n')
+        os.makedirs(self.p(".evil"), mode=0o700)
+
+        os.makedirs(os.path.join(addons, "agent-weirdfmt"), mode=0o700)
+        with open(os.path.join(addons, "agent-weirdfmt", "agent.toml"), "w") as fh:
+            fh.write('command = "weirdfmt"\nname = "WeirdFmt"\ndata = ["~/.weirdfmt"]\n\n[mcp]\npath = "~/.weirdfmt/cfg.jsonc"\nformat = "jsonc"\n')
+        os.makedirs(self.p(".weirdfmt"), mode=0o700)
+
+        os.makedirs(os.path.join(addons, "agent-dottedtoml"), mode=0o700)
+        with open(os.path.join(addons, "agent-dottedtoml", "agent.toml"), "w") as fh:
+            fh.write('command = "dottedtoml"\nname = "DottedToml"\ndata = ["~/.dottedtoml"]\n\n[mcp]\npath = "~/.dottedtoml/config.toml"\nformat = "toml"\nkey = "a.b"\n')
+        os.makedirs(self.p(".dottedtoml"), mode=0o700)
+        with open(self.p(".dottedtoml/config.toml"), "w") as fh:
+            fh.write('[a.b.ai-monitor]\ncommand = "/bin/true"\nargs = []\n')
+
+        ids1 = [a["id"] for a in connect.detect(home=self.home)]
+        self.assertNotIn("cursor-agent", ids1)
+        self.assertNotIn("evil", ids1)
+        self.assertNotIn("weirdfmt", ids1)
+        self.assertIn("dottedtoml", ids1)
+        self.assertTrue(self.entry("dottedtoml")["connected"])
+        self.assertIn("openclaw", ids1)
+        self.assertTrue(self.entry("openclaw")["connected"])
+        self.assertEqual(self.entry("openclaw")["mode"], "manual")
+        self.assertIn('"servers"', connect.guide("openclaw", home=self.home)["config_snippet"])
+
+        os.makedirs(self.p(".cursor"), mode=0o700)
+        self.assertEqual(self.entry("cursor-agent")["mode"], "auto")
+        self.assertTrue(connect.connect("cursor-agent", home=self.home)["connected"])
+        self.assertFalse(connect.undo(home=self.home)["connected"])
 
 
 if __name__ == "__main__":
