@@ -1333,6 +1333,27 @@ def detect(*, home=None) -> list:
     return out
 
 
+def list_analyzable_agents(*, home=None) -> list:
+    """Built-in and dynamic add-on agents with install status and config/rule/data paths (read-only)."""
+    ctx = _Ctx(home)
+    builtin_ids = {spec["id"] for spec in _AGENTS}
+    specs = list(_AGENTS) + list(_discover_dynamic_specs(ctx))
+    out = []
+    for spec in specs:
+        out.append({
+            "id": spec["id"],
+            "label": spec["label"],
+            "installed": _installed(spec, ctx),
+            "is_addon": spec["id"] not in builtin_ids,
+            "config_path": ctx.path(spec["config"]) if spec.get("config") else "",
+            "config_key": spec.get("key") or "mcpServers",
+            "config_style": spec.get("style") or "plain",
+            "rule_path": ctx.path(spec["rule"]) if spec.get("rule") else None,
+            "dirs": [p for p in (ctx.path(d) for d in spec.get("dirs", ())) if p],
+        })
+    return out
+
+
 def known_agent_ids(*, home=None) -> tuple:
     """Built-in agent IDs plus any dynamically discovered Maprisma add-on IDs."""
     ctx = _Ctx(home)

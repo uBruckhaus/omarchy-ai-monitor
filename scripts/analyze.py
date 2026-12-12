@@ -29,6 +29,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import connect as connect_module  # noqa: E402
 import store as store_module  # noqa: E402
 
 __all__ = ["analyze_setup", "estimate_tokens"]
@@ -77,6 +78,30 @@ def _clean_plain(text, cap: int = 240) -> str:
     return store_module.sanitize_text(text, cap, multiline=False)
 
 
+_DISALLOWED_SYSTEM_ROOTS = (
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/usr",
+    "/var",
+    "/boot",
+    "/run",
+    "/root",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+)
+
+
+def _is_disallowed_system_path(real_path: str) -> bool:
+    for root in _DISALLOWED_SYSTEM_ROOTS:
+        if real_path == root or real_path.startswith(root + os.sep):
+            return True
+    return False
+
+
 def _is_within(path: str, allowed_roots: tuple[str, ...]) -> bool:
     rp = os.path.realpath(path)
     for root in allowed_roots:
@@ -86,16 +111,37 @@ def _is_within(path: str, allowed_roots: tuple[str, ...]) -> bool:
     return False
 
 
+def _is_allowed_dir(real_dir: str, allowed_roots: tuple[str, ...]) -> bool:
+    if _is_within(real_dir, allowed_roots):
+        return True
+    if _is_disallowed_system_path(real_dir):
+        return False
+    uid = _euid()
+    if uid <= 0:
+        return False
+    try:
+        st = os.lstat(real_dir)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid
+
+
 def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]) -> str | None:
-    """Read a regular UTF-8 file safely with full-path root, owner, symlink, and non-blocking FIFO checks."""
-    if not allowed_roots or not _is_within(path, allowed_roots):
+    """Read a regular UTF-8 file safely with root/user-ownership, symlink, and non-blocking FIFO checks."""
+    if not allowed_roots:
         return None
     target = os.path.realpath(path)
+    within_home = _is_within(target, allowed_roots)
+    if not within_home:
+        if _is_disallowed_system_path(target) or _euid() <= 0:
+            return None
     try:
         lst = os.lstat(target)
     except OSError:
         return None
     if not stat.S_ISREG(lst.st_mode):
+        return None
+    if not within_home and lst.st_uid != _euid():
         return None
 
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -107,7 +153,10 @@ def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
-        if st.st_uid not in (_euid(), 0):
+        if within_home:
+            if st.st_uid not in (_euid(), 0):
+                return None
+        elif st.st_uid != _euid():
             return None
         if st.st_size > max_bytes:
             return None
@@ -194,16 +243,24 @@ def _display_path(path: str, home: str) -> str:
     return path
 
 
-def _scan_rules(home: str, xdg: str) -> list[dict]:
+def _scan_rules(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]:
     candidates = [
         ("Claude Code", ["Claude Code"], os.path.join(home, ".claude", "CLAUDE.md")),
         ("Antigravity & Gemini", ["Antigravity", "Gemini CLI"], os.path.join(home, ".gemini", "GEMINI.md")),
         ("OpenCode", ["OpenCode"], os.path.join(xdg, "opencode", "AGENTS.md")),
-        ("GitHub Copilot CLI", ["GitHub Copilot CLI"], os.path.join(home, ".copilot", "copilot-instructions.md")),
+        ("Copilot CLI", ["Copilot CLI"], os.path.join(home, ".copilot", "copilot-instructions.md")),
         ("Codex", ["Codex"], os.path.join(home, ".codex", "AGENTS.md")),
         ("Goose", ["Goose"], os.path.join(xdg, "goose", ".goosehints")),
         ("Pi", ["Pi"], os.path.join(home, ".pi", "agent", "AGENTS.md")),
     ]
+    for a in discovered_agents:
+        if not a.get("is_addon"):
+            continue
+        label = a["label"]
+        if a.get("rule_path"):
+            candidates.append((label, [label], a["rule_path"]))
+        for d in a.get("dirs", ()):
+            candidates.append((label, [label], os.path.join(d, "AGENTS.md")))
     rules: list[dict] = []
     seen_real: set[str] = set()
     allowed_roots = (home, xdg)
@@ -236,18 +293,29 @@ def _scan_rules(home: str, xdg: str) -> list[dict]:
     return rules
 
 
-def _scan_skills(home: str) -> list[dict]:
+def _scan_skills(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]:
     roots = [
         ("Shared", os.path.join(home, ".agents", "skills")),
         ("Claude Code", os.path.join(home, ".claude", "skills")),
+        ("Antigravity", os.path.join(home, ".gemini", "config", "skills")),
         ("Antigravity", os.path.join(home, ".gemini", "antigravity-cli", "skills")),
         ("Gemini CLI", os.path.join(home, ".gemini", "skills")),
+        ("OpenCode", os.path.join(xdg, "opencode", "skills")),
+        ("Copilot CLI", os.path.join(home, ".copilot", "skills")),
         ("Codex", os.path.join(home, ".codex", "skills")),
+        ("Goose", os.path.join(xdg, "goose", "skills")),
         ("Pi", os.path.join(home, ".pi", "agent", "skills")),
+        ("Cursor", os.path.join(home, ".cursor", "skills")),
+        ("Windsurf", os.path.join(home, ".codeium", "windsurf", "skills")),
     ]
+    for a in discovered_agents:
+        if not a.get("is_addon"):
+            continue
+        for d in a.get("dirs", ()):
+            roots.append((a["label"], os.path.join(d, "skills")))
     by_real: dict[str, dict] = {}
     name_to_reals: dict[str, set[str]] = {}
-    allowed_roots = (home,)
+    allowed_roots = (home, xdg)
 
     for agent_label, root in roots:
         if not os.path.isdir(root):
@@ -265,9 +333,9 @@ def _scan_skills(home: str) -> list[dict]:
                     continue
             except OSError:
                 continue
-            if not _is_within(skill_dir, allowed_roots):
-                continue
             real_dir = os.path.realpath(skill_dir)
+            if not _is_allowed_dir(real_dir, allowed_roots):
+                continue
             skill_md = os.path.join(real_dir, "SKILL.md")
             if real_dir in by_real:
                 if agent_label not in by_real[real_dir]["agents"]:
@@ -376,6 +444,11 @@ def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict 
             ck = _clean_plain(str(k), 60)
             if ck:
                 env_keys.append(ck)
+    elif isinstance(env_obj, (list, tuple, set)):
+        for k in sorted(str(x) for x in env_obj)[:MAX_ENV_KEYS]:
+            ck = _clean_plain(k, 60)
+            if ck:
+                env_keys.append(ck)
 
     return {
         "name": clean_name,
@@ -389,16 +462,122 @@ def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict 
     }
 
 
-def _scan_mcps(home: str, xdg: str) -> list[dict]:
+def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, dict]:
+    """Minimal safe parser for YAML MCP sections (e.g. Goose extensions in config.yaml)."""
+    servers: dict[str, dict] = {}
+    in_section = False
+    section_indent = -1
+    current_server: str | None = None
+    server_indent = -1
+    in_envs = False
+    envs_indent = -1
+
+    def unquote(s: str) -> str:
+        t = s.strip()
+        if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"'):
+            return t[1:-1]
+        return t
+
+    for raw_line in raw.splitlines():
+        trimmed = raw_line.strip()
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip())
+        if not in_section:
+            if indent == 0 and trimmed == f"{section_key}:":
+                in_section = True
+                section_indent = indent
+            continue
+        if indent <= section_indent:
+            break
+        if in_envs and indent <= envs_indent:
+            in_envs = False
+        if server_indent < 0 or indent <= server_indent:
+            colon = trimmed.find(":")
+            if colon > 0 and colon == len(trimmed) - 1:
+                current_server = unquote(trimmed[:colon])
+                server_indent = indent
+                in_envs = False
+                if current_server:
+                    servers.setdefault(current_server, {})
+            continue
+        if current_server is None:
+            continue
+        target = servers[current_server]
+        if in_envs:
+            colon = trimmed.find(":")
+            if colon > 0:
+                k = unquote(trimmed[:colon])
+                if k:
+                    env_list = target.setdefault("env", [])
+                    if k not in env_list:
+                        env_list.append(k)
+            continue
+        colon = trimmed.find(":")
+        if colon <= 0:
+            continue
+        key = unquote(trimmed[:colon])
+        val = trimmed[colon + 1:].strip()
+        if key in ("envs", "env"):
+            if not val:
+                in_envs = True
+                envs_indent = indent
+        elif key in ("cmd", "command"):
+            cleaned = unquote(val)
+            if cleaned:
+                target["command"] = cleaned
+        elif key in ("uri", "url", "serverUrl", "httpUrl"):
+            cleaned = unquote(val)
+            if cleaned:
+                target["url"] = cleaned
+        elif key == "enabled" and val.lower() == "false":
+            target["enabled"] = False
+        elif key == "disabled" and val.lower() == "true":
+            target["disabled"] = True
+        elif key == "type" and val.lower() == "builtin":
+            target["enabled"] = False
+    return servers
+
+
+def _lookup_nested_key(data: dict, dotted_key: str):
+    cur = data
+    for seg in dotted_key.split("."):
+        if not seg:
+            continue
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(seg)
+    return cur
+
+
+def _scan_mcps(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]:
     json_sources = [
         ("Claude Code", os.path.join(home, ".claude.json"), "mcpServers", MAX_CLAUDE_JSON_BYTES),
         ("Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
         ("Gemini CLI", os.path.join(home, ".gemini", "settings.json"), "mcpServers", MAX_CONFIG_BYTES),
         ("OpenCode", os.path.join(xdg, "opencode", "opencode.json"), "mcp", MAX_CONFIG_BYTES),
-        ("GitHub Copilot CLI", os.path.join(home, ".copilot", "mcp-config.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ("Copilot CLI", os.path.join(home, ".copilot", "mcp-config.json"), "mcpServers", MAX_CONFIG_BYTES),
         ("LM Studio", os.path.join(home, ".lmstudio", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
         ("Pi", os.path.join(home, ".pi", "agent", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ("Cursor", os.path.join(home, ".cursor", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ("Windsurf", os.path.join(home, ".codeium", "windsurf", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
     ]
+    toml_sources = [
+        ("Codex", os.path.join(home, ".codex", "config.toml")),
+    ]
+    yaml_sources = [
+        ("Goose", os.path.join(xdg, "goose", "config.yaml"), "extensions"),
+    ]
+    for a in discovered_agents:
+        if not a.get("is_addon") or not a.get("config_path"):
+            continue
+        style = a.get("config_style") or "plain"
+        if style == "toml":
+            toml_sources.append((a["label"], a["config_path"]))
+        elif style == "yaml":
+            yaml_sources.append((a["label"], a["config_path"], a.get("config_key") or "extensions"))
+        else:
+            json_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcpServers", MAX_CONFIG_BYTES))
     merged: dict[tuple[str, str, str, str], dict] = {}
     allowed_roots = (home, xdg)
 
@@ -428,31 +607,50 @@ def _scan_mcps(home: str, xdg: str) -> list[dict]:
             data = json.loads(raw)
         except ValueError:
             continue
-        section = data.get(section_key) if isinstance(data, dict) else None
+        section = (
+            (_lookup_nested_key(data, section_key) if "." in section_key else data.get(section_key))
+            if isinstance(data, dict)
+            else None
+        )
         if not isinstance(section, dict):
             continue
         for name, cfg in section.items():
             record(_parse_mcp_entry(name, cfg, agent_label, home))
 
-    # Codex TOML (~/.codex/config.toml -> [mcp_servers.<name>])
-    codex_raw = _read_safe_text(os.path.join(home, ".codex", "config.toml"), MAX_CONFIG_BYTES, allowed_roots=allowed_roots)
-    if codex_raw is not None:
-        try:
-            codex_data = tomllib.loads(codex_raw)
-        except ValueError:
-            codex_data = {}
-        servers = codex_data.get("mcp_servers") if isinstance(codex_data, dict) else None
-        if isinstance(servers, dict):
+    # TOML sources (Codex + any TOML add-on agents)
+    for agent_label, path in toml_sources:
+        toml_raw = _read_safe_text(path, MAX_CONFIG_BYTES, allowed_roots=allowed_roots)
+        if toml_raw is not None:
+            try:
+                toml_data = tomllib.loads(toml_raw)
+            except ValueError:
+                toml_data = {}
+            servers = toml_data.get("mcp_servers") if isinstance(toml_data, dict) else None
+            if isinstance(servers, dict):
+                for name, cfg in servers.items():
+                    record(_parse_mcp_entry(name, cfg, agent_label, home))
+
+    # YAML sources (Goose + any YAML add-on agents)
+    for agent_label, path, section_key in yaml_sources:
+        yaml_raw = _read_safe_text(path, MAX_CONFIG_BYTES, allowed_roots=allowed_roots)
+        if yaml_raw is not None:
+            servers = _parse_yaml_mcps(yaml_raw, section_key=section_key)
             for name, cfg in servers.items():
-                record(_parse_mcp_entry(name, cfg, "Codex", home))
+                record(_parse_mcp_entry(name, cfg, agent_label, home))
 
     mcps = list(merged.values())
     mcps.sort(key=lambda m: (m["command_found"] is not False, -len(m["agents"]), m["name"].lower()))
     return mcps
 
 
-def _build_assistants_summary(rules: list[dict], skills: list[dict], mcps: list[dict]) -> list[dict]:
-    names: set[str] = set()
+def _build_assistants_summary(
+    rules: list[dict],
+    skills: list[dict],
+    mcps: list[dict],
+    *,
+    installed_agents: list[str] | tuple[str, ...] = (),
+) -> list[dict]:
+    names: set[str] = set(installed_agents)
     for r in rules:
         names.update(r["agents"])
     for m in mcps:
@@ -547,10 +745,25 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
     resolved_home = _home_dir(home)
     resolved_xdg = os.path.realpath(xdg_config) if xdg_config else _xdg_config(resolved_home)
 
-    rules = _scan_rules(resolved_home, resolved_xdg)
-    skills = _scan_skills(resolved_home)
-    mcps = _scan_mcps(resolved_home, resolved_xdg)
-    assistants = _build_assistants_summary(rules, skills, mcps)
+    try:
+        discovered_agents = connect_module.list_analyzable_agents(home=resolved_home)
+    except Exception:
+        discovered_agents = []
+    installed_labels = [a["label"] for a in discovered_agents if a.get("installed")]
+    if os.path.isdir(os.path.join(resolved_home, ".cursor")):
+        installed_labels.append("Cursor")
+    if os.path.isdir(os.path.join(resolved_home, ".codeium", "windsurf")):
+        installed_labels.append("Windsurf")
+
+    rules = _scan_rules(resolved_home, resolved_xdg, discovered_agents)
+    skills = _scan_skills(resolved_home, resolved_xdg, discovered_agents)
+    mcps = _scan_mcps(resolved_home, resolved_xdg, discovered_agents)
+    assistants = _build_assistants_summary(
+        rules,
+        skills,
+        mcps,
+        installed_agents=installed_labels,
+    )
     tips = _build_tips(rules, skills, mcps, assistants)
 
     return {

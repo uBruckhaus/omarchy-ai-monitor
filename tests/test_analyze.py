@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import scripts.analyze as analyze
 
@@ -14,8 +15,11 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.home = os.path.join(self.tmp.name, "home")
         self.xdg = os.path.join(self.home, ".config")
         os.makedirs(self.xdg, exist_ok=True)
+        self._path_patch = mock.patch.dict(os.environ, {"PATH": ""}, clear=False)
+        self._path_patch.start()
 
     def tearDown(self):
+        self._path_patch.stop()
         self.tmp.cleanup()
 
     def _write(self, rel_path: str, content: str) -> str:
@@ -106,24 +110,31 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertIn("missing_mcp", tip_codes)
         self.assertIn("large_rules", tip_codes)
 
-    def test_symlink_escaping_home_is_ignored(self):
+    def test_user_owned_symlink_outside_home_allowed_but_system_paths_refused(self):
         outside = tempfile.NamedTemporaryFile("w", delete=False)
         try:
-            outside.write("---\nname: evil\ndescription: secret outside home\n---\n# Outside\n")
+            outside.write("# External Rule\nUser-owned data drive rule.\n")
             outside.close()
             os.makedirs(os.path.join(self.home, ".claude"), exist_ok=True)
             os.symlink(outside.name, os.path.join(self.home, ".claude", "CLAUDE.md"))
+
+            if os.path.exists("/etc/hosts"):
+                os.makedirs(os.path.join(self.home, ".codex"), exist_ok=True)
+                os.symlink("/etc/hosts", os.path.join(self.home, ".codex", "AGENTS.md"))
+
             res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-            self.assertEqual(res["rules"], [])
+            labels = [r["label"] for r in res["rules"]]
+            self.assertIn("Claude Code", labels)
+            self.assertNotIn("Codex", labels)
         finally:
             os.unlink(outside.name)
 
-    def test_parent_dir_symlink_escape_fifo_malformed_url_long_desc_and_same_name_mcps(self):
-        # 1. Parent dir symlink escaping home must be ignored
+    def test_parent_dir_symlink_fifo_malformed_url_long_desc_and_same_name_mcps(self):
+        # 1. User-owned parent dir symlink outside home (e.g. ~/.claude -> /mnt/Data/...) is followed
         outside_dir = tempfile.mkdtemp()
         try:
             with open(os.path.join(outside_dir, "CLAUDE.md"), "w", encoding="utf-8") as fh:
-                fh.write("# Secret Outside\n")
+                fh.write("# External Parent Rule\n")
             os.symlink(outside_dir, os.path.join(self.home, ".claude"))
 
             # 2. FIFO (named pipe) must not block the scanner
@@ -157,7 +168,7 @@ class AnalyzeSetupTests(unittest.TestCase):
             )
 
             res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-            self.assertEqual(res["rules"], [])
+            self.assertEqual([r["label"] for r in res["rules"]], ["Claude Code"])
             self.assertEqual(len(res["skills"]), 1)
             self.assertGreater(res["skills"][0]["always_tokens"], 140)
             tip_codes = {t["code"] for t in res["tips"]}
@@ -169,6 +180,64 @@ class AnalyzeSetupTests(unittest.TestCase):
         finally:
             os.unlink(os.path.join(outside_dir, "CLAUDE.md"))
             os.rmdir(outside_dir)
+
+    def test_installed_agents_goose_yaml_and_dynamic_addons(self):
+        self._write(
+            ".agents/skills/shared-skill/SKILL.md",
+            "---\nname: shared-skill\ndescription: Shared helper\n---\n# Shared\n",
+        )
+        os.makedirs(os.path.join(self.home, ".copilot"), exist_ok=True)
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            "  developer:\n"
+            "    enabled: true\n"
+            "    type: builtin\n"
+            "  goose-mcp:\n"
+            "    enabled: true\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    envs:\n"
+            "      GOOSE_TOKEN: secret-never-leak\n",
+        )
+
+        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
+        addon_dir = os.path.join(addons_root, "agent-custom")
+        os.makedirs(addon_dir, exist_ok=True)
+        os.chmod(addons_root, 0o700)
+        os.chmod(addon_dir, 0o700)
+        toml_path = os.path.join(addon_dir, "agent.toml")
+        with open(toml_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                'command = "custom-agent"\n'
+                'name = "Custom Agent"\n'
+                'data = ["~/.custom-agent"]\n\n'
+                "[mcp]\n"
+                'path = "~/.custom-agent/mcp.json"\n'
+                'format = "json"\n'
+                'key = "mcpServers"\n'
+            )
+        os.chmod(toml_path, 0o600)
+        self._write(
+            ".custom-agent/skills/custom-skill/SKILL.md",
+            "---\nname: custom-skill\ndescription: Custom agent skill\n---\n# Custom\n",
+        )
+        self._write(
+            ".custom-agent/mcp.json",
+            json.dumps({"mcpServers": {"custom-srv": {"url": "https://mcp.custom.test/sse"}}}),
+        )
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        self.assertNotIn("secret-never-leak", json.dumps(res))
+        self.assertEqual({s["name"] for s in res["skills"]}, {"shared-skill", "custom-skill"})
+        self.assertEqual({m["name"] for m in res["mcps"]}, {"goose-mcp", "custom-srv"})
+        by_name = {a["name"]: a for a in res["assistants"]}
+        self.assertIn("Copilot CLI", by_name)
+        self.assertEqual(by_name["Copilot CLI"]["skills_count"], 1)
+        self.assertIn("Goose", by_name)
+        self.assertIn("Custom Agent", by_name)
+        self.assertEqual(by_name["Custom Agent"]["skills_count"], 2)
+        self.assertEqual(by_name["Custom Agent"]["mcp_count"], 1)
 
 
 if __name__ == "__main__":
