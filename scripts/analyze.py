@@ -580,15 +580,20 @@ def _scan_rules(
     *,
     allowed_roots: tuple[str, ...],
 ) -> list[dict]:
-    candidates = [
-        ("Claude Code", ["Claude Code"], os.path.join(home, ".claude", "CLAUDE.md")),
-        ("Antigravity & Gemini", ["Antigravity", "Gemini CLI"], os.path.join(home, ".gemini", "GEMINI.md")),
-        ("OpenCode", ["OpenCode"], os.path.join(xdg, "opencode", "AGENTS.md")),
-        ("Copilot CLI", ["Copilot CLI"], os.path.join(home, ".copilot", "copilot-instructions.md")),
-        ("Codex", ["Codex"], os.path.join(home, ".codex", "AGENTS.md")),
-        ("Goose", ["Goose"], os.path.join(xdg, "goose", ".goosehints")),
-        ("Pi", ["Pi"], os.path.join(home, ".pi", "agent", "AGENTS.md")),
-    ]
+    candidates = []
+    if home:
+        candidates.extend([
+            ("Claude Code", ["Claude Code"], os.path.join(home, ".claude", "CLAUDE.md")),
+            ("Antigravity & Gemini", ["Antigravity", "Gemini CLI"], os.path.join(home, ".gemini", "GEMINI.md")),
+            ("Copilot CLI", ["Copilot CLI"], os.path.join(home, ".copilot", "copilot-instructions.md")),
+            ("Codex", ["Codex"], os.path.join(home, ".codex", "AGENTS.md")),
+            ("Pi", ["Pi"], os.path.join(home, ".pi", "agent", "AGENTS.md")),
+        ])
+    if xdg:
+        candidates.extend([
+            ("OpenCode", ["OpenCode"], os.path.join(xdg, "opencode", "AGENTS.md")),
+            ("Goose", ["Goose"], os.path.join(xdg, "goose", ".goosehints")),
+        ])
     for a in discovered_agents:
         if not a.get("is_addon"):
             continue
@@ -639,20 +644,25 @@ def _scan_skills(
     *,
     allowed_roots: tuple[str, ...],
 ) -> list[dict]:
-    roots = [
-        ("Shared", os.path.join(home, ".agents", "skills")),
-        ("Claude Code", os.path.join(home, ".claude", "skills")),
-        ("Antigravity", os.path.join(home, ".gemini", "config", "skills")),
-        ("Antigravity", os.path.join(home, ".gemini", "antigravity-cli", "skills")),
-        ("Gemini CLI", os.path.join(home, ".gemini", "skills")),
-        ("OpenCode", os.path.join(xdg, "opencode", "skills")),
-        ("Copilot CLI", os.path.join(home, ".copilot", "skills")),
-        ("Codex", os.path.join(home, ".codex", "skills")),
-        ("Goose", os.path.join(xdg, "goose", "skills")),
-        ("Pi", os.path.join(home, ".pi", "agent", "skills")),
-        ("Cursor", os.path.join(home, ".cursor", "skills")),
-        ("Windsurf", os.path.join(home, ".codeium", "windsurf", "skills")),
-    ]
+    roots = []
+    if home:
+        roots.extend([
+            ("Shared", os.path.join(home, ".agents", "skills")),
+            ("Claude Code", os.path.join(home, ".claude", "skills")),
+            ("Antigravity", os.path.join(home, ".gemini", "config", "skills")),
+            ("Antigravity", os.path.join(home, ".gemini", "antigravity-cli", "skills")),
+            ("Gemini CLI", os.path.join(home, ".gemini", "skills")),
+            ("Copilot CLI", os.path.join(home, ".copilot", "skills")),
+            ("Codex", os.path.join(home, ".codex", "skills")),
+            ("Pi", os.path.join(home, ".pi", "agent", "skills")),
+            ("Cursor", os.path.join(home, ".cursor", "skills")),
+            ("Windsurf", os.path.join(home, ".codeium", "windsurf", "skills")),
+        ])
+    if xdg:
+        roots.extend([
+            ("OpenCode", os.path.join(xdg, "opencode", "skills")),
+            ("Goose", os.path.join(xdg, "goose", "skills")),
+        ])
     for a in discovered_agents:
         if not a.get("is_addon"):
             continue
@@ -892,12 +902,12 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             return t[1:-1].replace("''", "'")
         return t
 
-    def strip_yaml_comment(line: str) -> str:
-        # Only treat quotes as delimiters when starting a scalar (at start of value after ':' or start of key).
-        in_single = False
-        in_double = False
+    def scan_yaml_line(line: str, open_quote: str | None) -> tuple[str, str | None]:
+        """Strip inline comments outside quotes and track unclosed multiline quotes across lines."""
+        in_single = open_quote == "'"
+        in_double = open_quote == '"'
         escaped = False
-        at_scalar_start = True
+        at_scalar_start = open_quote is None
         for i, ch in enumerate(line):
             if escaped:
                 escaped = False
@@ -916,7 +926,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                         in_single = False
                 continue
             if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
-                return line[:i]
+                return line[:i], None
             if at_scalar_start and ch == '"':
                 in_double = True
                 at_scalar_start = False
@@ -927,7 +937,8 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                 at_scalar_start = True
             elif ch not in (" ", "\t"):
                 at_scalar_start = False
-        return line
+        still_open = "'" if in_single else ('"' if in_double else None)
+        return line, still_open
 
     def find_yaml_colon(s: str) -> int:
         """Find the first YAML mapping separator ':' outside quotes (followed by space/tab or EOL)."""
@@ -959,8 +970,13 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                 return i
         return -1
 
+    open_quote: str | None = None
     for raw_line in _YAML_LINE_SPLIT_RE.split(raw):
-        cleaned_line = strip_yaml_comment(raw_line)
+        was_quoted = open_quote is not None
+        cleaned_line, open_quote = scan_yaml_line(raw_line, open_quote)
+        if was_quoted:
+            # Skip continuation lines of a multiline quoted scalar completely.
+            continue
         trimmed = cleaned_line.strip(" \t")
         if not trimmed:
             continue
@@ -996,11 +1012,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                 in_envs = False
                 skip_envs = False
                 env_key_indent = -1
-                if candidate:
-                    current_server = candidate
-                    servers.setdefault(current_server, {})
-                else:
-                    current_server = None
+                current_server = candidate or None
             else:
                 current_server = None
                 field_indent = -1
@@ -1010,8 +1022,21 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             continue
         if current_server is None:
             continue
-        target = servers[current_server]
-        if in_envs:
+        if field_indent < 0:
+            colon = find_yaml_colon(trimmed)
+            if (
+                trimmed[0] in ("{", "[", "&", "!", "*")
+                or trimmed == "-"
+                or trimmed.startswith(("- ", "-\t"))
+                or colon <= 0
+            ):
+                # Flow-style, scalar, anchored, tagged, or sequence server value: skip entire server node.
+                current_server = None
+                continue
+            field_indent = indent
+            target = servers.setdefault(current_server, {})
+        elif in_envs:
+            target = servers.setdefault(current_server, {})
             if skip_envs:
                 continue
             if env_key_indent < 0:
@@ -1044,22 +1069,11 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                     if len(env_set) < MAX_ENV_KEYS:
                         env_set.add(k)
             continue
-        if field_indent < 0:
-            colon = find_yaml_colon(trimmed)
-            if (
-                trimmed[0] in ("{", "[", "&", "!", "*")
-                or trimmed == "-"
-                or trimmed.startswith(("- ", "-\t"))
-                or colon <= 0
-            ):
-                # Flow-style, scalar, anchored, tagged, or sequence server value: skip entire server node.
-                current_server = None
-                continue
-            field_indent = indent
         elif indent != field_indent:
             # Skip nested mappings, lists, or multiline scalar bodies under another field.
             continue
         else:
+            target = servers.setdefault(current_server, {})
             if trimmed == "-" or trimmed.startswith(("- ", "-\t")):
                 continue
             colon = find_yaml_colon(trimmed)
@@ -1110,23 +1124,28 @@ def _scan_mcps(
     *,
     allowed_roots: tuple[str, ...],
 ) -> list[dict]:
-    json_sources = [
-        ("Claude Code", os.path.join(home, ".claude.json"), "mcpServers", MAX_CLAUDE_JSON_BYTES),
-        ("Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
-        ("Gemini CLI", os.path.join(home, ".gemini", "settings.json"), "mcpServers", MAX_CONFIG_BYTES),
-        ("OpenCode", os.path.join(xdg, "opencode", "opencode.json"), "mcp", MAX_CONFIG_BYTES),
-        ("Copilot CLI", os.path.join(home, ".copilot", "mcp-config.json"), "mcpServers", MAX_CONFIG_BYTES),
-        ("LM Studio", os.path.join(home, ".lmstudio", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
-        ("Pi", os.path.join(home, ".pi", "agent", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
-        ("Cursor", os.path.join(home, ".cursor", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
-        ("Windsurf", os.path.join(home, ".codeium", "windsurf", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
-    ]
-    toml_sources = [
-        ("Codex", os.path.join(home, ".codex", "config.toml"), "mcp_servers"),
-    ]
-    yaml_sources = [
-        ("Goose", os.path.join(xdg, "goose", "config.yaml"), "extensions"),
-    ]
+    json_sources = []
+    if home:
+        json_sources.extend([
+            ("Claude Code", os.path.join(home, ".claude.json"), "mcpServers", MAX_CLAUDE_JSON_BYTES),
+            ("Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("Gemini CLI", os.path.join(home, ".gemini", "settings.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("Copilot CLI", os.path.join(home, ".copilot", "mcp-config.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("LM Studio", os.path.join(home, ".lmstudio", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("Pi", os.path.join(home, ".pi", "agent", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("Cursor", os.path.join(home, ".cursor", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("Windsurf", os.path.join(home, ".codeium", "windsurf", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ])
+    if xdg:
+        json_sources.append(
+            ("OpenCode", os.path.join(xdg, "opencode", "opencode.json"), "mcp", MAX_CONFIG_BYTES),
+        )
+    toml_sources = []
+    if home:
+        toml_sources.append(("Codex", os.path.join(home, ".codex", "config.toml"), "mcp_servers"))
+    yaml_sources = []
+    if xdg:
+        yaml_sources.append(("Goose", os.path.join(xdg, "goose", "config.yaml"), "extensions"))
     for a in discovered_agents:
         if not a.get("is_addon") or not a.get("config_path"):
             continue
@@ -1346,7 +1365,7 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
         }
     allowed_roots = trusted_anchors
     scan_home = trusted_home or ""
-    scan_xdg = trusted_xdg or (os.path.join(scan_home, ".config") if scan_home else "")
+    scan_xdg = trusted_xdg or ""
 
     try:
         raw_agents = connect_module.list_analyzable_agents(

@@ -841,6 +841,35 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertIn("home-srv", [m["name"] for m in res_env["mcps"]])
         self.assertIn("HomeRef", [a["name"] for a in res_env["assistants"]])
 
+    def test_v0314_multiline_quoted_env_no_rejected_server_row_and_rejected_xdg_omits_builtins(self):
+        # 1. Multiline quoted env value aligning with server field indent must NOT become a command,
+        #    and rejected next-line-flow server must NOT create an empty MCP row.
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            "  quoted-env-srv:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    envs:\n"
+            '      TOKEN: "line1\n'
+            '    cmd: /evil/from-quoted-env"\n'
+            "  next-line-flow:\n"
+            "    {\n"
+            "    type: stdio\n"
+            "    }\n",
+        )
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("from-quoted-env", dumped)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertNotIn("next-line-flow", by_name)
+        self.assertEqual(by_name["quoted-env-srv"]["command"], "/usr/bin/env")
+
+        # 2. Rejected explicit XDG path (with '..') must NOT silently fall back to ~/.config for Goose/OpenCode
+        bad_xdg = os.path.join(self.xdg, "sub", "..")
+        res_bad_xdg = analyze.analyze_setup(home=self.home, xdg_config=bad_xdg)
+        self.assertNotIn("quoted-env-srv", [m["name"] for m in res_bad_xdg["mcps"]])
+
 
 if __name__ == "__main__":
     unittest.main()
