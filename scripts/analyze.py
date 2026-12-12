@@ -980,13 +980,11 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
         if server_indent < 0 or indent <= server_indent:
             colon = find_yaml_colon(trimmed)
             if server_indent < 0:
-                # Require an unambiguous block-mapping server key on the first line;
+                # Require an unambiguous block-mapping entry (`key: ...`) on the first line;
                 # skip multiline scalars, flow maps, sequences, anchors, tags, or aliases.
                 if (
                     trimmed[0] in ("{", "[", "-", "&", "!", "*")
                     or colon <= 0
-                    or colon != len(trimmed) - 1
-                    or not unquote(trimmed[:colon])
                 ):
                     break
                 server_indent = indent
