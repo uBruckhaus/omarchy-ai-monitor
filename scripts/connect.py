@@ -395,17 +395,21 @@ def _spec(agent_id, ctx=None) -> dict:
 
 
 class _Ctx:
-    def __init__(self, home):
+    def __init__(self, home, xdg_config=None):
         self.explicit_home = home is not None
         if home is None:
             self.home = os.path.abspath(os.path.expanduser("~"))
-            xdg = os.environ.get("XDG_CONFIG_HOME", "")
+            xdg = xdg_config if xdg_config else os.environ.get("XDG_CONFIG_HOME", "")
             self.xdg = os.path.abspath(xdg) if os.path.isabs(xdg) else os.path.join(self.home, ".config")
             self.data_dir = store.default_data_dir()
         else:
             # An explicit home pins every path below it (tests, previews).
             self.home = os.path.abspath(os.fspath(home))
-            self.xdg = os.path.join(self.home, ".config")
+            self.xdg = (
+                os.path.abspath(os.fspath(xdg_config))
+                if xdg_config
+                else os.path.join(self.home, ".config")
+            )
             self.data_dir = os.path.join(self.home, ".local", "share", store.APP_DIR)
 
     def path(self, ref):
@@ -1333,9 +1337,9 @@ def detect(*, home=None) -> list:
     return out
 
 
-def list_analyzable_agents(*, home=None) -> list:
+def list_analyzable_agents(*, home=None, xdg_config=None) -> list:
     """Built-in and dynamic add-on agents with install status and config/rule/data paths (read-only)."""
-    ctx = _Ctx(home)
+    ctx = _Ctx(home, xdg_config=xdg_config)
     builtin_ids = {spec["id"] for spec in _AGENTS}
     specs = list(_AGENTS) + list(_discover_dynamic_specs(ctx))
     out = []

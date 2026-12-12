@@ -16,6 +16,7 @@ Security & privacy guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -41,6 +42,7 @@ MAX_CLAUDE_JSON_BYTES = 8 * 1024 * 1024
 
 MAX_RULES = 20
 MAX_SKILLS = 120
+MAX_SKILL_DIR_VISITS = MAX_SKILLS * 4
 MAX_MCPS = 60
 MAX_HEADINGS = 10
 MAX_TIPS = 12
@@ -50,6 +52,7 @@ MCP_EST_TOKENS_PER_SERVER = 1500
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,3}\s+(.+?)\s*#*\s*$")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
 _FM_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -111,23 +114,64 @@ def _is_within(path: str, allowed_roots: tuple[str, ...]) -> bool:
     return False
 
 
-def _is_allowed_dir(real_dir: str, allowed_roots: tuple[str, ...]) -> bool:
-    if _is_within(real_dir, allowed_roots):
-        return True
-    if _is_disallowed_system_path(real_dir):
-        return False
+def _open_pinned_dir(real_dir: str, *, allow_root_owner: bool = True) -> int | None:
+    """Walk [real_dir] from `/` with O_DIRECTORY|O_NOFOLLOW, rejecting components other accounts can replace."""
+    if not real_dir or not os.path.isabs(real_dir) or "\x00" in real_dir:
+        return None
     uid = _euid()
-    if uid <= 0:
-        return False
+    allowed_uids = (uid, 0) if allow_root_owner else (uid,)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    parts = [p for p in real_dir.split(os.sep) if p and p != "."]
+    if any(p == ".." for p in parts):
+        return None
     try:
-        st = os.lstat(real_dir)
+        cur_fd = os.open(os.sep, dir_flags)
     except OSError:
+        return None
+    try:
+        for idx, part in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError:
+                return None
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            try:
+                st = os.fstat(cur_fd)
+            except OSError:
+                return None
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+            if st.st_uid not in (uid, 0):
+                return None
+            if is_last and st.st_uid not in allowed_uids:
+                return None
+            # Reject directories writable by other local accounts unless sticky-bit protected (e.g. /tmp).
+            if (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not (st.st_mode & stat.S_ISVTX):
+                return None
+        res_fd = cur_fd
+        cur_fd = -1
+        return res_fd
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def _is_allowed_dir(real_dir: str, allowed_roots: tuple[str, ...]) -> bool:
+    within_home = _is_within(real_dir, allowed_roots)
+    if not within_home:
+        if _is_disallowed_system_path(real_dir) or _euid() <= 0:
+            return False
+    fd = _open_pinned_dir(real_dir, allow_root_owner=within_home)
+    if fd is None:
         return False
-    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid
+    os.close(fd)
+    return True
 
 
 def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]) -> str | None:
-    """Read a regular UTF-8 file safely with root/user-ownership, symlink, and non-blocking FIFO checks."""
+    """Read a regular UTF-8 file safely with pinned directory chain, owner, non-writable, and FIFO checks."""
     if not allowed_roots:
         return None
     target = os.path.realpath(path)
@@ -135,23 +179,29 @@ def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]
     if not within_home:
         if _is_disallowed_system_path(target) or _euid() <= 0:
             return None
-    try:
-        lst = os.lstat(target)
-    except OSError:
-        return None
-    if not stat.S_ISREG(lst.st_mode):
-        return None
-    if not within_home and lst.st_uid != _euid():
+
+    parent_dir = os.path.dirname(target)
+    leaf = os.path.basename(target)
+    if not leaf or leaf in (".", ".."):
         return None
 
+    parent_fd = _open_pinned_dir(parent_dir, allow_root_owner=True)
+    if parent_fd is None:
+        return None
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
-        fd = os.open(target, flags)
-    except OSError:
-        return None
+        try:
+            fd = os.open(leaf, flags, dir_fd=parent_fd)
+        except OSError:
+            return None
+    finally:
+        os.close(parent_fd)
+
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             return None
         if within_home:
             if st.st_uid not in (_euid(), 0):
@@ -261,34 +311,38 @@ def _scan_rules(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict
             candidates.append((label, [label], a["rule_path"]))
         for d in a.get("dirs", ()):
             candidates.append((label, [label], os.path.join(d, "AGENTS.md")))
-    rules: list[dict] = []
-    seen_real: set[str] = set()
+    by_real: dict[str, dict] = {}
     allowed_roots = (home, xdg)
     for label, agents, path in candidates:
-        if len(rules) >= MAX_RULES:
+        if len(by_real) >= MAX_RULES:
             break
         text = _read_safe_text(path, MAX_RULE_BYTES, allowed_roots=allowed_roots)
         if text is None:
             continue
         rp = os.path.realpath(path)
-        if rp in seen_real:
+        if rp in by_real:
+            existing = by_real[rp]
+            for a in agents:
+                if a not in existing["agents"]:
+                    existing["agents"].append(a)
             continue
-        seen_real.add(rp)
         lines = text.count("\n") + (1 if text else 0)
         tokens = estimate_tokens(text)
         headings = _extract_headings(text)
         level = "heavy" if lines > 200 or tokens > 3000 else ("moderate" if lines > 80 or tokens > 1000 else "light")
-        rules.append({
-            "id": rp,
+        opaque_id = hashlib.sha256(os.fsencode(rp)).hexdigest()[:16]
+        by_real[rp] = {
+            "id": opaque_id,
             "name": _clean_plain(os.path.basename(path), 60),
             "label": _clean_plain(label, 60),
-            "agents": agents,
+            "agents": list(agents),
             "path": _clean_plain(_display_path(path, home), 200),
             "lines": lines,
             "always_tokens": tokens,
             "level": level,
             "headings": headings,
-        })
+        }
+    rules = list(by_real.values())
     rules.sort(key=lambda r: (-r["always_tokens"], r["label"]))
     return rules
 
@@ -317,16 +371,25 @@ def _scan_skills(home: str, xdg: str, discovered_agents: list[dict]) -> list[dic
     name_to_reals: dict[str, set[str]] = {}
     allowed_roots = (home, xdg)
 
+    visits = 0
     for agent_label, root in roots:
+        if visits >= MAX_SKILL_DIR_VISITS:
+            break
         if not os.path.isdir(root):
             continue
+        entries: list[str] = []
         try:
-            entries = sorted(os.listdir(root))
+            with os.scandir(root) as it:
+                for de in it:
+                    if visits >= MAX_SKILL_DIR_VISITS:
+                        break
+                    visits += 1
+                    if not de.name.startswith("."):
+                        entries.append(de.name)
         except OSError:
             continue
+        entries.sort()
         for entry in entries[: MAX_SKILLS * 2]:
-            if entry.startswith("."):
-                continue
             skill_dir = os.path.join(root, entry)
             try:
                 if not os.path.isdir(skill_dir):
@@ -440,15 +503,22 @@ def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict 
     env_obj = cfg.get("env")
     env_keys: list[str] = []
     if isinstance(env_obj, dict):
-        for k in sorted(env_obj.keys())[:MAX_ENV_KEYS]:
-            ck = _clean_plain(str(k), 60)
-            if ck:
-                env_keys.append(ck)
+        for k in sorted(env_obj.keys()):
+            if len(env_keys) >= MAX_ENV_KEYS:
+                break
+            ks = str(k).strip()
+            if _ENV_KEY_RE.match(ks):
+                env_keys.append(ks)
     elif isinstance(env_obj, (list, tuple, set)):
-        for k in sorted(str(x) for x in env_obj)[:MAX_ENV_KEYS]:
-            ck = _clean_plain(k, 60)
-            if ck:
-                env_keys.append(ck)
+        seen_keys: set[str] = set()
+        for x in sorted(str(item) for item in env_obj):
+            if len(env_keys) >= MAX_ENV_KEYS:
+                break
+            # If an entry is "KEY=VALUE", extract only the variable name and drop any value.
+            ks = x.split("=", 1)[0].strip()
+            if _ENV_KEY_RE.match(ks) and ks not in seen_keys:
+                seen_keys.add(ks)
+                env_keys.append(ks)
 
     return {
         "name": clean_name,
@@ -469,8 +539,10 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
     section_indent = -1
     current_server: str | None = None
     server_indent = -1
+    field_indent = -1
     in_envs = False
     envs_indent = -1
+    env_key_indent = -1
 
     def unquote(s: str) -> str:
         t = s.strip()
@@ -492,26 +564,55 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             break
         if in_envs and indent <= envs_indent:
             in_envs = False
+            env_key_indent = -1
         if server_indent < 0 or indent <= server_indent:
             colon = trimmed.find(":")
             if colon > 0 and colon == len(trimmed) - 1:
-                current_server = unquote(trimmed[:colon])
+                candidate = unquote(trimmed[:colon])
                 server_indent = indent
+                field_indent = -1
                 in_envs = False
-                if current_server:
+                env_key_indent = -1
+                if candidate:
+                    current_server = candidate
                     servers.setdefault(current_server, {})
+                else:
+                    current_server = None
+            else:
+                current_server = None
+                field_indent = -1
+                in_envs = False
+                env_key_indent = -1
             continue
         if current_server is None:
             continue
         target = servers[current_server]
         if in_envs:
+            if env_key_indent < 0:
+                env_key_indent = indent
+            elif indent > env_key_indent:
+                # Skip multiline scalar continuation or nested structures inside an env value.
+                continue
+            elif indent < env_key_indent:
+                in_envs = False
+                env_key_indent = -1
+                continue
+            if trimmed.startswith("-"):
+                continue
             colon = trimmed.find(":")
             if colon > 0:
                 k = unquote(trimmed[:colon])
-                if k:
-                    env_list = target.setdefault("env", [])
-                    if k not in env_list:
-                        env_list.append(k)
+                if _ENV_KEY_RE.match(k):
+                    env_set = target.setdefault("env", set())
+                    if len(env_set) < MAX_ENV_KEYS:
+                        env_set.add(k)
+            continue
+        if field_indent < 0:
+            field_indent = indent
+        elif indent != field_indent:
+            # Skip nested mappings, lists, or multiline scalar bodies under another field.
+            continue
+        if trimmed.startswith("-"):
             continue
         colon = trimmed.find(":")
         if colon <= 0:
@@ -522,14 +623,17 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             if not val:
                 in_envs = True
                 envs_indent = indent
+                env_key_indent = -1
         elif key in ("cmd", "command"):
-            cleaned = unquote(val)
-            if cleaned:
-                target["command"] = cleaned
+            if val not in ("|", ">", "|-", ">-") and not val.startswith("[") and not val.startswith("{"):
+                cleaned = unquote(val)
+                if cleaned:
+                    target["command"] = cleaned
         elif key in ("uri", "url", "serverUrl", "httpUrl"):
-            cleaned = unquote(val)
-            if cleaned:
-                target["url"] = cleaned
+            if val not in ("|", ">", "|-", ">-"):
+                cleaned = unquote(val)
+                if cleaned:
+                    target["url"] = cleaned
         elif key == "enabled" and val.lower() == "false":
             target["enabled"] = False
         elif key == "disabled" and val.lower() == "true":
@@ -563,7 +667,7 @@ def _scan_mcps(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]
         ("Windsurf", os.path.join(home, ".codeium", "windsurf", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
     ]
     toml_sources = [
-        ("Codex", os.path.join(home, ".codex", "config.toml")),
+        ("Codex", os.path.join(home, ".codex", "config.toml"), "mcp_servers"),
     ]
     yaml_sources = [
         ("Goose", os.path.join(xdg, "goose", "config.yaml"), "extensions"),
@@ -573,7 +677,7 @@ def _scan_mcps(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]
             continue
         style = a.get("config_style") or "plain"
         if style == "toml":
-            toml_sources.append((a["label"], a["config_path"]))
+            toml_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcp_servers"))
         elif style == "yaml":
             yaml_sources.append((a["label"], a["config_path"], a.get("config_key") or "extensions"))
         else:
@@ -605,7 +709,7 @@ def _scan_mcps(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]
             continue
         try:
             data = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         section = (
             (_lookup_nested_key(data, section_key) if "." in section_key else data.get(section_key))
@@ -618,14 +722,18 @@ def _scan_mcps(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]
             record(_parse_mcp_entry(name, cfg, agent_label, home))
 
     # TOML sources (Codex + any TOML add-on agents)
-    for agent_label, path in toml_sources:
+    for agent_label, path, section_key in toml_sources:
         toml_raw = _read_safe_text(path, MAX_CONFIG_BYTES, allowed_roots=allowed_roots)
         if toml_raw is not None:
             try:
                 toml_data = tomllib.loads(toml_raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 toml_data = {}
-            servers = toml_data.get("mcp_servers") if isinstance(toml_data, dict) else None
+            servers = (
+                (_lookup_nested_key(toml_data, section_key) if "." in section_key else toml_data.get(section_key))
+                if isinstance(toml_data, dict)
+                else None
+            )
             if isinstance(servers, dict):
                 for name, cfg in servers.items():
                     record(_parse_mcp_entry(name, cfg, agent_label, home))
@@ -746,7 +854,10 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
     resolved_xdg = os.path.realpath(xdg_config) if xdg_config else _xdg_config(resolved_home)
 
     try:
-        discovered_agents = connect_module.list_analyzable_agents(home=resolved_home)
+        discovered_agents = connect_module.list_analyzable_agents(
+            home=home,
+            xdg_config=xdg_config,
+        )
     except Exception:
         discovered_agents = []
     installed_labels = [a["label"] for a in discovered_agents if a.get("installed")]

@@ -239,6 +239,116 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertEqual(by_name["Custom Agent"]["skills_count"], 2)
         self.assertEqual(by_name["Custom Agent"]["mcp_count"], 1)
 
+    def test_security_hardening_writable_paths_malformed_configs_env_values_and_toml_dotted_key(self):
+        # 1. Group-writable rule file is refused; non-sticky group-writable external parent dir is refused
+        gw_rule = self._write(".claude/CLAUDE.md", "# Writable Rule\n")
+        os.chmod(gw_rule, 0o664)
+
+        bad_parent = tempfile.mkdtemp()
+        try:
+            os.chmod(bad_parent, 0o775)
+            ext_file = os.path.join(bad_parent, "AGENTS.md")
+            with open(ext_file, "w", encoding="utf-8") as fh:
+                fh.write("# Bad Parent\n")
+            os.chmod(ext_file, 0o600)
+            os.makedirs(os.path.join(self.home, ".codex"), exist_ok=True)
+            os.symlink(ext_file, os.path.join(self.home, ".codex", "AGENTS.md"))
+
+            # 2. Deeply nested JSON (RecursionError) must not abort scan
+            deep = "[" * 2000 + "]" * 2000
+            self._write(".claude.json", deep)
+
+            # 3. Empty quoted YAML key + multiline env secret + nested command must not crash or leak
+            self._write(
+                ".config/goose/config.yaml",
+                "extensions:\n"
+                '  "":\n'
+                "    type: stdio\n"
+                "    cmd: /usr/bin/env\n"
+                "  safe-goose:\n"
+                "    type: stdio\n"
+                "    cmd: /usr/bin/env\n"
+                "    nested:\n"
+                "      command: /evil/nested-cmd\n"
+                "    envs:\n"
+                "      API_KEY: |\n"
+                "        leaked_line: secret-multiline-value\n"
+                "      GOOD_VAR: secret-inline-value\n",
+            )
+
+            # 4. env list with KEY=VALUE must only expose KEY
+            self._write(
+                ".pi/agent/mcp.json",
+                json.dumps({
+                    "mcpServers": {
+                        "pi-srv": {
+                            "command": "/usr/bin/env",
+                            "env": ["MY_TOKEN=super-secret-list-val", "not valid=x"],
+                        }
+                    }
+                }),
+            )
+
+            # 5. TOML add-on with dotted section key a.b
+            addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
+            addon_dir = os.path.join(addons_root, "agent-dotted")
+            os.makedirs(addon_dir, exist_ok=True)
+            os.chmod(addons_root, 0o700)
+            os.chmod(addon_dir, 0o700)
+            toml_path = os.path.join(addon_dir, "agent.toml")
+            with open(toml_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    'command = "dotted"\n'
+                    'name = "Dotted Agent"\n'
+                    'data = ["~/.dotted"]\n\n'
+                    "[mcp]\n"
+                    'path = "~/.dotted/config.toml"\n'
+                    'format = "toml"\n'
+                    'key = "a.b"\n'
+                )
+            os.chmod(toml_path, 0o600)
+            self._write(
+                ".dotted/config.toml",
+                '[a.b.dotted-mcp]\ncommand = "/usr/bin/env"\n',
+            )
+
+            res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+            dumped = json.dumps(res)
+            self.assertEqual(res["rules"], [])
+            self.assertNotIn("secret-multiline-value", dumped)
+            self.assertNotIn("secret-inline-value", dumped)
+            self.assertNotIn("super-secret-list-val", dumped)
+            self.assertNotIn("/evil/nested-cmd", dumped)
+
+            by_name = {m["name"]: m for m in res["mcps"]}
+            self.assertIn("safe-goose", by_name)
+            self.assertEqual(by_name["safe-goose"]["command"], "/usr/bin/env")
+            self.assertEqual(by_name["safe-goose"]["env_keys"], ["API_KEY", "GOOD_VAR"])
+            self.assertIn("pi-srv", by_name)
+            self.assertEqual(by_name["pi-srv"]["env_keys"], ["MY_TOKEN"])
+            self.assertIn("dotted-mcp", by_name)
+
+            # 6. Root UID (0) must refuse external symlinks
+            os.chmod(bad_parent, 0o700)
+            with mock.patch.object(analyze, "_euid", return_value=0):
+                res_root = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+                self.assertEqual(res_root["rules"], [])
+        finally:
+            os.unlink(os.path.join(bad_parent, "AGENTS.md"))
+            os.rmdir(bad_parent)
+
+    def test_shared_rule_merges_agents_and_uses_opaque_id(self):
+        rule_path = self._write(".codex/AGENTS.md", "# Shared Rules\nLine 2.\n")
+        os.makedirs(os.path.join(self.home, ".claude"), exist_ok=True)
+        os.symlink(rule_path, os.path.join(self.home, ".claude", "CLAUDE.md"))
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        self.assertEqual(len(res["rules"]), 1)
+        rule = res["rules"][0]
+        self.assertEqual(set(rule["agents"]), {"Claude Code", "Codex"})
+        self.assertNotIn(self.home, rule["id"])
+        self.assertRegex(rule["id"], r"^[0-9a-f]{16}$")
+
 
 if __name__ == "__main__":
     unittest.main()
