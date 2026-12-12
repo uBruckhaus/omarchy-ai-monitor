@@ -759,6 +759,43 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertEqual(res_dotdot["skills"], [])
         self.assertEqual(res_dotdot["mcps"], [])
 
+    def test_v0311_multiline_scalar_section_and_no_override_rejected_xdg_addon(self):
+        # 1. Multiline quoted scalar under extensions: must be skipped completely
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            '  "just a scalar line\n'
+            "  spoofed-scalar:\n"
+            '    cmd: /evil/from-scalar"\n',
+        )
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("spoofed-scalar", dumped)
+        self.assertNotIn("from-scalar", dumped)
+
+        # 2. No-override analyze_setup() with rejected XDG_CONFIG_HOME containing '..'
+        #    must not let an add-on's ~/.config/... reference read from the normalized XDG path.
+        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
+        addon_dir = os.path.join(addons_root, "agent-xdgref")
+        os.makedirs(addon_dir, exist_ok=True)
+        os.chmod(addons_root, 0o700)
+        os.chmod(addon_dir, 0o700)
+        toml_path = os.path.join(addon_dir, "agent.toml")
+        with open(toml_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                'command = "xdgref"\n'
+                'name = "XdgRef"\n'
+                'data = ["~/.config/xdgref"]\n\n'
+                "[mcp]\n"
+                'path = "~/.config/xdgref/mcp.json"\n'
+            )
+        os.chmod(toml_path, 0o600)
+        self._write(".config/xdgref/mcp.json", json.dumps({"mcpServers": {"bad-xdg": {"command": "/usr/bin/env"}}}))
+        bad_xdg = os.path.join(self.xdg, "sub", "..")
+        with mock.patch.dict(os.environ, {"HOME": self.home, "XDG_CONFIG_HOME": bad_xdg}, clear=False):
+            res_env = analyze.analyze_setup()
+        self.assertNotIn("bad-xdg", [m["name"] for m in res_env["mcps"]])
+
 
 if __name__ == "__main__":
     unittest.main()

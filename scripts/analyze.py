@@ -978,12 +978,18 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             skip_envs = False
             env_key_indent = -1
         if server_indent < 0 or indent <= server_indent:
+            colon = find_yaml_colon(trimmed)
             if server_indent < 0:
-                # Reject flow-style, sequence, anchored, tagged, or alias section values immediately.
-                if trimmed[0] in ("{", "[", "-", "&", "!", "*"):
+                # Require an unambiguous block-mapping server key on the first line;
+                # skip multiline scalars, flow maps, sequences, anchors, tags, or aliases.
+                if (
+                    trimmed[0] in ("{", "[", "-", "&", "!", "*")
+                    or colon <= 0
+                    or colon != len(trimmed) - 1
+                    or not unquote(trimmed[:colon])
+                ):
                     break
                 server_indent = indent
-            colon = find_yaml_colon(trimmed)
             if colon > 0 and colon == len(trimmed) - 1:
                 candidate = unquote(trimmed[:colon])
                 field_indent = -1
@@ -1333,9 +1339,10 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
 
     try:
         raw_agents = connect_module.list_analyzable_agents(
-            home=trusted_home if home is not None else None,
-            xdg_config=trusted_xdg if xdg_config is not None else None,
+            home=trusted_home or "",
+            xdg_config=trusted_xdg or "",
             allow_local_addons=trusted_home is not None,
+            allow_system_addons=home is None,
         )
     except Exception:
         raw_agents = []

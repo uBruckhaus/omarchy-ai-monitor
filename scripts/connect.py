@@ -180,7 +180,7 @@ def _parse_home_or_xdg_ref(raw, ctx):
     if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
         return None
     resolved = ctx.path((base, norm))
-    if not _within(resolved, (ctx.home, ctx.xdg)):
+    if not resolved or not _within(resolved, tuple(r for r in (ctx.home, ctx.xdg) if r)):
         return None
     return (base, norm)
 
@@ -344,15 +344,16 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     }
 
 
-def _discover_dynamic_specs(ctx, *, allow_local: bool = True) -> list:
+def _discover_dynamic_specs(ctx, *, allow_local: bool = True, allow_system: bool | None = None) -> list:
     seen = {a["id"] for a in _AGENTS}
     found = []
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     allowed_uids = (_euid(), 0)
     roots = []
-    if allow_local:
+    if allow_local and ctx.home:
         roots.append((ctx.home, (".local", "lib", "maprisma", "addons")))
-    if not ctx.explicit_home:
+    use_system = (not ctx.explicit_home) if allow_system is None else allow_system
+    if use_system:
         roots.append(("/", ("usr", "share", "maprisma", "addons")))
     for base_dir, rel_parts in roots:
         root_fd = _open_trusted_dir_chain(base_dir, rel_parts)
@@ -418,19 +419,23 @@ class _Ctx:
             self.data_dir = store.default_data_dir()
         else:
             # An explicit home pins every path below it (tests, previews).
-            self.home = os.path.abspath(os.fspath(home))
-            self.xdg = (
-                os.path.abspath(os.fspath(xdg_config))
-                if xdg_config
-                else os.path.join(self.home, ".config")
-            )
-            self.data_dir = os.path.join(self.home, ".local", "share", store.APP_DIR)
+            self.home = os.path.abspath(os.fspath(home)) if home else ""
+            if xdg_config is None:
+                self.xdg = os.path.join(self.home, ".config") if self.home else ""
+            elif xdg_config == "":
+                self.xdg = ""
+            else:
+                self.xdg = os.path.abspath(os.fspath(xdg_config))
+            self.data_dir = os.path.join(self.home, ".local", "share", store.APP_DIR) if self.home else ""
 
     def path(self, ref):
         if ref is None:
             return None
         base, rel = ref
-        return os.path.join(self.home if base == "home" else self.xdg, rel)
+        root = self.home if base == "home" else self.xdg
+        if not root:
+            return None
+        return os.path.join(root, rel)
 
     def show(self, path: str) -> str:
         if path == self.home:
@@ -1351,11 +1356,23 @@ def detect(*, home=None) -> list:
     return out
 
 
-def list_analyzable_agents(*, home=None, xdg_config=None, allow_local_addons: bool = True) -> list:
+def list_analyzable_agents(
+    *,
+    home=None,
+    xdg_config=None,
+    allow_local_addons: bool = True,
+    allow_system_addons: bool | None = None,
+) -> list:
     """Built-in and dynamic add-on agents with install status and config/rule/data paths (read-only)."""
     ctx = _Ctx(home, xdg_config=xdg_config)
     builtin_ids = {spec["id"] for spec in _AGENTS}
-    specs = list(_AGENTS) + list(_discover_dynamic_specs(ctx, allow_local=allow_local_addons))
+    specs = list(_AGENTS) + list(
+        _discover_dynamic_specs(
+            ctx,
+            allow_local=allow_local_addons,
+            allow_system=allow_system_addons,
+        )
+    )
     out = []
     for spec in specs:
         out.append({
