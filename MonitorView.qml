@@ -6109,7 +6109,7 @@ PanelKeyCatcher {
           Caption {
             visible: !!(root.analysisData && root.analysisData.truncated === true)
             width: parent.width
-            text: "Showing partial results (output was shortened to fit the panel limit)."
+            text: root.tx("Showing partial results (scan or panel output limit reached).")
             color: Commons.Color.accent
           }
 

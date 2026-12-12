@@ -45,6 +45,7 @@ MAX_SKILLS = 120
 MAX_SKILL_VISITS_PER_ROOT = MAX_SKILLS * 2
 MAX_SYMLINK_HOPS = 16
 MAX_MCPS = 60
+MAX_MCP_INSPECT = MAX_MCPS * 3
 MAX_HEADINGS = 10
 MAX_TIPS = 12
 MAX_ENV_KEYS = 12
@@ -584,7 +585,7 @@ def _scan_rules(
     discovered_agents: list[dict],
     *,
     allowed_roots: tuple[str, ...],
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     candidates = []
     if home:
         candidates.extend([
@@ -608,6 +609,7 @@ def _scan_rules(
         for d in a.get("dirs", ()):
             candidates.append((label, [label], os.path.join(d, "AGENTS.md")))
     by_real: dict[str, dict] = {}
+    truncated = False
     for label, agents, path in candidates:
         read_res = _read_safe_text_with_path(path, MAX_RULE_BYTES, allowed_roots=allowed_roots)
         if read_res is None:
@@ -620,6 +622,7 @@ def _scan_rules(
                     existing["agents"].append(a)
             continue
         if len(by_real) >= MAX_RULES:
+            truncated = True
             continue
         lines = text.count("\n") + (1 if text else 0)
         tokens = estimate_tokens(text)
@@ -639,7 +642,7 @@ def _scan_rules(
         }
     rules = list(by_real.values())
     rules.sort(key=lambda r: (-r["always_tokens"], r["label"]))
-    return rules
+    return rules, truncated
 
 
 def _scan_skills(
@@ -648,7 +651,7 @@ def _scan_skills(
     discovered_agents: list[dict],
     *,
     allowed_roots: tuple[str, ...],
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     roots = []
     if home:
         roots.extend([
@@ -675,6 +678,7 @@ def _scan_skills(
             roots.append((a["label"], os.path.join(d, "skills")))
     by_real: dict[str, dict] = {}
     name_to_reals: dict[str, set[str]] = {}
+    truncated = False
 
     for agent_label, root in roots:
         opened_root = _open_trusted_path(root, expect_dir=True, allowed_roots=allowed_roots)
@@ -688,6 +692,7 @@ def _scan_skills(
                 with os.scandir(root_fd) as it:
                     for de in it:
                         if visits >= MAX_SKILL_VISITS_PER_ROOT:
+                            truncated = True
                             break
                         visits += 1
                         if not de.name.startswith("."):
@@ -736,6 +741,7 @@ def _scan_skills(
                             by_real[real_dir]["agents"].append(agent_label)
                         continue
                     if len(by_real) >= MAX_SKILLS:
+                        truncated = True
                         continue
                     read_res = _read_safe_text_with_path(
                         "SKILL.md",
@@ -791,7 +797,7 @@ def _scan_skills(
 
     skills = list(by_real.values())
     skills.sort(key=lambda s: (-s["always_tokens"], s["name"].lower()))
-    return skills
+    return skills, truncated
 
 
 def _remote_host(url: str) -> str:
@@ -893,7 +899,7 @@ def _scan_mcps(
     discovered_agents: list[dict],
     *,
     allowed_roots: tuple[str, ...],
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     json_sources = []
     if home:
         json_sources.extend([
@@ -922,8 +928,11 @@ def _scan_mcps(
         elif style != "yaml":
             json_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcpServers", MAX_CONFIG_BYTES))
     merged: dict[tuple[str, str, str, str], dict] = {}
+    inspected = 0
+    truncated = False
 
     def record(entry: dict | None):
+        nonlocal truncated
         if entry is None:
             return
         # Merge only equivalent configurations (same name, transport, command/host).
@@ -940,8 +949,13 @@ def _scan_mcps(
                 existing["command_found"] = entry["command_found"]
         elif len(merged) < MAX_MCPS:
             merged[key] = entry
+        else:
+            truncated = True
 
     for agent_label, path, section_key, cap in json_sources:
+        if inspected >= MAX_MCP_INSPECT:
+            truncated = True
+            break
         raw = _read_safe_text(path, cap, allowed_roots=allowed_roots)
         if raw is None:
             continue
@@ -957,10 +971,17 @@ def _scan_mcps(
         if not isinstance(section, dict):
             continue
         for name, cfg in section.items():
+            if inspected >= MAX_MCP_INSPECT:
+                truncated = True
+                break
+            inspected += 1
             record(_parse_mcp_entry(name, cfg, agent_label, home))
 
     # TOML sources (Codex + any TOML add-on agents)
     for agent_label, path, section_key in toml_sources:
+        if inspected >= MAX_MCP_INSPECT:
+            truncated = True
+            break
         toml_raw = _read_safe_text(path, MAX_CONFIG_BYTES, allowed_roots=allowed_roots)
         if toml_raw is not None:
             try:
@@ -974,11 +995,15 @@ def _scan_mcps(
             )
             if isinstance(servers, dict):
                 for name, cfg in servers.items():
+                    if inspected >= MAX_MCP_INSPECT:
+                        truncated = True
+                        break
+                    inspected += 1
                     record(_parse_mcp_entry(name, cfg, agent_label, home))
 
     mcps = list(merged.values())
     mcps.sort(key=lambda m: (m["command_found"] is not False, -len(m["agents"]), m["name"].lower()))
-    return mcps
+    return mcps, truncated
 
 
 def _build_assistants_summary(
@@ -1146,9 +1171,9 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
     if scan_home and os.path.isdir(os.path.join(scan_home, ".codeium", "windsurf")):
         installed_labels.append("Windsurf")
 
-    rules = _scan_rules(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
-    skills = _scan_skills(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
-    mcps = _scan_mcps(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
+    rules, rules_trunc = _scan_rules(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
+    skills, skills_trunc = _scan_skills(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
+    mcps, mcps_trunc = _scan_mcps(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
     assistants = _build_assistants_summary(
         rules,
         skills,
@@ -1163,6 +1188,7 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
         "mcps": mcps,
         "assistants": assistants,
         "tips": tips,
+        "truncated": bool(rules_trunc or skills_trunc or mcps_trunc),
         "totals": {
             "rules": len(rules),
             "rules_tokens": sum(r["always_tokens"] for r in rules),

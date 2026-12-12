@@ -360,11 +360,61 @@ _SPACES = re.compile(r"[ \t]+")
 _MANY_NEWLINES = re.compile(r"\n{3,}")
 _REDACTED = "[REDACTED]"
 
+_PEM_HEADER_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+_PEM_TAIL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ ")
+
+
+def _find_pem_delimiter(text: str, marker: str, start: int) -> tuple[int, int] | None:
+    """Linear-time search for `-----<marker>[A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----`."""
+    n = len(text)
+    pos = start
+    mlen = len(marker)
+    while pos < n:
+        idx = text.find(marker, pos)
+        if idx < 0:
+            return None
+        i = idx + mlen
+        while i < n and text[i] in _PEM_HEADER_CHARS:
+            i += 1
+        if text.startswith("-----", i):
+            label = text[idx + mlen : i]
+            pk = label.find("PRIVATE KEY")
+            if pk >= 0:
+                tail = label[pk + len("PRIVATE KEY") :]
+                if all(ch in _PEM_TAIL_CHARS for ch in tail):
+                    return idx, i + 5
+            pos = i + 5
+        else:
+            pos = max(idx + mlen, i)
+    return None
+
+
+class _LinearPemRedactor:
+    def sub(self, repl: str, text: str) -> str:
+        if "-----BEGIN" not in text:
+            return text
+        out: list[str] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            begin = _find_pem_delimiter(text, "-----BEGIN", pos)
+            if begin is None:
+                out.append(text[pos:])
+                break
+            b_start, b_end = begin
+            out.append(text[pos:b_start])
+            out.append(repl)
+            end = _find_pem_delimiter(text, "-----END", b_end)
+            if end is None:
+                pos = n
+                break
+            pos = end[1]
+        return "".join(out)
+
+
 # (name, pattern, replacement); applied in this order.
 SECRET_PATTERNS = (
-    ("pem_private_key", re.compile(
-        r"-----BEGIN[A-Z0-9 ]{0,32}PRIVATE KEY[A-Z ]{0,16}-----.*?"
-        r"(?:-----END[A-Z0-9 ]{0,32}PRIVATE KEY[A-Z ]{0,16}-----|\Z)", re.S), _REDACTED),
+    ("pem_private_key", _LinearPemRedactor(), _REDACTED),
     ("url_credentials", re.compile(
         r"\b([A-Za-z][A-Za-z0-9+.\-]{0,20}://)[^\s/@:]*:[^\s/@]+@"),
         r"\1" + _REDACTED + "@"),

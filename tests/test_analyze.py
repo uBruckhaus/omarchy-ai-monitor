@@ -511,6 +511,25 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertLess(len(capped["analysis"]["skills"]), 60)
         self.assertGreater(len(capped["analysis"]["skills"]), 0)
 
+    def test_v0319_long_custom_pem_label_and_mcp_scan_truncation(self):
+        # 1. Long custom PEM label (>32 chars before PRIVATE KEY) is still redacted linearly
+        import scripts.store as store_mod
+        pem = (
+            "-----BEGIN CLIENT AUTHENTICATION SIGNING RSA PRIVATE KEY-----\n"
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC\n"
+            "-----END CLIENT AUTHENTICATION SIGNING RSA PRIVATE KEY-----"
+        )
+        redacted = store_mod.redact_secrets(pem)
+        self.assertEqual(redacted, "[REDACTED]")
+        self.assertNotIn("MIIEvgIBADAN", redacted)
+
+        # 2. >60 MCP entries caps at 60 and sets analysis['truncated'] = True
+        servers = {f"srv-{i:03d}": {"url": f"https://mcp{i}.example.test/sse"} for i in range(65)}
+        self._write(".claude.json", json.dumps({"mcpServers": servers}))
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        self.assertEqual(len(res["mcps"]), analyze.MAX_MCPS)
+        self.assertTrue(res["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()
