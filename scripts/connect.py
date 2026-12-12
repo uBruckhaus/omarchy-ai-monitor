@@ -379,22 +379,22 @@ def _discover_dynamic_specs(
     use_system = (not ctx.explicit_home) if allow_system is None else allow_system
     if use_system:
         roots.append(("/", ("usr", "share", "maprisma", "addons")))
-    max_visits = _ADDON_MAX_DISCOVERED * 4
-    visits = 0
+    max_visits_per_root = _ADDON_MAX_DISCOVERED * 4
     for base_dir, rel_parts in roots:
-        if visits >= max_visits or len(found) >= _ADDON_MAX_DISCOVERED:
+        if len(found) >= _ADDON_MAX_DISCOVERED:
             if trunc_out is not None:
                 trunc_out.append(True)
             break
         root_fd = _open_trusted_dir_chain(base_dir, rel_parts)
         if root_fd is None:
             continue
+        visits = 0
         try:
             names = []
             try:
                 with os.scandir(root_fd) as it:
                     for de in it:
-                        if visits >= max_visits:
+                        if visits >= max_visits_per_root:
                             if trunc_out is not None:
                                 trunc_out.append(True)
                             break
@@ -441,14 +441,58 @@ def _discover_dynamic_specs(
     return found
 
 
+def _load_dynamic_spec_by_id(agent_id: str, ctx):
+    if not store.is_valid_agent_id(agent_id):
+        return None
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    allowed_uids = (_euid(), 0)
+    roots = []
+    if ctx.home:
+        roots.append((ctx.home, (".local", "lib", "maprisma", "addons")))
+    if not ctx.explicit_home:
+        roots.append(("/", ("usr", "share", "maprisma", "addons")))
+    dirname = "agent-" + agent_id
+    for base_dir, rel_parts in roots:
+        root_fd = _open_trusted_dir_chain(base_dir, rel_parts)
+        if root_fd is None:
+            continue
+        try:
+            try:
+                entry_fd = os.open(dirname, dir_flags, dir_fd=root_fd)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(entry_fd)
+                if (
+                    not stat.S_ISDIR(st.st_mode)
+                    or st.st_uid not in allowed_uids
+                    or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                ):
+                    continue
+                text = _read_addon_toml_at(entry_fd, "agent.toml")
+            finally:
+                os.close(entry_fd)
+            if text is None:
+                continue
+            try:
+                spec = _parse_addon_spec(agent_id, text, ctx)
+            except Exception:
+                continue
+            if spec is not None:
+                return spec
+        finally:
+            os.close(root_fd)
+    return None
+
+
 def _spec(agent_id, ctx=None) -> dict:
     for spec in _AGENTS:
         if spec["id"] == agent_id:
             return spec
     if ctx is not None and isinstance(agent_id, str):
-        for spec in _discover_dynamic_specs(ctx):
-            if spec["id"] == agent_id:
-                return spec
+        direct = _load_dynamic_spec_by_id(agent_id, ctx)
+        if direct is not None:
+            return direct
     raise ConnectError(f"Unknown agent: {str(agent_id)[:40]!r}.")
 
 

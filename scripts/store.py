@@ -412,6 +412,59 @@ class _LinearPemRedactor:
         return "".join(out)
 
 
+_B64URL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_ALNUM_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+
+class _LinearJwtRedactor:
+    """Linear O(n) JWT redactor preserving `(?<![A-Za-z0-9])eyJ...` boundary without backtracking."""
+
+    def sub(self, repl: str, text: str) -> str:
+        if "eyJ" not in text:
+            return text
+        out: list[str] = []
+        n = len(text)
+        last_emit = 0
+        pos = 0
+        while pos < n:
+            idx = text.find("eyJ", pos)
+            if idx < 0:
+                break
+            if idx > 0 and text[idx - 1] in _ALNUM_CHARS:
+                pos = idx + 3
+                continue
+            # Scan first base64url segment (starts with 'eyJ', needs >= 10 more chars before '.')
+            i = idx + 3
+            while i < n and text[i] in _B64URL_CHARS:
+                i += 1
+            if i - (idx + 3) < 10 or i >= n or text[i] != ".":
+                # No dot after this base64url run — skip past the whole run in O(1) amortized!
+                pos = i
+                continue
+            # Scan second base64url segment (>= 10 chars before '.')
+            j = i + 1
+            while j < n and text[j] in _B64URL_CHARS:
+                j += 1
+            if j - (i + 1) < 10 or j >= n or text[j] != ".":
+                pos = j
+                continue
+            # Scan third base64url segment (>= 10 chars)
+            k = j + 1
+            while k < n and text[k] in _B64URL_CHARS:
+                k += 1
+            if k - (j + 1) < 10:
+                pos = k
+                continue
+            out.append(text[last_emit:idx])
+            out.append(repl)
+            last_emit = k
+            pos = k
+        if last_emit == 0:
+            return text
+        out.append(text[last_emit:])
+        return "".join(out)
+
+
 # (name, pattern, replacement); applied in this order.
 SECRET_PATTERNS = (
     ("pem_private_key", _LinearPemRedactor(), _REDACTED),
@@ -430,9 +483,7 @@ SECRET_PATTERNS = (
     ("aws_access_key", re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])"),
      _REDACTED),
     ("huggingface_token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}"), _REDACTED),
-    ("jwt", re.compile(
-        r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
-        _REDACTED),
+    ("jwt", _LinearJwtRedactor(), _REDACTED),
     ("keyword_token", re.compile(
         r"(?i)((?:key|token|secret|passw(?:or)?d|pwd)[A-Za-z0-9_\-]*[\"']?"
         r"\s*(?:(?:[:=]|\bis\b)\s*)?[\"']?)[A-Za-z0-9+/_\-]{32,}={0,2}"),
