@@ -453,7 +453,11 @@ def server_command() -> list:
 def _installed(spec, ctx) -> bool:
     if any(shutil.which(b) for b in spec["bins"]):
         return True
-    return any(os.path.isdir(ctx.path(d)) for d in spec["dirs"])
+    for d in spec["dirs"]:
+        p = ctx.path(d)
+        if p and os.path.isdir(p):
+            return True
+    return False
 
 
 def _entry(style: str) -> dict:

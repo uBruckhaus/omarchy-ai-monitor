@@ -796,6 +796,51 @@ class AnalyzeSetupTests(unittest.TestCase):
             res_env = analyze.analyze_setup()
         self.assertNotIn("bad-xdg", [m["name"] for m in res_env["mcps"]])
 
+    def test_v0313_flow_server_on_next_line_hyphen_key_and_home_addon_with_rejected_xdg(self):
+        # 1. Server whose flow mapping starts on the line after `server:` must be skipped,
+        #    while a hyphen-prefixed server key like `-runner:` is still recognized.
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            "  -runner:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "  next-line-flow:\n"
+            "    {\n"
+            '    envs: { SECRET: "line1\n'
+            '    cmd: /evil/flow-next-line-secret" }\n'
+            "    }\n",
+        )
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("flow-next-line-secret", dumped)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertIn("-runner", by_name)
+        self.assertEqual(by_name["-runner"]["command"], "/usr/bin/env")
+
+        # 2. Rejected XDG_CONFIG_HOME must NOT break discovery of valid HOME-based add-ons
+        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
+        addon_dir = os.path.join(addons_root, "agent-homeref")
+        os.makedirs(addon_dir, exist_ok=True)
+        os.chmod(addons_root, 0o700)
+        os.chmod(addon_dir, 0o700)
+        toml_path = os.path.join(addon_dir, "agent.toml")
+        with open(toml_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                'command = "homeref"\n'
+                'name = "HomeRef"\n'
+                'data = ["~/.homeref"]\n\n'
+                "[mcp]\n"
+                'path = "~/.homeref/mcp.json"\n'
+            )
+        os.chmod(toml_path, 0o600)
+        self._write(".homeref/mcp.json", json.dumps({"mcpServers": {"home-srv": {"command": "/usr/bin/env"}}}))
+        bad_xdg = os.path.join(self.xdg, "sub", "..")
+        with mock.patch.dict(os.environ, {"HOME": self.home, "XDG_CONFIG_HOME": bad_xdg}, clear=False):
+            res_env = analyze.analyze_setup()
+        self.assertIn("home-srv", [m["name"] for m in res_env["mcps"]])
+        self.assertIn("HomeRef", [a["name"] for a in res_env["assistants"]])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -983,7 +983,9 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                 # Require an unambiguous block-mapping entry (`key: ...`) on the first line;
                 # skip multiline scalars, flow maps, sequences, anchors, tags, or aliases.
                 if (
-                    trimmed[0] in ("{", "[", "-", "&", "!", "*")
+                    trimmed[0] in ("{", "[", "&", "!", "*")
+                    or trimmed == "-"
+                    or trimmed.startswith(("- ", "-\t"))
                     or colon <= 0
                 ):
                     break
@@ -1043,15 +1045,26 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                         env_set.add(k)
             continue
         if field_indent < 0:
+            colon = find_yaml_colon(trimmed)
+            if (
+                trimmed[0] in ("{", "[", "&", "!", "*")
+                or trimmed == "-"
+                or trimmed.startswith(("- ", "-\t"))
+                or colon <= 0
+            ):
+                # Flow-style, scalar, anchored, tagged, or sequence server value: skip entire server node.
+                current_server = None
+                continue
             field_indent = indent
         elif indent != field_indent:
             # Skip nested mappings, lists, or multiline scalar bodies under another field.
             continue
-        if trimmed.startswith("-"):
-            continue
-        colon = find_yaml_colon(trimmed)
-        if colon <= 0:
-            continue
+        else:
+            if trimmed == "-" or trimmed.startswith(("- ", "-\t")):
+                continue
+            colon = find_yaml_colon(trimmed)
+            if colon <= 0:
+                continue
         key = unquote(trimmed[:colon])
         val = trimmed[colon + 1:].strip()
         if key in ("envs", "env"):
