@@ -363,8 +363,8 @@ _REDACTED = "[REDACTED]"
 # (name, pattern, replacement); applied in this order.
 SECRET_PATTERNS = (
     ("pem_private_key", re.compile(
-        r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*?"
-        r"(?:-----END[A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|\Z)", re.S), _REDACTED),
+        r"-----BEGIN[A-Z0-9 ]{0,32}PRIVATE KEY[A-Z ]{0,16}-----.*?"
+        r"(?:-----END[A-Z0-9 ]{0,32}PRIVATE KEY[A-Z ]{0,16}-----|\Z)", re.S), _REDACTED),
     ("url_credentials", re.compile(
         r"\b([A-Za-z][A-Za-z0-9+.\-]{0,20}://)[^\s/@:]*:[^\s/@]+@"),
         r"\1" + _REDACTED + "@"),

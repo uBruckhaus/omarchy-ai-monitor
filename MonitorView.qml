@@ -6086,6 +6086,12 @@ PanelKeyCatcher {
 
           Caption { visible: root.analysisLoading; width: parent.width; text: root.t("analyzeLoading") }
           Caption { visible: root.analysisError !== ""; width: parent.width; text: root.analysisError; color: Commons.Color.urgent }
+          Caption {
+            visible: !!(root.analysisData && root.analysisData.truncated === true)
+            width: parent.width
+            text: "Showing partial results (output was shortened to fit the panel limit)."
+            color: Commons.Color.accent
+          }
 
           // Health tips
           Rectangle {

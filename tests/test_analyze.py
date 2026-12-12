@@ -466,6 +466,51 @@ class AnalyzeSetupTests(unittest.TestCase):
             _shutil.rmtree(gw_parent, ignore_errors=True)
             _shutil.rmtree(good_xdg, ignore_errors=True)
 
+    def test_v0317_pem_redaction_linear_bad_addon_isolated_and_entry_cap(self):
+        # 1. Incomplete PEM-like header with many PRIVATE KEY fragments finishes linearly
+        import scripts.store as store_mod
+        hostile = "-----BEGIN " + ("PRIVATE KEY " * 200) + "UNFINISHED"
+        self.assertIsInstance(store_mod.redact_secrets(hostile), str)
+
+        # 2. One malformed add-on (huge hex int in mcp.format) must NOT drop a valid sibling add-on
+        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
+        bad_dir = os.path.join(addons_root, "agent-badfmt")
+        good_dir = os.path.join(addons_root, "agent-goodfmt")
+        os.makedirs(bad_dir, exist_ok=True)
+        os.makedirs(good_dir, exist_ok=True)
+        os.chmod(addons_root, 0o700)
+        os.chmod(bad_dir, 0o700)
+        os.chmod(good_dir, 0o700)
+        huge_hex = "0x" + ("f" * 5000)
+        bad_toml = os.path.join(bad_dir, "agent.toml")
+        with open(bad_toml, "w", encoding="utf-8") as fh:
+            fh.write(f'command = "bad"\nname = "Bad"\n\n[mcp]\npath = "~/.bad/mcp.json"\nformat = {huge_hex}\n')
+        os.chmod(bad_toml, 0o600)
+        good_toml = os.path.join(good_dir, "agent.toml")
+        with open(good_toml, "w", encoding="utf-8") as fh:
+            fh.write('command = "good"\nname = "Good Addon"\ndata = ["~/.good"]\n\n[mcp]\npath = "~/.good/mcp.json"\n')
+        os.chmod(good_toml, 0o600)
+        self._write(".good/mcp.json", json.dumps({"mcpServers": {"good-srv": {"command": "/usr/bin/env"}}}))
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        self.assertIn("good-srv", [m["name"] for m in res["mcps"]])
+
+        # 3. enforce_result_cap drops entries when heading trimming alone is insufficient
+        import scripts.monitor as monitor_mod
+        big = {
+            "v": 1, "type": "result", "id": 1, "cmd": "analyze", "ok": True,
+            "analysis": {
+                "rules": [], "mcps": [], "assistants": [], "tips": [],
+                "skills": [{"id": f"s{i}", "name": f"skill-{i}", "description": "D" * 200, "headings": []} for i in range(60)],
+                "totals": {"rules": 0, "skills": 60, "mcps": 0},
+            },
+        }
+        capped = monitor_mod.enforce_result_cap(big, max_bytes=2048)
+        self.assertTrue(capped["ok"])
+        self.assertTrue(capped["analysis"]["truncated"])
+        self.assertLess(len(capped["analysis"]["skills"]), 60)
+        self.assertGreater(len(capped["analysis"]["skills"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -338,6 +338,12 @@ def _open_trusted_path(
                 if not link_target or "\x00" in link_target:
                     close_stack()
                     return None
+                if is_last and not expect_dir and (
+                    link_target.endswith(os.sep) or link_target.endswith(os.sep + ".") or link_target == "."
+                ):
+                    # Linux rejects a symlink to a regular file with trailing '/' or '/.' as ENOTDIR.
+                    close_stack()
+                    return None
                 link_parts = [p for p in link_target.split(os.sep) if p and p != "."]
                 if os.path.isabs(link_target):
                     if not reset_to_root():

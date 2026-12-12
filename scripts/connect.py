@@ -295,7 +295,13 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
         else agent_id
     ) or agent_id
 
-    fmt = str(mcp.get("format") or "json").strip().lower()
+    raw_fmt = mcp.get("format")
+    if raw_fmt is None:
+        fmt = "json"
+    elif isinstance(raw_fmt, str):
+        fmt = raw_fmt.strip().lower() or "json"
+    else:
+        return None
     raw_key = mcp.get("key")
     if raw_key is None or (isinstance(raw_key, str) and not raw_key.strip()):
         key = "mcp_servers" if fmt == "toml" else "mcpServers"
@@ -303,8 +309,20 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
         key = raw_key.strip()
     else:
         return None
-    shape = str(mcp.get("shape") or "").strip().lower()
-    write_mode = str(mcp.get("write") or "").strip().lower()
+    raw_shape = mcp.get("shape")
+    if raw_shape is None:
+        shape = ""
+    elif isinstance(raw_shape, str):
+        shape = raw_shape.strip().lower()
+    else:
+        return None
+    raw_write = mcp.get("write")
+    if raw_write is None:
+        write_mode = ""
+    elif isinstance(raw_write, str):
+        write_mode = raw_write.strip().lower()
+    else:
+        return None
 
     if fmt == "toml":
         mode, style = "manual", "toml"
@@ -389,7 +407,10 @@ def _discover_dynamic_specs(ctx, *, allow_local: bool = True, allow_system: bool
                     os.close(entry_fd)
                 if text is None:
                     continue
-                spec = _parse_addon_spec(agent_id, text, ctx)
+                try:
+                    spec = _parse_addon_spec(agent_id, text, ctx)
+                except Exception:
+                    continue
                 if spec is not None:
                     seen.add(agent_id)
                     found.append(spec)
