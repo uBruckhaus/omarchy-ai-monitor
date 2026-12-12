@@ -540,6 +540,9 @@ class AnalyzeSetupTests(unittest.TestCase):
         # 2. Long run of non-breaking spaces after 'secret' with no token finishes in linear time
         hostile_ws = "secret" + ("\u00a0" * 5000) + "!"
         self.assertEqual(store_mod.redact_secrets(hostile_ws), hostile_ws)
+        # 3. Repeated dotless underscore-separated eyJ fragments finish linearly
+        hostile_jwt = "_".join(["eyJabcdefghij"] * 400)
+        self.assertEqual(store_mod.redact_secrets(hostile_jwt), hostile_jwt)
 
 
 if __name__ == "__main__":

@@ -431,7 +431,7 @@ SECRET_PATTERNS = (
      _REDACTED),
     ("huggingface_token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}"), _REDACTED),
     ("jwt", re.compile(
-        r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
+        r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
         _REDACTED),
     ("keyword_token", re.compile(
         r"(?i)((?:key|token|secret|passw(?:or)?d|pwd)[A-Za-z0-9_\-]*[\"']?"

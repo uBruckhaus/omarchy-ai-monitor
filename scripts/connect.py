@@ -362,7 +362,13 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     }
 
 
-def _discover_dynamic_specs(ctx, *, allow_local: bool = True, allow_system: bool | None = None) -> list:
+def _discover_dynamic_specs(
+    ctx,
+    *,
+    allow_local: bool = True,
+    allow_system: bool | None = None,
+    trunc_out: list[bool] | None = None,
+) -> list:
     seen = {a["id"] for a in _AGENTS}
     found = []
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -373,20 +379,36 @@ def _discover_dynamic_specs(ctx, *, allow_local: bool = True, allow_system: bool
     use_system = (not ctx.explicit_home) if allow_system is None else allow_system
     if use_system:
         roots.append(("/", ("usr", "share", "maprisma", "addons")))
+    max_visits = _ADDON_MAX_DISCOVERED * 4
+    visits = 0
     for base_dir, rel_parts in roots:
+        if visits >= max_visits or len(found) >= _ADDON_MAX_DISCOVERED:
+            if trunc_out is not None:
+                trunc_out.append(True)
+            break
         root_fd = _open_trusted_dir_chain(base_dir, rel_parts)
         if root_fd is None:
             continue
         try:
+            names = []
             try:
-                names = sorted(os.listdir(root_fd))
+                with os.scandir(root_fd) as it:
+                    for de in it:
+                        if visits >= max_visits:
+                            if trunc_out is not None:
+                                trunc_out.append(True)
+                            break
+                        visits += 1
+                        if de.name.startswith("agent-"):
+                            names.append(de.name)
             except OSError:
                 continue
+            names.sort()
             for name in names:
                 if len(found) >= _ADDON_MAX_DISCOVERED:
+                    if trunc_out is not None:
+                        trunc_out.append(True)
                     break
-                if not name.startswith("agent-"):
-                    continue
                 agent_id = name[len("agent-"):]
                 if not store.is_valid_agent_id(agent_id) or agent_id in seen:
                     continue
@@ -1387,6 +1409,7 @@ def list_analyzable_agents(
     xdg_config=None,
     allow_local_addons: bool = True,
     allow_system_addons: bool | None = None,
+    trunc_out: list[bool] | None = None,
 ) -> list:
     """Built-in and dynamic add-on agents with install status and config/rule/data paths (read-only)."""
     ctx = _Ctx(home, xdg_config=xdg_config)
@@ -1396,6 +1419,7 @@ def list_analyzable_agents(
             ctx,
             allow_local=allow_local_addons,
             allow_system=allow_system_addons,
+            trunc_out=trunc_out,
         )
     )
     out = []

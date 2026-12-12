@@ -771,7 +771,7 @@ def _scan_skills(
                     headings = _extract_headings(body)
                     level = "heavy" if always_tokens > 140 else ("moderate" if always_tokens > 85 else "light")
                     item = {
-                        "id": _clean_plain(name.lower() + ":" + os.path.basename(real_dir), 80),
+                        "id": hashlib.sha256(os.fsencode(real_dir)).hexdigest()[:16],
                         "name": name,
                         "description": desc,
                         "agents": [agent_label],
@@ -1149,12 +1149,14 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
     scan_home = trusted_home or ""
     scan_xdg = trusted_xdg or ""
 
+    addons_trunc: list[bool] = []
     try:
         raw_agents = connect_module.list_analyzable_agents(
             home=trusted_home or "",
             xdg_config=trusted_xdg or "",
             allow_local_addons=trusted_home is not None,
             allow_system_addons=home is None,
+            trunc_out=addons_trunc,
         )
     except Exception:
         raw_agents = []
@@ -1188,7 +1190,7 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
         "mcps": mcps,
         "assistants": assistants,
         "tips": tips,
-        "truncated": bool(rules_trunc or skills_trunc or mcps_trunc),
+        "truncated": bool(rules_trunc or skills_trunc or mcps_trunc or addons_trunc),
         "totals": {
             "rules": len(rules),
             "rules_tokens": sum(r["always_tokens"] for r in rules),
