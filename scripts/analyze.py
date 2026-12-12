@@ -50,7 +50,6 @@ MAX_TIPS = 12
 MAX_ENV_KEYS = 12
 MCP_EST_TOKENS_PER_SERVER = 1500
 
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,3}\s+(.+?)\s*#*\s*$")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
 _FM_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
@@ -460,6 +459,32 @@ def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]
     return res[0] if res is not None else None
 
 
+def _parse_markdown_heading(line: str) -> str | None:
+    """Linear O(n) ATX heading parser (1-3 '#' with up to 3 leading spaces, no regex backtracking)."""
+    n = len(line)
+    i = 0
+    while i < n and i < 3 and line[i] == " ":
+        i += 1
+    hashes = 0
+    while i < n and line[i] == "#" and hashes < 4:
+        hashes += 1
+        i += 1
+    if hashes < 1 or hashes > 3 or i >= n or line[i] not in (" ", "\t"):
+        return None
+    text = line[i:].strip(" \t")
+    if not text:
+        return None
+    # Strip optional ATX closing sequence of '#' preceded by space/tab (or all '#').
+    end = len(text)
+    while end > 0 and text[end - 1] == "#":
+        end -= 1
+    if end == 0:
+        return None
+    if end < len(text) and text[end - 1] in (" ", "\t"):
+        text = text[:end].rstrip(" \t")
+    return text or None
+
+
 def _extract_headings(body: str) -> list[str]:
     out: list[str] = []
     in_fence = False
@@ -470,9 +495,9 @@ def _extract_headings(body: str) -> list[str]:
             continue
         if in_fence:
             continue
-        m = _HEADING_RE.match(line)
-        if m:
-            cleaned = _clean_plain(m.group(1), 90)
+        heading = _parse_markdown_heading(line)
+        if heading:
+            cleaned = _clean_plain(heading, 90)
             if cleaned:
                 out.append(cleaned)
                 if len(out) >= MAX_HEADINGS:
@@ -799,6 +824,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
     server_indent = -1
     field_indent = -1
     in_envs = False
+    skip_envs = False
     envs_indent = -1
     env_key_indent = -1
 
@@ -857,6 +883,36 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                 at_scalar_start = False
         return line
 
+    def find_yaml_colon(s: str) -> int:
+        """Find the first YAML mapping separator ':' outside quotes (followed by space/tab or EOL)."""
+        in_single = False
+        in_double = False
+        escaped = False
+        for i, ch in enumerate(s):
+            if escaped:
+                escaped = False
+                continue
+            if in_double:
+                if ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                continue
+            if in_single:
+                if ch == "'":
+                    if i + 1 < len(s) and s[i + 1] == "'":
+                        escaped = True
+                    else:
+                        in_single = False
+                continue
+            if i == 0 and ch == '"':
+                in_double = True
+            elif i == 0 and ch == "'":
+                in_single = True
+            elif ch == ":" and (i + 1 == len(s) or s[i + 1] in (" ", "\t")):
+                return i
+        return -1
+
     for raw_line in _YAML_LINE_SPLIT_RE.split(raw):
         cleaned_line = strip_yaml_comment(raw_line)
         trimmed = cleaned_line.strip(" \t")
@@ -873,14 +929,16 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             break
         if in_envs and indent <= envs_indent:
             in_envs = False
+            skip_envs = False
             env_key_indent = -1
         if server_indent < 0 or indent <= server_indent:
-            colon = trimmed.find(":")
+            colon = find_yaml_colon(trimmed)
             if colon > 0 and colon == len(trimmed) - 1:
                 candidate = unquote(trimmed[:colon])
                 server_indent = indent
                 field_indent = -1
                 in_envs = False
+                skip_envs = False
                 env_key_indent = -1
                 if candidate:
                     current_server = candidate
@@ -891,24 +949,32 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                 current_server = None
                 field_indent = -1
                 in_envs = False
+                skip_envs = False
                 env_key_indent = -1
             continue
         if current_server is None:
             continue
         target = servers[current_server]
         if in_envs:
+            if skip_envs:
+                continue
             if env_key_indent < 0:
+                # Skip unsupported flow-style envs maps/lists (e.g. `{ ... }` on the next line).
+                if trimmed[0] in ("{", "[", "-", '"', "'"):
+                    skip_envs = True
+                    continue
                 env_key_indent = indent
             elif indent > env_key_indent:
                 # Skip multiline scalar continuation or nested structures inside an env value.
                 continue
             elif indent < env_key_indent:
                 in_envs = False
+                skip_envs = False
                 env_key_indent = -1
                 continue
             if trimmed.startswith("-"):
                 continue
-            colon = trimmed.find(":")
+            colon = find_yaml_colon(trimmed)
             if colon > 0:
                 k = unquote(trimmed[:colon])
                 if k and _ENV_KEY_RE.match(k):
@@ -923,7 +989,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             continue
         if trimmed.startswith("-"):
             continue
-        colon = trimmed.find(":")
+        colon = find_yaml_colon(trimmed)
         if colon <= 0:
             continue
         key = unquote(trimmed[:colon])
@@ -931,6 +997,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
         if key in ("envs", "env"):
             if not val:
                 in_envs = True
+                skip_envs = False
                 envs_indent = indent
                 env_key_indent = -1
         elif key in ("cmd", "command"):

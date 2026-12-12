@@ -574,6 +574,35 @@ class AnalyzeSetupTests(unittest.TestCase):
             _shutil.rmtree(gw_parent, ignore_errors=True)
             _shutil.rmtree(good_xdg, ignore_errors=True)
 
+    def test_v037_flow_envs_internal_colon_and_linear_headings(self):
+        # 1. Flow-style envs map on next line with wrapped quoted value must not leak env values
+        #    and server name with internal colon (vendor:tool) must be recognized.
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            "  vendor:tool:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    envs:\n"
+            "      {\n"
+            '      API_KEY: "line1\n'
+            '      leaked_key: secret_val"\n'
+            "      }\n",
+        )
+        # 2. Long heading with tens of thousands of spaces must parse in linear time (no ReDoS)
+        long_rule = "# Title" + (" " * 40000) + "End\n"
+        self._write(".claude/CLAUDE.md", long_rule)
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("leaked_key", dumped)
+        self.assertNotIn("secret_val", dumped)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertIn("vendor:tool", by_name)
+        self.assertEqual(by_name["vendor:tool"]["env_keys"], [])
+        self.assertEqual(len(res["rules"]), 1)
+        self.assertTrue(res["rules"][0]["headings"][0].startswith("Title"))
+
 
 if __name__ == "__main__":
     unittest.main()
