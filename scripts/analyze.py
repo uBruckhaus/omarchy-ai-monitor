@@ -126,37 +126,93 @@ def _is_trusted_dir_stat(st: os.stat_result, uid: int) -> bool:
     return True
 
 
+def _is_within_canonical(canonical: str, allowed_roots: tuple[str, ...]) -> bool:
+    for root in allowed_roots:
+        if not root:
+            continue
+        rr = root.rstrip(os.sep) or os.sep
+        if canonical == rr or canonical.startswith(rr + os.sep):
+            return True
+    return False
+
+
+def _read_fd_bounded(fd: int, max_bytes: int) -> str | None:
+    try:
+        st = os.fstat(fd)
+        if st.st_size > max_bytes:
+            return None
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _open_trusted_path(
     path: str,
     *,
     expect_dir: bool,
     allowed_roots: tuple[str, ...],
+    start_fd: int | None = None,
+    start_canonical: str | None = None,
 ) -> tuple[int, str] | None:
-    """Walk [path] from `/` validating every directory and symlink hop with dir_fd + O_NOFOLLOW.
+    """Walk [path] from `/` (or pinned [start_fd]) validating every directory and symlink hop.
 
     Returns `(opened_fd, canonical_path)` on success, or `None` if any ancestor is
     writable by another account, any symlink is owned by an untrusted UID, or the
-    resolved target fails home/external-ownership/system-root policy.
+    resolved target fails system-path / ownership / regular-file policy.
     """
-    if not path or not os.path.isabs(path) or "\x00" in path or not allowed_roots:
+    if not path or "\x00" in path or not allowed_roots:
+        return None
+    if start_fd is None and not os.path.isabs(path):
         return None
     uid = _euid()
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_CLOEXEC
 
     pending = [p for p in path.split(os.sep) if p and p != "."]
-    resolved_parts: list[str] = []
     hops = 0
 
-    try:
-        cur_fd = os.open(os.sep, dir_flags)
-    except OSError:
-        return None
-    fd_stack: list[int] = [cur_fd]
+    if start_fd is not None and start_canonical and not os.path.isabs(path):
+        try:
+            cur_fd = os.dup(start_fd)
+        except OSError:
+            return None
+        resolved_parts = [p for p in start_canonical.split(os.sep) if p and p != "."]
+        # Build stack with only the pinned anchor; `..` from relative path cannot escape anchor.
+        fd_stack: list[int] = [cur_fd]
+        anchor_depth = len(resolved_parts)
+    else:
+        try:
+            cur_fd = os.open(os.sep, dir_flags)
+        except OSError:
+            return None
+        resolved_parts = []
+        fd_stack = [cur_fd]
+        anchor_depth = 0
 
     def close_stack():
         while fd_stack:
             os.close(fd_stack.pop())
+
+    def reset_to_root() -> bool:
+        nonlocal anchor_depth
+        close_stack()
+        resolved_parts.clear()
+        anchor_depth = 0
+        try:
+            fd_stack.append(os.open(os.sep, dir_flags))
+            return True
+        except OSError:
+            return False
 
     try:
         while pending:
@@ -165,6 +221,12 @@ def _open_trusted_path(
                 if len(fd_stack) > 1:
                     os.close(fd_stack.pop())
                     resolved_parts.pop()
+                elif anchor_depth > 0:
+                    # Relative `..` crossing above start_fd: re-walk parent from `/` safely.
+                    parent_parts = resolved_parts[:-1]
+                    if not reset_to_root():
+                        return None
+                    pending = parent_parts + pending
                 continue
 
             is_last = not pending
@@ -194,14 +256,15 @@ def _open_trusted_path(
                     return None
                 link_parts = [p for p in link_target.split(os.sep) if p and p != "."]
                 if os.path.isabs(link_target):
-                    # Reset walk to `/`
-                    while len(fd_stack) > 1:
-                        os.close(fd_stack.pop())
-                    resolved_parts.clear()
+                    if not reset_to_root():
+                        return None
                 pending = link_parts + pending
                 continue
 
             if not is_last or expect_dir:
+                if not stat.S_ISDIR(lst.st_mode):
+                    close_stack()
+                    return None
                 try:
                     nxt_fd = os.open(part, dir_flags, dir_fd=parent_fd)
                 except OSError:
@@ -213,7 +276,7 @@ def _open_trusted_path(
                     os.close(nxt_fd)
                     close_stack()
                     return None
-                if not _is_trusted_dir_stat(st, uid):
+                if st.st_dev != lst.st_dev or st.st_ino != lst.st_ino or not _is_trusted_dir_stat(st, uid):
                     os.close(nxt_fd)
                     close_stack()
                     return None
@@ -221,15 +284,25 @@ def _open_trusted_path(
                 resolved_parts.append(part)
                 if is_last:
                     canonical = os.sep + os.sep.join(resolved_parts)
-                    within_home = _is_within(canonical, allowed_roots)
-                    if not within_home:
-                        if _is_disallowed_system_path(canonical) or uid <= 0 or st.st_uid != uid:
-                            close_stack()
-                            return None
+                    if _is_disallowed_system_path(canonical):
+                        close_stack()
+                        return None
+                    within_home = _is_within_canonical(canonical, allowed_roots)
+                    if not within_home and (uid <= 0 or st.st_uid != uid):
+                        close_stack()
+                        return None
                     res_fd = fd_stack.pop()
                     close_stack()
                     return res_fd, canonical
             else:
+                # Reject non-regular files (devices, FIFOs, sockets) and system paths BEFORE calling open().
+                if not stat.S_ISREG(lst.st_mode):
+                    close_stack()
+                    return None
+                canonical = os.sep + os.sep.join(resolved_parts + [part])
+                if _is_disallowed_system_path(canonical):
+                    close_stack()
+                    return None
                 try:
                     file_fd = os.open(part, file_flags, dir_fd=parent_fd)
                 except OSError:
@@ -241,19 +314,15 @@ def _open_trusted_path(
                     os.close(file_fd)
                     close_stack()
                     return None
-                canonical = os.sep + os.sep.join(resolved_parts + [part])
-                within_home = _is_within(canonical, allowed_roots)
+                within_home = _is_within_canonical(canonical, allowed_roots)
                 ok = (
-                    stat.S_ISREG(st.st_mode)
+                    st.st_dev == lst.st_dev
+                    and st.st_ino == lst.st_ino
+                    and stat.S_ISREG(st.st_mode)
                     and not (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
                     and (
                         (within_home and st.st_uid in (uid, 0))
-                        or (
-                            not within_home
-                            and not _is_disallowed_system_path(canonical)
-                            and uid > 0
-                            and st.st_uid == uid
-                        )
+                        or (not within_home and uid > 0 and st.st_uid == uid)
                     )
                 )
                 close_stack()
@@ -262,10 +331,6 @@ def _open_trusted_path(
                     return None
                 return file_fd, canonical
 
-        # Path resolved to `/` itself
-        if expect_dir:
-            close_stack()
-            return None
         close_stack()
         return None
     except Exception:
@@ -278,31 +343,27 @@ def _read_safe_text_with_path(
     max_bytes: int,
     *,
     allowed_roots: tuple[str, ...],
+    start_fd: int | None = None,
+    start_canonical: str | None = None,
 ) -> tuple[str, str] | None:
     """Read a regular UTF-8 file safely, returning `(text, canonical_path)`."""
-    opened = _open_trusted_path(path, expect_dir=False, allowed_roots=allowed_roots)
+    opened = _open_trusted_path(
+        path,
+        expect_dir=False,
+        allowed_roots=allowed_roots,
+        start_fd=start_fd,
+        start_canonical=start_canonical,
+    )
     if opened is None:
         return None
     fd, canonical = opened
     try:
-        st = os.fstat(fd)
-        if st.st_size > max_bytes:
-            return None
-        chunks = []
-        total = 0
-        while True:
-            chunk = os.read(fd, min(65536, max_bytes - total + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                return None
-            chunks.append(chunk)
-    except OSError:
-        return None
+        text = _read_fd_bounded(fd, max_bytes)
     finally:
         os.close(fd)
-    return b"".join(chunks).decode("utf-8", errors="replace"), canonical
+    if text is None:
+        return None
+    return text, canonical
 
 
 def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]) -> str | None:
@@ -377,7 +438,13 @@ def _display_path(path: str, home: str) -> str:
     return path
 
 
-def _scan_rules(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]:
+def _scan_rules(
+    home: str,
+    xdg: str,
+    discovered_agents: list[dict],
+    *,
+    allowed_roots: tuple[str, ...],
+) -> list[dict]:
     candidates = [
         ("Claude Code", ["Claude Code"], os.path.join(home, ".claude", "CLAUDE.md")),
         ("Antigravity & Gemini", ["Antigravity", "Gemini CLI"], os.path.join(home, ".gemini", "GEMINI.md")),
@@ -396,7 +463,6 @@ def _scan_rules(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict
         for d in a.get("dirs", ()):
             candidates.append((label, [label], os.path.join(d, "AGENTS.md")))
     by_real: dict[str, dict] = {}
-    allowed_roots = (home, xdg)
     for label, agents, path in candidates:
         read_res = _read_safe_text_with_path(path, MAX_RULE_BYTES, allowed_roots=allowed_roots)
         if read_res is None:
@@ -431,7 +497,13 @@ def _scan_rules(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict
     return rules
 
 
-def _scan_skills(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]:
+def _scan_skills(
+    home: str,
+    xdg: str,
+    discovered_agents: list[dict],
+    *,
+    allowed_roots: tuple[str, ...],
+) -> list[dict]:
     roots = [
         ("Shared", os.path.join(home, ".agents", "skills")),
         ("Claude Code", os.path.join(home, ".claude", "skills")),
@@ -453,7 +525,6 @@ def _scan_skills(home: str, xdg: str, discovered_agents: list[dict]) -> list[dic
             roots.append((a["label"], os.path.join(d, "skills")))
     by_real: dict[str, dict] = {}
     name_to_reals: dict[str, set[str]] = {}
-    allowed_roots = (home, xdg)
 
     for agent_label, root in roots:
         opened_root = _open_trusted_path(root, expect_dir=True, allowed_roots=allowed_roots)
@@ -463,64 +534,81 @@ def _scan_skills(home: str, xdg: str, discovered_agents: list[dict]) -> list[dic
         entries: list[str] = []
         visits = 0
         try:
-            with os.scandir(root_fd) as it:
-                for de in it:
-                    if visits >= MAX_SKILL_VISITS_PER_ROOT:
-                        break
-                    visits += 1
-                    if not de.name.startswith("."):
-                        entries.append(de.name)
-        except OSError:
-            continue
+            try:
+                with os.scandir(root_fd) as it:
+                    for de in it:
+                        if visits >= MAX_SKILL_VISITS_PER_ROOT:
+                            break
+                        visits += 1
+                        if not de.name.startswith("."):
+                            entries.append(de.name)
+            except OSError:
+                continue
+            entries.sort()
+            for entry in entries[: MAX_SKILLS * 2]:
+                opened_skill = _open_trusted_path(
+                    entry,
+                    expect_dir=True,
+                    allowed_roots=allowed_roots,
+                    start_fd=root_fd,
+                    start_canonical=canonical_root,
+                )
+                if opened_skill is None:
+                    continue
+                skill_fd, real_dir = opened_skill
+                try:
+                    if real_dir in by_real:
+                        if agent_label not in by_real[real_dir]["agents"]:
+                            by_real[real_dir]["agents"].append(agent_label)
+                        continue
+                    if len(by_real) >= MAX_SKILLS:
+                        continue
+                    read_res = _read_safe_text_with_path(
+                        "SKILL.md",
+                        MAX_SKILL_BYTES,
+                        allowed_roots=allowed_roots,
+                        start_fd=skill_fd,
+                        start_canonical=real_dir,
+                    )
+                    if read_res is None:
+                        continue
+                    text, _ = read_res
+                    meta, body = _parse_frontmatter(text)
+                    raw_name = meta.get("name") or entry
+                    raw_desc = meta.get("description") or ""
+                    # Estimate always-on tokens BEFORE display truncation so oversized descriptions are caught.
+                    always_tokens = estimate_tokens(raw_name + "\n" + raw_desc) + 12
+                    ondemand_tokens = estimate_tokens(body)
+                    name = _clean_plain(raw_name, 60) or _clean_plain(entry, 60)
+                    desc = _clean_plain(raw_desc, 300)
+                    extras: list[str] = []
+                    for sub in ("scripts", "references", "assets"):
+                        try:
+                            if stat.S_ISDIR(os.stat(sub, dir_fd=skill_fd).st_mode):
+                                extras.append(sub)
+                        except OSError:
+                            pass
+                    headings = _extract_headings(body)
+                    level = "heavy" if always_tokens > 140 else ("moderate" if always_tokens > 85 else "light")
+                    item = {
+                        "id": _clean_plain(name.lower() + ":" + os.path.basename(real_dir), 80),
+                        "name": name,
+                        "description": desc,
+                        "agents": [agent_label],
+                        "path": _clean_plain(_display_path(real_dir, home), 200),
+                        "always_tokens": always_tokens,
+                        "ondemand_tokens": ondemand_tokens,
+                        "level": level,
+                        "extras": extras,
+                        "headings": headings,
+                        "shadowed": False,
+                    }
+                    by_real[real_dir] = item
+                    name_to_reals.setdefault(name.lower(), set()).add(real_dir)
+                finally:
+                    os.close(skill_fd)
         finally:
             os.close(root_fd)
-        entries.sort()
-        for entry in entries[: MAX_SKILLS * 2]:
-            skill_dir = os.path.join(canonical_root, entry)
-            opened_skill = _open_trusted_path(skill_dir, expect_dir=True, allowed_roots=allowed_roots)
-            if opened_skill is None:
-                continue
-            skill_fd, real_dir = opened_skill
-            os.close(skill_fd)
-            skill_md = os.path.join(real_dir, "SKILL.md")
-            if real_dir in by_real:
-                if agent_label not in by_real[real_dir]["agents"]:
-                    by_real[real_dir]["agents"].append(agent_label)
-                continue
-            if len(by_real) >= MAX_SKILLS:
-                continue
-            text = _read_safe_text(skill_md, MAX_SKILL_BYTES, allowed_roots=allowed_roots)
-            if text is None:
-                continue
-            meta, body = _parse_frontmatter(text)
-            raw_name = meta.get("name") or entry
-            raw_desc = meta.get("description") or ""
-            # Estimate always-on tokens BEFORE display truncation so oversized descriptions are caught.
-            always_tokens = estimate_tokens(raw_name + "\n" + raw_desc) + 12
-            ondemand_tokens = estimate_tokens(body)
-            name = _clean_plain(raw_name, 60) or _clean_plain(entry, 60)
-            desc = _clean_plain(raw_desc, 300)
-            extras = [
-                sub for sub in ("scripts", "references", "assets")
-                if os.path.isdir(os.path.join(real_dir, sub))
-            ]
-            headings = _extract_headings(body)
-            level = "heavy" if always_tokens > 140 else ("moderate" if always_tokens > 85 else "light")
-            item = {
-                "id": _clean_plain(name.lower() + ":" + os.path.basename(real_dir), 80),
-                "name": name,
-                "description": desc,
-                "agents": [agent_label],
-                "path": _clean_plain(_display_path(real_dir, home), 200),
-                "always_tokens": always_tokens,
-                "ondemand_tokens": ondemand_tokens,
-                "level": level,
-                "extras": extras,
-                "headings": headings,
-                "shadowed": False,
-            }
-            by_real[real_dir] = item
-            name_to_reals.setdefault(name.lower(), set()).add(real_dir)
 
     for reals in name_to_reals.values():
         if len(reals) > 1:
@@ -632,11 +720,33 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             return t[1:-1]
         return t
 
+    def strip_yaml_comment(line: str) -> str:
+        in_single = False
+        in_double = False
+        escaped = False
+        for i, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_double:
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif ch == "#" and not in_single and not in_double:
+                if i == 0 or line[i - 1] in (" ", "\t"):
+                    return line[:i]
+        return line
+
     for raw_line in _YAML_LINE_SPLIT_RE.split(raw):
-        trimmed = raw_line.strip()
-        if not trimmed or trimmed.startswith("#"):
+        cleaned_line = strip_yaml_comment(raw_line)
+        trimmed = cleaned_line.strip(" \t")
+        if not trimmed:
             continue
-        indent = len(raw_line) - len(raw_line.lstrip())
+        # YAML 1.2 indentation counts ASCII spaces only (never NBSP or other Unicode whitespace).
+        indent = len(cleaned_line) - len(cleaned_line.lstrip(" "))
         if not in_section:
             if indent == 0 and trimmed == f"{section_key}:":
                 in_section = True
@@ -736,7 +846,13 @@ def _lookup_nested_key(data: dict, dotted_key: str):
     return cur
 
 
-def _scan_mcps(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]:
+def _scan_mcps(
+    home: str,
+    xdg: str,
+    discovered_agents: list[dict],
+    *,
+    allowed_roots: tuple[str, ...],
+) -> list[dict]:
     json_sources = [
         ("Claude Code", os.path.join(home, ".claude.json"), "mcpServers", MAX_CLAUDE_JSON_BYTES),
         ("Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
@@ -765,7 +881,6 @@ def _scan_mcps(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict]
         else:
             json_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcpServers", MAX_CONFIG_BYTES))
     merged: dict[tuple[str, str, str, str], dict] = {}
-    allowed_roots = (home, xdg)
 
     def record(entry: dict | None):
         if entry is None:
@@ -932,25 +1047,42 @@ def _build_tips(rules: list[dict], skills: list[dict], mcps: list[dict], assista
 
 def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> dict:
     """Inspect rules, skills, and MCP servers read-only and return a clean summary."""
-    resolved_home = _home_dir(home)
-    resolved_xdg = os.path.realpath(xdg_config) if xdg_config else _xdg_config(resolved_home)
+    raw_home = os.path.abspath(home or os.path.expanduser("~"))
+    raw_xdg = os.path.abspath(xdg_config) if xdg_config else _xdg_config(raw_home)
+
+    # Validate anchor directories without blindly trusting symlinks to system roots.
+    anchor_roots = tuple(
+        r for r in (raw_home, raw_xdg) if r and not _is_disallowed_system_path(os.path.realpath(r))
+    )
+    resolved_home = os.path.realpath(raw_home)
+    resolved_xdg = os.path.realpath(raw_xdg)
+    allowed_roots = tuple(
+        r for r in (resolved_home, resolved_xdg) if r and not _is_disallowed_system_path(r)
+    ) or anchor_roots
 
     try:
-        discovered_agents = connect_module.list_analyzable_agents(
+        raw_agents = connect_module.list_analyzable_agents(
             home=home,
             xdg_config=xdg_config,
         )
     except Exception:
-        discovered_agents = []
+        raw_agents = []
+    discovered_agents: list[dict] = []
+    for a in raw_agents:
+        clean_label = _clean_plain(a.get("label") or a.get("id") or "", 60)
+        if not clean_label:
+            continue
+        discovered_agents.append({**a, "label": clean_label})
+
     installed_labels = [a["label"] for a in discovered_agents if a.get("installed")]
-    if os.path.isdir(os.path.join(resolved_home, ".cursor")):
+    if os.path.isdir(os.path.join(raw_home, ".cursor")):
         installed_labels.append("Cursor")
-    if os.path.isdir(os.path.join(resolved_home, ".codeium", "windsurf")):
+    if os.path.isdir(os.path.join(raw_home, ".codeium", "windsurf")):
         installed_labels.append("Windsurf")
 
-    rules = _scan_rules(resolved_home, resolved_xdg, discovered_agents)
-    skills = _scan_skills(resolved_home, resolved_xdg, discovered_agents)
-    mcps = _scan_mcps(resolved_home, resolved_xdg, discovered_agents)
+    rules = _scan_rules(raw_home, raw_xdg, discovered_agents, allowed_roots=allowed_roots)
+    skills = _scan_skills(raw_home, raw_xdg, discovered_agents, allowed_roots=allowed_roots)
+    mcps = _scan_mcps(raw_home, raw_xdg, discovered_agents, allowed_roots=allowed_roots)
     assistants = _build_assistants_summary(
         rules,
         skills,

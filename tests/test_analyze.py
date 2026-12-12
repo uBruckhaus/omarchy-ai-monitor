@@ -415,6 +415,58 @@ class AnalyzeSetupTests(unittest.TestCase):
             os.unlink(os.path.join(clean_ext_dir, "private.md"))
             os.rmdir(clean_ext_dir)
 
+    def test_xdg_etc_denylist_yaml_comments_nbsp_and_addon_label_redaction(self):
+        # 1. XDG_CONFIG_HOME=/etc must still refuse /etc files via denylist
+        if os.path.exists("/etc/hosts"):
+            os.makedirs(os.path.join(self.home, ".codex"), exist_ok=True)
+            os.symlink("/etc/hosts", os.path.join(self.home, ".codex", "AGENTS.md"))
+        res_etc = analyze.analyze_setup(home=self.home, xdg_config="/etc")
+        self.assertEqual(res_etc["rules"], [])
+
+        # 2. YAML inline comments + NBSP indentation must not leak scalar text or keep disabled servers
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions: # MCP servers\n"
+            "  disabled-srv:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    enabled: false # temporarily disabled\n"
+            "  nbsp-srv:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    envs:\n"
+            "\u00a0\u00a0    REAL_KEY: |\n"
+            "      privateWord: secret-body\n",
+        )
+
+        # 3. Token-shaped add-on label must be redacted before appearing in assistants/MCPs
+        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
+        addon_dir = os.path.join(addons_root, "agent-tok")
+        os.makedirs(addon_dir, exist_ok=True)
+        os.chmod(addons_root, 0o700)
+        os.chmod(addon_dir, 0o700)
+        toml_path = os.path.join(addon_dir, "agent.toml")
+        with open(toml_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                'command = "tok"\n'
+                'name = "Agent ghp_123456789012345678901234567890123456"\n'
+                'data = ["~/.tok"]\n\n'
+                "[mcp]\n"
+                'path = "~/.tok/mcp.json"\n'
+            )
+        os.chmod(toml_path, 0o600)
+        self._write(".tok/mcp.json", json.dumps({"mcpServers": {"t": {"command": "/usr/bin/env"}}}))
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("ghp_1234567890", dumped)
+        self.assertNotIn("privateWord", dumped)
+        self.assertNotIn("secret-body", dumped)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertNotIn("disabled-srv", by_name)
+        self.assertIn("nbsp-srv", by_name)
+        self.assertEqual(by_name["nbsp-srv"]["env_keys"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
