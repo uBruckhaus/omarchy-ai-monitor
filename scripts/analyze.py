@@ -1188,7 +1188,8 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
         clean_label = _clean_plain(a.get("label") or a.get("id") or "", 60)
         if not clean_label:
             continue
-        discovered_agents.append({**a, "label": clean_label})
+        aid = f"addon:{a['id']}" if a.get("is_addon") else a["id"]
+        discovered_agents.append({**a, "id": aid, "label": clean_label})
 
     installed_map = {a["id"]: a["label"] for a in discovered_agents if a.get("installed")}
     if scan_home and os.path.isdir(os.path.join(scan_home, ".cursor")):

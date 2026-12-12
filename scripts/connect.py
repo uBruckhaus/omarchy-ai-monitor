@@ -160,7 +160,7 @@ _MCP_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64}){0,7}\Z
 _BARE_CMD_RE = re.compile(r"\A[A-Za-z0-9._+-]{1,64}\Z")
 
 
-def _parse_home_or_xdg_ref(raw, ctx):
+def _parse_home_or_xdg_ref(raw, ctx, *, allow_missing_root: bool = False):
     if not isinstance(raw, str):
         return None
     trimmed = raw.strip()
@@ -180,7 +180,9 @@ def _parse_home_or_xdg_ref(raw, ctx):
     if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
         return None
     resolved = ctx.path((base, norm))
-    if not resolved or not _within(resolved, tuple(r for r in (ctx.home, ctx.xdg) if r)):
+    if not resolved:
+        return (base, norm) if allow_missing_root else None
+    if not _within(resolved, tuple(r for r in (ctx.home, ctx.xdg) if r)):
         return None
     return (base, norm)
 
@@ -265,7 +267,7 @@ def _read_addon_toml_at(dir_fd: int, filename: str):
         os.close(fd)
 
 
-def _parse_addon_spec(agent_id: str, text: str, ctx):
+def _parse_addon_spec(agent_id: str, text: str, ctx, *, allow_missing_root: bool = False):
     try:
         data = tomllib.loads(text)
     except (tomllib.TOMLDecodeError, RecursionError):
@@ -273,7 +275,7 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     mcp = data.get("mcp")
     if not isinstance(mcp, dict):
         return None
-    config_ref = _parse_home_or_xdg_ref(mcp.get("path"), ctx)
+    config_ref = _parse_home_or_xdg_ref(mcp.get("path"), ctx, allow_missing_root=allow_missing_root)
     if config_ref is None:
         return None
 
@@ -281,7 +283,7 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     raw_dirs = data.get("data")
     if isinstance(raw_dirs, list):
         for item in raw_dirs[:_ADDON_MAX_DATA_DIRS]:
-            ref = _parse_home_or_xdg_ref(item, ctx)
+            ref = _parse_home_or_xdg_ref(item, ctx, allow_missing_root=allow_missing_root)
             if ref is not None:
                 dirs.append(ref)
 
@@ -368,6 +370,7 @@ def _discover_dynamic_specs(
     allow_local: bool = True,
     allow_system: bool | None = None,
     trunc_out: list[bool] | None = None,
+    allow_missing_root: bool = False,
 ) -> list:
     seen = {a["id"] for a in _AGENTS}
     found = []
@@ -413,7 +416,9 @@ def _discover_dynamic_specs(
                 if not store.is_valid_agent_id(agent_id) or agent_id in seen:
                     continue
                 if base_dir == "/" and allow_local:
-                    local_override = _load_dynamic_spec_by_id(agent_id, ctx, allow_system=False)
+                    local_override = _load_dynamic_spec_by_id(
+                        agent_id, ctx, allow_system=False, allow_missing_root=allow_missing_root
+                    )
                     if local_override is not None:
                         seen.add(agent_id)
                         found.append(local_override)
@@ -436,7 +441,7 @@ def _discover_dynamic_specs(
                 if text is None:
                     continue
                 try:
-                    spec = _parse_addon_spec(agent_id, text, ctx)
+                    spec = _parse_addon_spec(agent_id, text, ctx, allow_missing_root=allow_missing_root)
                 except Exception:
                     continue
                 if spec is not None:
@@ -447,7 +452,13 @@ def _discover_dynamic_specs(
     return found
 
 
-def _load_dynamic_spec_by_id(agent_id: str, ctx, *, allow_system: bool = True):
+def _load_dynamic_spec_by_id(
+    agent_id: str,
+    ctx,
+    *,
+    allow_system: bool = True,
+    allow_missing_root: bool = False,
+):
     if not store.is_valid_agent_id(agent_id):
         return None
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -481,7 +492,7 @@ def _load_dynamic_spec_by_id(agent_id: str, ctx, *, allow_system: bool = True):
             if text is None:
                 continue
             try:
-                spec = _parse_addon_spec(agent_id, text, ctx)
+                spec = _parse_addon_spec(agent_id, text, ctx, allow_missing_root=allow_missing_root)
             except Exception:
                 continue
             if spec is not None:
@@ -1470,6 +1481,7 @@ def list_analyzable_agents(
             allow_local=allow_local_addons,
             allow_system=allow_system_addons,
             trunc_out=trunc_out,
+            allow_missing_root=True,
         )
     )
     out = []
