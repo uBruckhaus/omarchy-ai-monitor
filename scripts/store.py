@@ -378,12 +378,12 @@ def _find_pem_delimiter(text: str, marker: str, start: int) -> tuple[int, int] |
             i += 1
         if text.startswith("-----", i):
             label = text[idx + mlen : i]
-            pk = label.find("PRIVATE KEY")
+            pk = label.rfind("PRIVATE KEY")
             if pk >= 0:
                 tail = label[pk + len("PRIVATE KEY") :]
                 if all(ch in _PEM_TAIL_CHARS for ch in tail):
                     return idx, i + 5
-            pos = i + 5
+            pos = i
         else:
             pos = max(idx + mlen, i)
     return None
@@ -434,8 +434,8 @@ SECRET_PATTERNS = (
         r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
         _REDACTED),
     ("keyword_token", re.compile(
-        r"(?i)((?:key|token|secret|passw(?:or)?d|pwd)[A-Za-z0-9_\-]*[\"']?\s*"
-        r"(?:[:=]|\bis\b)?\s*[\"']?)[A-Za-z0-9+/_\-]{32,}={0,2}"),
+        r"(?i)((?:key|token|secret|passw(?:or)?d|pwd)[A-Za-z0-9_\-]*[\"']?"
+        r"\s*(?:(?:[:=]|\bis\b)\s*)?[\"']?)[A-Za-z0-9+/_\-]{32,}={0,2}"),
         r"\1" + _REDACTED),
     ("password_assignment", re.compile(
         r"(?i)\b(passw(?:or)?d|passwd|pwd)(\s*[:=]\s*)(?!\[REDACTED\])[^\s,;]+"),

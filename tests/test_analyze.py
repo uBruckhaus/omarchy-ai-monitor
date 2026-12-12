@@ -530,6 +530,17 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertEqual(len(res["mcps"]), analyze.MAX_MCPS)
         self.assertTrue(res["truncated"])
 
+    def test_v0320_pem_rfind_dash_resume_and_unicode_ws_redaction(self):
+        import scripts.store as store_mod
+        # 1. Multiple 'PRIVATE KEY' in label (last occurrence valid) + adjacent dash run
+        pem1 = "-----BEGIN PRIVATE KEY 2 PRIVATE KEY-----\nSECRET_BODY\n-----END PRIVATE KEY 2 PRIVATE KEY-----"
+        self.assertEqual(store_mod.redact_secrets(pem1), "[REDACTED]")
+        pem2 = "-----BEGIN FOO-----BEGIN RSA PRIVATE KEY-----\nSECRET_BODY\n-----END RSA PRIVATE KEY-----"
+        self.assertNotIn("SECRET_BODY", store_mod.redact_secrets(pem2))
+        # 2. Long run of non-breaking spaces after 'secret' with no token finishes in linear time
+        hostile_ws = "secret" + ("\u00a0" * 5000) + "!"
+        self.assertEqual(store_mod.redact_secrets(hostile_ws), hostile_ws)
+
 
 if __name__ == "__main__":
     unittest.main()
