@@ -1488,6 +1488,15 @@ def list_analyzable_agents(
     return out
 
 
+def is_known_agent_id(agent_id, *, home=None) -> bool:
+    """Whether [agent_id] is a built-in agent or a trusted dynamic add-on (direct lookup)."""
+    if not isinstance(agent_id, str) or not agent_id:
+        return False
+    if agent_id in AGENT_IDS:
+        return True
+    return _load_dynamic_spec_by_id(agent_id, _Ctx(home)) is not None
+
+
 def known_agent_ids(*, home=None) -> tuple:
     """Built-in agent IDs plus any dynamically discovered Maprisma add-on IDs."""
     ctx = _Ctx(home)

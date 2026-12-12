@@ -589,37 +589,41 @@ def _scan_rules(
     candidates = []
     if home:
         candidates.extend([
-            ("Claude Code", ["Claude Code"], os.path.join(home, ".claude", "CLAUDE.md")),
-            ("Antigravity & Gemini", ["Antigravity", "Gemini CLI"], os.path.join(home, ".gemini", "GEMINI.md")),
-            ("Copilot CLI", ["Copilot CLI"], os.path.join(home, ".copilot", "copilot-instructions.md")),
-            ("Codex", ["Codex"], os.path.join(home, ".codex", "AGENTS.md")),
-            ("Pi", ["Pi"], os.path.join(home, ".pi", "agent", "AGENTS.md")),
+            ("Claude Code", [("claude", "Claude Code")], os.path.join(home, ".claude", "CLAUDE.md")),
+            ("Antigravity & Gemini", [("agy", "Antigravity"), ("gemini", "Gemini CLI")], os.path.join(home, ".gemini", "GEMINI.md")),
+            ("Copilot CLI", [("copilot", "Copilot CLI")], os.path.join(home, ".copilot", "copilot-instructions.md")),
+            ("Codex", [("codex", "Codex")], os.path.join(home, ".codex", "AGENTS.md")),
+            ("Pi", [("pi", "Pi")], os.path.join(home, ".pi", "agent", "AGENTS.md")),
         ])
     if xdg:
         candidates.extend([
-            ("OpenCode", ["OpenCode"], os.path.join(xdg, "opencode", "AGENTS.md")),
-            ("Goose", ["Goose"], os.path.join(xdg, "goose", ".goosehints")),
+            ("OpenCode", [("opencode", "OpenCode")], os.path.join(xdg, "opencode", "AGENTS.md")),
+            ("Goose", [("goose", "Goose")], os.path.join(xdg, "goose", ".goosehints")),
         ])
     for a in discovered_agents:
         if not a.get("is_addon"):
             continue
+        aid = a["id"]
         label = a["label"]
         if a.get("rule_path"):
-            candidates.append((label, [label], a["rule_path"]))
+            candidates.append((label, [(aid, label)], a["rule_path"]))
         for d in a.get("dirs", ()):
-            candidates.append((label, [label], os.path.join(d, "AGENTS.md")))
+            candidates.append((label, [(aid, label)], os.path.join(d, "AGENTS.md")))
     by_real: dict[str, dict] = {}
     truncated = False
-    for label, agents, path in candidates:
+    for label, agent_pairs, path in candidates:
         read_res = _read_safe_text_with_path(path, MAX_RULE_BYTES, allowed_roots=allowed_roots)
         if read_res is None:
             continue
         text, rp = read_res
         if rp in by_real:
             existing = by_real[rp]
-            for a in agents:
-                if a not in existing["agents"]:
-                    existing["agents"].append(a)
+            for aid, alabel in agent_pairs:
+                if aid not in existing["_agent_ids"]:
+                    existing["_agent_ids"].append(aid)
+                    existing["_agent_labels"][aid] = alabel
+                if alabel not in existing["agents"]:
+                    existing["agents"].append(alabel)
             continue
         if len(by_real) >= MAX_RULES:
             truncated = True
@@ -633,7 +637,9 @@ def _scan_rules(
             "id": opaque_id,
             "name": _clean_plain(os.path.basename(path), 60),
             "label": _clean_plain(label, 60),
-            "agents": list(agents),
+            "agents": [alabel for _aid, alabel in agent_pairs],
+            "_agent_ids": [aid for aid, _alabel in agent_pairs],
+            "_agent_labels": {aid: alabel for aid, alabel in agent_pairs},
             "path": _clean_plain(_display_path(path, home), 200),
             "lines": lines,
             "always_tokens": tokens,
@@ -655,32 +661,32 @@ def _scan_skills(
     roots = []
     if home:
         roots.extend([
-            ("Shared", os.path.join(home, ".agents", "skills")),
-            ("Claude Code", os.path.join(home, ".claude", "skills")),
-            ("Antigravity", os.path.join(home, ".gemini", "config", "skills")),
-            ("Antigravity", os.path.join(home, ".gemini", "antigravity-cli", "skills")),
-            ("Gemini CLI", os.path.join(home, ".gemini", "skills")),
-            ("Copilot CLI", os.path.join(home, ".copilot", "skills")),
-            ("Codex", os.path.join(home, ".codex", "skills")),
-            ("Pi", os.path.join(home, ".pi", "agent", "skills")),
-            ("Cursor", os.path.join(home, ".cursor", "skills")),
-            ("Windsurf", os.path.join(home, ".codeium", "windsurf", "skills")),
+            ("__shared__", "Shared", os.path.join(home, ".agents", "skills")),
+            ("claude", "Claude Code", os.path.join(home, ".claude", "skills")),
+            ("agy", "Antigravity", os.path.join(home, ".gemini", "config", "skills")),
+            ("agy", "Antigravity", os.path.join(home, ".gemini", "antigravity-cli", "skills")),
+            ("gemini", "Gemini CLI", os.path.join(home, ".gemini", "skills")),
+            ("copilot", "Copilot CLI", os.path.join(home, ".copilot", "skills")),
+            ("codex", "Codex", os.path.join(home, ".codex", "skills")),
+            ("pi", "Pi", os.path.join(home, ".pi", "agent", "skills")),
+            ("cursor", "Cursor", os.path.join(home, ".cursor", "skills")),
+            ("windsurf", "Windsurf", os.path.join(home, ".codeium", "windsurf", "skills")),
         ])
     if xdg:
         roots.extend([
-            ("OpenCode", os.path.join(xdg, "opencode", "skills")),
-            ("Goose", os.path.join(xdg, "goose", "skills")),
+            ("opencode", "OpenCode", os.path.join(xdg, "opencode", "skills")),
+            ("goose", "Goose", os.path.join(xdg, "goose", "skills")),
         ])
     for a in discovered_agents:
         if not a.get("is_addon"):
             continue
         for d in a.get("dirs", ()):
-            roots.append((a["label"], os.path.join(d, "skills")))
+            roots.append((a["id"], a["label"], os.path.join(d, "skills")))
     by_real: dict[str, dict] = {}
     name_to_reals: dict[str, set[str]] = {}
     truncated = False
 
-    for agent_label, root in roots:
+    for agent_id, agent_label, root in roots:
         opened_root = _open_trusted_path(root, expect_dir=True, allowed_roots=allowed_roots)
         if opened_root is None:
             continue
@@ -737,8 +743,14 @@ def _scan_skills(
                 skill_fd, real_dir = opened_skill
                 try:
                     if real_dir in by_real:
-                        if agent_label not in by_real[real_dir]["agents"]:
-                            by_real[real_dir]["agents"].append(agent_label)
+                        existing = by_real[real_dir]
+                        if agent_id == "__shared__":
+                            existing["_shared"] = True
+                        elif agent_id not in existing["_agent_ids"]:
+                            existing["_agent_ids"].append(agent_id)
+                            existing["_agent_labels"][agent_id] = agent_label
+                        if agent_label not in existing["agents"]:
+                            existing["agents"].append(agent_label)
                         continue
                     if len(by_real) >= MAX_SKILLS:
                         truncated = True
@@ -775,6 +787,9 @@ def _scan_skills(
                         "name": name,
                         "description": desc,
                         "agents": [agent_label],
+                        "_shared": agent_id == "__shared__",
+                        "_agent_ids": [] if agent_id == "__shared__" else [agent_id],
+                        "_agent_labels": {} if agent_id == "__shared__" else {agent_id: agent_label},
                         "path": _clean_plain(_display_path(real_dir, home), 200),
                         "always_tokens": always_tokens,
                         "ondemand_tokens": ondemand_tokens,
@@ -828,7 +843,7 @@ def _command_exists(cmd: str) -> bool | None:
         return False
 
 
-def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict | None:
+def _parse_mcp_entry(name: str, cfg: dict, agent_id: str, agent_label: str, home: str) -> dict | None:
     if not isinstance(name, str) or not name.strip() or not isinstance(cfg, dict):
         return None
     if cfg.get("enabled") is False or cfg.get("disabled") is True:
@@ -878,6 +893,8 @@ def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict 
     return {
         "name": clean_name,
         "agents": [agent_label],
+        "_agent_ids": [agent_id],
+        "_agent_labels": {agent_id: agent_label},
         "transport": transport,
         "command": cmd_display,
         "command_found": cmd_found,
@@ -908,30 +925,30 @@ def _scan_mcps(
     json_sources = []
     if home:
         json_sources.extend([
-            ("Claude Code", os.path.join(home, ".claude.json"), "mcpServers", MAX_CLAUDE_JSON_BYTES),
-            ("Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
-            ("Gemini CLI", os.path.join(home, ".gemini", "settings.json"), "mcpServers", MAX_CONFIG_BYTES),
-            ("Copilot CLI", os.path.join(home, ".copilot", "mcp-config.json"), "mcpServers", MAX_CONFIG_BYTES),
-            ("LM Studio", os.path.join(home, ".lmstudio", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
-            ("Pi", os.path.join(home, ".pi", "agent", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
-            ("Cursor", os.path.join(home, ".cursor", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
-            ("Windsurf", os.path.join(home, ".codeium", "windsurf", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("claude", "Claude Code", os.path.join(home, ".claude.json"), "mcpServers", MAX_CLAUDE_JSON_BYTES),
+            ("agy", "Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("gemini", "Gemini CLI", os.path.join(home, ".gemini", "settings.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("copilot", "Copilot CLI", os.path.join(home, ".copilot", "mcp-config.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("lmstudio", "LM Studio", os.path.join(home, ".lmstudio", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("pi", "Pi", os.path.join(home, ".pi", "agent", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("cursor", "Cursor", os.path.join(home, ".cursor", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+            ("windsurf", "Windsurf", os.path.join(home, ".codeium", "windsurf", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
         ])
     if xdg:
         json_sources.append(
-            ("OpenCode", os.path.join(xdg, "opencode", "opencode.json"), "mcp", MAX_CONFIG_BYTES),
+            ("opencode", "OpenCode", os.path.join(xdg, "opencode", "opencode.json"), "mcp", MAX_CONFIG_BYTES),
         )
     toml_sources = []
     if home:
-        toml_sources.append(("Codex", os.path.join(home, ".codex", "config.toml"), "mcp_servers"))
+        toml_sources.append(("codex", "Codex", os.path.join(home, ".codex", "config.toml"), "mcp_servers"))
     for a in discovered_agents:
         if not a.get("is_addon") or not a.get("config_path"):
             continue
         style = a.get("config_style") or "plain"
         if style == "toml":
-            toml_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcp_servers"))
+            toml_sources.append((a["id"], a["label"], a["config_path"], a.get("config_key") or "mcp_servers"))
         elif style != "yaml":
-            json_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcpServers", MAX_CONFIG_BYTES))
+            json_sources.append((a["id"], a["label"], a["config_path"], a.get("config_key") or "mcpServers", MAX_CONFIG_BYTES))
     merged: dict[tuple[str, str, str, str], dict] = {}
     inspected = 0
     truncated = False
@@ -944,6 +961,10 @@ def _scan_mcps(
         key = (entry["name"].lower(), entry["transport"], entry["command"], entry["remote_host"])
         if key in merged:
             existing = merged[key]
+            for aid in entry["_agent_ids"]:
+                if aid not in existing["_agent_ids"]:
+                    existing["_agent_ids"].append(aid)
+                    existing["_agent_labels"][aid] = entry["_agent_labels"][aid]
             for a in entry["agents"]:
                 if a not in existing["agents"]:
                     existing["agents"].append(a)
@@ -957,7 +978,7 @@ def _scan_mcps(
         else:
             truncated = True
 
-    for agent_label, path, section_key, cap in json_sources:
+    for agent_id, agent_label, path, section_key, cap in json_sources:
         if inspected >= MAX_MCP_INSPECT:
             truncated = True
             break
@@ -980,10 +1001,10 @@ def _scan_mcps(
                 truncated = True
                 break
             inspected += 1
-            record(_parse_mcp_entry(name, cfg, agent_label, home))
+            record(_parse_mcp_entry(name, cfg, agent_id, agent_label, home))
 
     # TOML sources (Codex + any TOML add-on agents)
-    for agent_label, path, section_key in toml_sources:
+    for agent_id, agent_label, path, section_key in toml_sources:
         if inspected >= MAX_MCP_INSPECT:
             truncated = True
             break
@@ -1004,7 +1025,7 @@ def _scan_mcps(
                         truncated = True
                         break
                     inspected += 1
-                    record(_parse_mcp_entry(name, cfg, agent_label, home))
+                    record(_parse_mcp_entry(name, cfg, agent_id, agent_label, home))
 
     mcps = list(merged.values())
     mcps.sort(key=lambda m: (m["command_found"] is not False, -len(m["agents"]), m["name"].lower()))
@@ -1016,34 +1037,31 @@ def _build_assistants_summary(
     skills: list[dict],
     mcps: list[dict],
     *,
-    installed_agents: list[str] | tuple[str, ...] = (),
+    installed_agents: dict[str, str] | None = None,
 ) -> list[dict]:
-    names: set[str] = set(installed_agents)
-    for r in rules:
-        names.update(r["agents"])
-    for m in mcps:
-        names.update(m["agents"])
-    for s in skills:
-        for a in s["agents"]:
-            if a != "Shared":
-                names.add(a)
-    if not names and skills:
-        names.add("Shared")
+    id_to_label: dict[str, str] = dict(installed_agents or {})
+    for item in (*rules, *mcps, *skills):
+        for aid, alabel in item.get("_agent_labels", {}).items():
+            id_to_label.setdefault(aid, alabel)
 
-    shared_skills = [s for s in skills if "Shared" in s["agents"]]
+    shared_skills = [s for s in skills if s.get("_shared")]
+    if not id_to_label and shared_skills:
+        id_to_label["__shared__"] = "Shared"
+
     out: list[dict] = []
-    for name in sorted(names):
-        r_tok = sum(r["always_tokens"] for r in rules if name in r["agents"])
+    for aid, name in sorted(id_to_label.items(), key=lambda kv: (kv[1].lower(), kv[0])):
+        r_tok = sum(r["always_tokens"] for r in rules if aid in r.get("_agent_ids", ()))
         s_seen = {s["id"]: s for s in shared_skills}
         for s in skills:
-            if name in s["agents"]:
+            if aid in s.get("_agent_ids", ()):
                 s_seen[s["id"]] = s
         s_tok = sum(s["always_tokens"] for s in s_seen.values())
-        m_list = [m for m in mcps if name in m["agents"]]
+        m_list = [m for m in mcps if aid in m.get("_agent_ids", ())]
         m_tok = sum(m["est_tokens"] for m in m_list)
         total = r_tok + s_tok + m_tok
         level = "heavy" if total >= 12000 else ("moderate" if total >= 4000 else "light")
         out.append({
+            "id": aid,
             "name": name,
             "rules_tokens": r_tok,
             "skills_count": len(s_seen),
@@ -1053,7 +1071,7 @@ def _build_assistants_summary(
             "total_always_tokens": total,
             "level": level,
         })
-    out.sort(key=lambda a: (-a["total_always_tokens"], a["name"].lower()))
+    out.sort(key=lambda a: (-a["total_always_tokens"], a["name"].lower(), a["id"]))
     return out
 
 
@@ -1172,11 +1190,11 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
             continue
         discovered_agents.append({**a, "label": clean_label})
 
-    installed_labels = [a["label"] for a in discovered_agents if a.get("installed")]
+    installed_map = {a["id"]: a["label"] for a in discovered_agents if a.get("installed")}
     if scan_home and os.path.isdir(os.path.join(scan_home, ".cursor")):
-        installed_labels.append("Cursor")
+        installed_map.setdefault("cursor", "Cursor")
     if scan_home and os.path.isdir(os.path.join(scan_home, ".codeium", "windsurf")):
-        installed_labels.append("Windsurf")
+        installed_map.setdefault("windsurf", "Windsurf")
 
     rules, rules_trunc = _scan_rules(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
     skills, skills_trunc = _scan_skills(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
@@ -1185,9 +1203,15 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
         rules,
         skills,
         mcps,
-        installed_agents=installed_labels,
+        installed_agents=installed_map,
     )
     tips = _build_tips(rules, skills, mcps, assistants)
+
+    # Strip internal ID/label tracking keys before returning JSON payload.
+    for item in (*rules, *skills, *mcps):
+        item.pop("_agent_ids", None)
+        item.pop("_agent_labels", None)
+        item.pop("_shared", None)
 
     return {
         "rules": rules,

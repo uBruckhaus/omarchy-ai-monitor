@@ -2210,15 +2210,21 @@ class Monitor:
         """How the user pays for an agent; new works of that agent copy it (store)."""
         agent = params.get("agent")
         kind = params.get("type")
-        allowed = set(BILLING_AGENT_IDS)
-        conn = self._load_connect()
-        if conn is not None and hasattr(conn, "known_agent_ids"):
-            try:
-                allowed.update(conn.known_agent_ids())
-            except Exception:  # noqa: BLE001
-                pass
+        is_known = isinstance(agent, str) and agent in BILLING_AGENT_IDS
+        if not is_known and isinstance(agent, str):
+            conn = self._load_connect()
+            if conn is not None and hasattr(conn, "is_known_agent_id"):
+                try:
+                    is_known = bool(conn.is_known_agent_id(agent))
+                except Exception:  # noqa: BLE001
+                    is_known = False
+            elif conn is not None and hasattr(conn, "known_agent_ids"):
+                try:
+                    is_known = agent in conn.known_agent_ids()
+                except Exception:  # noqa: BLE001
+                    is_known = False
         if not isinstance(agent, str) or (
-            agent not in allowed and not (kind is None and store_module.is_valid_agent_id(agent))
+            not is_known and not (kind is None and store_module.is_valid_agent_id(agent))
         ):
             return self._result(req_id, "billing", False, "Unknown agent.")
         if kind is not None and kind not in store_module.BILLING_TYPES:
