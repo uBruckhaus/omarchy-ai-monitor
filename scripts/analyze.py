@@ -156,6 +156,95 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> str | None:
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _resolve_trusted_anchor(path: str) -> str | None:
+    """Resolve an anchor directory (`home` or `xdg_config`) through the trusted hop-by-hop walker."""
+    if not path or not os.path.isabs(path) or "\x00" in path:
+        return None
+    uid = _euid()
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    pending = [p for p in path.split(os.sep) if p and p != "."]
+    resolved_parts: list[str] = []
+    hops = 0
+    try:
+        fd_stack = [os.open(os.sep, dir_flags)]
+    except OSError:
+        return None
+
+    def close_stack():
+        while fd_stack:
+            os.close(fd_stack.pop())
+
+    try:
+        while pending:
+            part = pending.pop(0)
+            if part == "..":
+                if len(fd_stack) > 1:
+                    os.close(fd_stack.pop())
+                    resolved_parts.pop()
+                continue
+            parent_fd = fd_stack[-1]
+            try:
+                lst = os.lstat(part, dir_fd=parent_fd)
+            except OSError:
+                close_stack()
+                return None
+            if stat.S_ISLNK(lst.st_mode):
+                if lst.st_uid not in (uid, 0):
+                    close_stack()
+                    return None
+                hops += 1
+                if hops > MAX_SYMLINK_HOPS:
+                    close_stack()
+                    return None
+                try:
+                    link_target = os.readlink(part, dir_fd=parent_fd)
+                except OSError:
+                    close_stack()
+                    return None
+                if not link_target or "\x00" in link_target:
+                    close_stack()
+                    return None
+                link_parts = [p for p in link_target.split(os.sep) if p and p != "."]
+                if os.path.isabs(link_target):
+                    while len(fd_stack) > 1:
+                        os.close(fd_stack.pop())
+                    resolved_parts.clear()
+                pending = link_parts + pending
+                continue
+            if not stat.S_ISDIR(lst.st_mode):
+                close_stack()
+                return None
+            next_canonical = os.sep + os.sep.join(resolved_parts + [part])
+            if _is_disallowed_system_path(next_canonical):
+                close_stack()
+                return None
+            try:
+                nxt_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+            except OSError:
+                close_stack()
+                return None
+            try:
+                st = os.fstat(nxt_fd)
+            except OSError:
+                os.close(nxt_fd)
+                close_stack()
+                return None
+            if st.st_dev != lst.st_dev or st.st_ino != lst.st_ino or not _is_trusted_dir_stat(st, uid):
+                os.close(nxt_fd)
+                close_stack()
+                return None
+            fd_stack.append(nxt_fd)
+            resolved_parts.append(part)
+        canonical = os.sep + os.sep.join(resolved_parts) if resolved_parts else os.sep
+        close_stack()
+        if canonical == os.sep or _is_disallowed_system_path(canonical):
+            return None
+        return canonical
+    except Exception:
+        close_stack()
+        raise
+
+
 def _open_trusted_path(
     path: str,
     *,
@@ -222,11 +311,9 @@ def _open_trusted_path(
                     os.close(fd_stack.pop())
                     resolved_parts.pop()
                 elif anchor_depth > 0:
-                    # Relative `..` crossing above start_fd: re-walk parent from `/` safely.
-                    parent_parts = resolved_parts[:-1]
-                    if not reset_to_root():
-                        return None
-                    pending = parent_parts + pending
+                    # Never drop the pinned descriptor anchor via relative `..`.
+                    close_stack()
+                    return None
                 continue
 
             is_last = not pending
@@ -265,6 +352,10 @@ def _open_trusted_path(
                 if not stat.S_ISDIR(lst.st_mode):
                     close_stack()
                     return None
+                next_canonical = os.sep + os.sep.join(resolved_parts + [part])
+                if _is_disallowed_system_path(next_canonical):
+                    close_stack()
+                    return None
                 try:
                     nxt_fd = os.open(part, dir_flags, dir_fd=parent_fd)
                 except OSError:
@@ -283,10 +374,7 @@ def _open_trusted_path(
                 fd_stack.append(nxt_fd)
                 resolved_parts.append(part)
                 if is_last:
-                    canonical = os.sep + os.sep.join(resolved_parts)
-                    if _is_disallowed_system_path(canonical):
-                        close_stack()
-                        return None
+                    canonical = next_canonical
                     within_home = _is_within_canonical(canonical, allowed_roots)
                     if not within_home and (uid <= 0 or st.st_uid != uid):
                         close_stack()
@@ -584,7 +672,7 @@ def _scan_skills(
                     extras: list[str] = []
                     for sub in ("scripts", "references", "assets"):
                         try:
-                            if stat.S_ISDIR(os.stat(sub, dir_fd=skill_fd).st_mode):
+                            if stat.S_ISDIR(os.lstat(sub, dir_fd=skill_fd).st_mode):
                                 extras.append(sub)
                         except OSError:
                             pass
@@ -714,30 +802,59 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
     envs_indent = -1
     env_key_indent = -1
 
-    def unquote(s: str) -> str:
+    def unquote(s: str) -> str | None:
         t = s.strip()
-        if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"'):
-            return t[1:-1]
+        if not t:
+            return ""
+        if t[0] == '"':
+            if len(t) < 2 or not t.endswith('"'):
+                return None
+            inner = t[1:-1]
+            # Reject undecoded YAML backslash escapes (e.g. \x3F) so credentials/queries cannot slip through.
+            if "\\" in inner:
+                return None
+            return inner
+        if t[0] == "'":
+            if len(t) < 2 or not t.endswith("'"):
+                return None
+            return t[1:-1].replace("''", "'")
         return t
 
     def strip_yaml_comment(line: str) -> str:
+        # Only treat quotes as delimiters when starting a scalar (at start of value after ':' or start of key).
         in_single = False
         in_double = False
         escaped = False
+        at_scalar_start = True
         for i, ch in enumerate(line):
             if escaped:
                 escaped = False
                 continue
-            if ch == "\\" and in_double:
-                escaped = True
+            if in_double:
+                if ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
                 continue
-            if ch == "'" and not in_double:
-                in_single = not in_single
-            elif ch == '"' and not in_single:
-                in_double = not in_double
-            elif ch == "#" and not in_single and not in_double:
-                if i == 0 or line[i - 1] in (" ", "\t"):
-                    return line[:i]
+            if in_single:
+                if ch == "'":
+                    if i + 1 < len(line) and line[i + 1] == "'":
+                        escaped = True
+                    else:
+                        in_single = False
+                continue
+            if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                return line[:i]
+            if at_scalar_start and ch == '"':
+                in_double = True
+                at_scalar_start = False
+            elif at_scalar_start and ch == "'":
+                in_single = True
+                at_scalar_start = False
+            elif ch == ":":
+                at_scalar_start = True
+            elif ch not in (" ", "\t"):
+                at_scalar_start = False
         return line
 
     for raw_line in _YAML_LINE_SPLIT_RE.split(raw):
@@ -794,7 +911,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             colon = trimmed.find(":")
             if colon > 0:
                 k = unquote(trimmed[:colon])
-                if _ENV_KEY_RE.match(k):
+                if k and _ENV_KEY_RE.match(k):
                     env_set = target.setdefault("env", set())
                     if len(env_set) < MAX_ENV_KEYS:
                         env_set.add(k)
@@ -1050,15 +1167,28 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
     raw_home = os.path.abspath(home or os.path.expanduser("~"))
     raw_xdg = os.path.abspath(xdg_config) if xdg_config else _xdg_config(raw_home)
 
-    # Validate anchor directories without blindly trusting symlinks to system roots.
-    anchor_roots = tuple(
-        r for r in (raw_home, raw_xdg) if r and not _is_disallowed_system_path(os.path.realpath(r))
+    # Validate anchor directories through the trusted hop-by-hop walker so untrusted
+    # XDG/HOME symlinks can never grant the in-home ownership exception.
+    trusted_anchors = tuple(
+        a for a in (_resolve_trusted_anchor(raw_home), _resolve_trusted_anchor(raw_xdg)) if a
     )
-    resolved_home = os.path.realpath(raw_home)
-    resolved_xdg = os.path.realpath(raw_xdg)
-    allowed_roots = tuple(
-        r for r in (resolved_home, resolved_xdg) if r and not _is_disallowed_system_path(r)
-    ) or anchor_roots
+    if not trusted_anchors:
+        return {
+            "rules": [],
+            "skills": [],
+            "mcps": [],
+            "assistants": [],
+            "tips": [],
+            "totals": {
+                "rules": 0,
+                "rules_tokens": 0,
+                "skills": 0,
+                "skills_always_tokens": 0,
+                "mcps": 0,
+                "mcps_missing": 0,
+            },
+        }
+    allowed_roots = trusted_anchors
 
     try:
         raw_agents = connect_module.list_analyzable_agents(

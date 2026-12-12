@@ -220,6 +220,12 @@ def _open_trusted_dir_chain(base_dir: str, rel_parts: tuple[str, ...]) -> int | 
 
 
 def _read_addon_toml_at(dir_fd: int, filename: str):
+    try:
+        lst = os.lstat(filename, dir_fd=dir_fd)
+    except OSError:
+        return None
+    if not stat.S_ISREG(lst.st_mode):
+        return None
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -232,7 +238,7 @@ def _read_addon_toml_at(dir_fd: int, filename: str):
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if st.st_dev != lst.st_dev or st.st_ino != lst.st_ino or not stat.S_ISREG(st.st_mode):
             return None
         if st.st_uid not in (_euid(), 0):
             return None
@@ -280,8 +286,12 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     cmd = data.get("command")
     cmd_clean = cmd.strip() if isinstance(cmd, str) else ""
     bins = (cmd_clean,) if _BARE_CMD_RE.fullmatch(cmd_clean) else ()
-    label = data.get("label") or data.get("name") or agent_id
-    label = label.strip()[:60] if isinstance(label, str) and label.strip() else agent_id
+    raw_label = data.get("label") or data.get("name") or agent_id
+    label = (
+        store.sanitize_text(raw_label, 60, multiline=False)
+        if isinstance(raw_label, str) and raw_label.strip()
+        else agent_id
+    ) or agent_id
 
     fmt = str(mcp.get("format") or "json").strip().lower()
     raw_key = mcp.get("key")

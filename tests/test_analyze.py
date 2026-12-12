@@ -124,7 +124,10 @@ class AnalyzeSetupTests(unittest.TestCase):
 
             res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
             labels = [r["label"] for r in res["rules"]]
-            self.assertIn("Claude Code", labels)
+            if os.geteuid() > 0:
+                self.assertIn("Claude Code", labels)
+            else:
+                self.assertNotIn("Claude Code", labels)
             self.assertNotIn("Codex", labels)
         finally:
             os.unlink(outside.name)
@@ -168,7 +171,10 @@ class AnalyzeSetupTests(unittest.TestCase):
             )
 
             res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-            self.assertEqual([r["label"] for r in res["rules"]], ["Claude Code"])
+            if os.geteuid() > 0:
+                self.assertEqual([r["label"] for r in res["rules"]], ["Claude Code"])
+            else:
+                self.assertEqual(res["rules"], [])
             self.assertEqual(len(res["skills"]), 1)
             self.assertGreater(res["skills"][0]["always_tokens"], 140)
             tip_codes = {t["code"] for t in res["tips"]}
@@ -466,6 +472,45 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertNotIn("disabled-srv", by_name)
         self.assertIn("nbsp-srv", by_name)
         self.assertEqual(by_name["nbsp-srv"]["env_keys"], [])
+
+    def test_v035_yaml_escapes_apostrophe_skill_extras_and_relative_escape(self):
+        # 1. Quoted URL with \x3F escape is omitted; apostrophe in unquoted path still strips comment
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            "  esc-url:\n"
+            "    type: sse\n"
+            '    uri: "https://mcp.example.com\\x3Ftoken=leaked"\n'
+            "  apos-cmd:\n"
+            "    type: stdio\n"
+            "    cmd: /opt/O'Brien/bin/server # trailing comment\n",
+        )
+        # 2. Skill with symlinked scripts -> /etc must not report 'scripts' in extras
+        self._write(
+            ".agents/skills/clean-skill/SKILL.md",
+            "---\nname: clean-skill\ndescription: Clean\n---\n# Clean\n",
+        )
+        if os.path.isdir("/etc"):
+            os.symlink("/etc", os.path.join(self.home, ".agents/skills/clean-skill/scripts"))
+
+        # 3. Skill whose SKILL.md is a relative symlink crossing '..' above skill dir is refused
+        self._write(".agents/skills/shared.md", "---\nname: escaped\ndescription: nope\n---\n")
+        os.makedirs(os.path.join(self.home, ".agents/skills/rel-escape"), exist_ok=True)
+        os.symlink("../shared.md", os.path.join(self.home, ".agents/skills/rel-escape/SKILL.md"))
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("token=leaked", dumped)
+        self.assertNotIn("trailing comment", dumped)
+
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertEqual(by_name["esc-url"]["remote_host"], "")
+        self.assertEqual(by_name["apos-cmd"]["command"], "/opt/O'Brien/bin/server")
+
+        skills_by_name = {s["name"]: s for s in res["skills"]}
+        self.assertIn("clean-skill", skills_by_name)
+        self.assertEqual(skills_by_name["clean-skill"]["extras"], [])
+        self.assertNotIn("escaped", skills_by_name)
 
 
 if __name__ == "__main__":
