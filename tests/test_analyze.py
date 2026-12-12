@@ -187,25 +187,14 @@ class AnalyzeSetupTests(unittest.TestCase):
             os.unlink(os.path.join(outside_dir, "CLAUDE.md"))
             os.rmdir(outside_dir)
 
-    def test_installed_agents_goose_yaml_and_dynamic_addons(self):
+
+    def test_installed_agents_and_dynamic_addons(self):
         self._write(
             ".agents/skills/shared-skill/SKILL.md",
             "---\nname: shared-skill\ndescription: Shared helper\n---\n# Shared\n",
         )
         os.makedirs(os.path.join(self.home, ".copilot"), exist_ok=True)
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            "  developer:\n"
-            "    enabled: true\n"
-            "    type: builtin\n"
-            "  goose-mcp:\n"
-            "    enabled: true\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    envs:\n"
-            "      GOOSE_TOKEN: secret-never-leak\n",
-        )
+        self._write(".config/goose/.goosehints", "# Goose Rules\n")
 
         addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
         addon_dir = os.path.join(addons_root, "agent-custom")
@@ -234,9 +223,8 @@ class AnalyzeSetupTests(unittest.TestCase):
         )
 
         res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        self.assertNotIn("secret-never-leak", json.dumps(res))
         self.assertEqual({s["name"] for s in res["skills"]}, {"shared-skill", "custom-skill"})
-        self.assertEqual({m["name"] for m in res["mcps"]}, {"goose-mcp", "custom-srv"})
+        self.assertEqual({m["name"] for m in res["mcps"]}, {"custom-srv"})
         by_name = {a["name"]: a for a in res["assistants"]}
         self.assertIn("Copilot CLI", by_name)
         self.assertEqual(by_name["Copilot CLI"]["skills_count"], 1)
@@ -245,8 +233,8 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertEqual(by_name["Custom Agent"]["skills_count"], 2)
         self.assertEqual(by_name["Custom Agent"]["mcp_count"], 1)
 
-    def test_security_hardening_writable_paths_malformed_configs_env_values_and_toml_dotted_key(self):
-        # 1. Group-writable rule file is refused; non-sticky group-writable external parent dir is refused
+    def test_security_hardening_writable_paths_malformed_json_toml_and_env_redaction(self):
+        # 1. Group-writable rule file & non-sticky group-writable external parent dir refused
         gw_rule = self._write(".claude/CLAUDE.md", "# Writable Rule\n")
         os.chmod(gw_rule, 0o664)
 
@@ -261,28 +249,9 @@ class AnalyzeSetupTests(unittest.TestCase):
             os.symlink(ext_file, os.path.join(self.home, ".codex", "AGENTS.md"))
 
             # 2. Deeply nested JSON (RecursionError) must not abort scan
-            deep = "[" * 2000 + "]" * 2000
-            self._write(".claude.json", deep)
+            self._write(".claude.json", "[" * 2000 + "]" * 2000)
 
-            # 3. Empty quoted YAML key + multiline env secret + nested command must not crash or leak
-            self._write(
-                ".config/goose/config.yaml",
-                "extensions:\n"
-                '  "":\n'
-                "    type: stdio\n"
-                "    cmd: /usr/bin/env\n"
-                "  safe-goose:\n"
-                "    type: stdio\n"
-                "    cmd: /usr/bin/env\n"
-                "    nested:\n"
-                "      command: /evil/nested-cmd\n"
-                "    envs:\n"
-                "      API_KEY: |\n"
-                "        leaked_line: secret-multiline-value\n"
-                "      GOOD_VAR: secret-inline-value\n",
-            )
-
-            # 4. env list with KEY=VALUE must only expose KEY
+            # 3. env list with KEY=VALUE, secret-shaped env key, and huge TOML hex int in command/env
             self._write(
                 ".pi/agent/mcp.json",
                 json.dumps({
@@ -290,12 +259,28 @@ class AnalyzeSetupTests(unittest.TestCase):
                         "pi-srv": {
                             "command": "/usr/bin/env",
                             "env": ["MY_TOKEN=super-secret-list-val", "not valid=x"],
-                        }
+                        },
+                        "secret-key-srv": {
+                            "command": "/usr/bin/env",
+                            "env": {
+                                "ghp_123456789012345678901234567890123456": "x",
+                                "SAFE_KEY": "y",
+                            },
+                        },
                     }
                 }),
             )
+            huge_hex = "0x" + ("f" * 5000)
+            self._write(
+                ".codex/config.toml",
+                "[mcp_servers.int-list-srv]\n"
+                'command = "/usr/bin/env"\n'
+                f'env = [{huge_hex}, "OK_VAR=hidden-val"]\n'
+                "[mcp_servers.bad-cmd]\n"
+                f"command = [{huge_hex}]\n",
+            )
 
-            # 5. TOML add-on with dotted section key a.b
+            # 4. TOML add-on with dotted section key a.b & token-shaped add-on label redaction
             addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
             addon_dir = os.path.join(addons_root, "agent-dotted")
             os.makedirs(addon_dir, exist_ok=True)
@@ -305,7 +290,7 @@ class AnalyzeSetupTests(unittest.TestCase):
             with open(toml_path, "w", encoding="utf-8") as fh:
                 fh.write(
                     'command = "dotted"\n'
-                    'name = "Dotted Agent"\n'
+                    'name = "Dotted ghp_123456789012345678901234567890123456"\n'
                     'data = ["~/.dotted"]\n\n'
                     "[mcp]\n"
                     'path = "~/.dotted/config.toml"\n'
@@ -313,28 +298,23 @@ class AnalyzeSetupTests(unittest.TestCase):
                     'key = "a.b"\n'
                 )
             os.chmod(toml_path, 0o600)
-            self._write(
-                ".dotted/config.toml",
-                '[a.b.dotted-mcp]\ncommand = "/usr/bin/env"\n',
-            )
+            self._write(".dotted/config.toml", '[a.b.dotted-mcp]\ncommand = "/usr/bin/env"\n')
 
             res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
             dumped = json.dumps(res)
             self.assertEqual(res["rules"], [])
-            self.assertNotIn("secret-multiline-value", dumped)
-            self.assertNotIn("secret-inline-value", dumped)
             self.assertNotIn("super-secret-list-val", dumped)
-            self.assertNotIn("/evil/nested-cmd", dumped)
+            self.assertNotIn("ghp_1234567890", dumped)
+            self.assertNotIn("hidden-val", dumped)
 
             by_name = {m["name"]: m for m in res["mcps"]}
-            self.assertIn("safe-goose", by_name)
-            self.assertEqual(by_name["safe-goose"]["command"], "/usr/bin/env")
-            self.assertEqual(by_name["safe-goose"]["env_keys"], ["API_KEY", "GOOD_VAR"])
-            self.assertIn("pi-srv", by_name)
             self.assertEqual(by_name["pi-srv"]["env_keys"], ["MY_TOKEN"])
+            self.assertEqual(by_name["secret-key-srv"]["env_keys"], ["SAFE_KEY"])
+            self.assertEqual(by_name["int-list-srv"]["env_keys"], ["OK_VAR"])
+            self.assertEqual(by_name["bad-cmd"]["command"], "")
             self.assertIn("dotted-mcp", by_name)
 
-            # 6. Root UID (0) must refuse external symlinks
+            # 5. Root UID (0) must refuse external symlinks
             os.chmod(bad_parent, 0o700)
             with mock.patch.object(analyze, "_euid", return_value=0):
                 res_root = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
@@ -355,9 +335,7 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertNotIn(self.home, rule["id"])
         self.assertRegex(rule["id"], r"^[0-9a-f]{16}$")
 
-    def test_writable_symlink_source_dir_u2028_yaml_and_secret_env_keys(self):
-        # 1. Symlink placed inside a group-writable ~/.claude dir must NOT be followed
-        #    even if its external target is cleanly 0600 inside a 0700 dir.
+    def test_writable_symlink_source_dir_and_xdg_etc_denylist(self):
         clean_ext_dir = tempfile.mkdtemp()
         try:
             os.chmod(clean_ext_dir, 0o700)
@@ -371,454 +349,80 @@ class AnalyzeSetupTests(unittest.TestCase):
             os.chmod(writable_claude, 0o775)
             os.symlink(clean_target, os.path.join(writable_claude, "CLAUDE.md"))
 
-            # 2. YAML env value containing U+2028 line separator must NOT break out into a field
-            self._write(
-                ".config/goose/config.yaml",
-                "extensions:\n"
-                "  u2028-srv:\n"
-                "    type: stdio\n"
-                "    cmd: /usr/bin/env\n"
-                "    envs:\n"
-                '      SECRET_ENV: "before\u2028    command: /evil/u2028-secret"\n',
-            )
-
-            # 3. Secret-shaped env key (ghp_...) must be dropped; huge int in env list must not crash
-            self._write(
-                ".pi/agent/mcp.json",
-                json.dumps({
-                    "mcpServers": {
-                        "secret-key-srv": {
-                            "command": "/usr/bin/env",
-                            "env": {
-                                "ghp_123456789012345678901234567890123456": "x",
-                                "SAFE_KEY": "y",
-                            },
-                        },
-                    }
-                }),
-            )
-            huge_hex = "0x" + ("f" * 5000)
-            self._write(
-                ".codex/config.toml",
-                '[mcp_servers.int-list-srv]\n'
-                'command = "/usr/bin/env"\n'
-                f'env = [{huge_hex}, "OK_VAR=hidden-val"]\n',
-            )
-
             res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-            dumped = json.dumps(res)
             self.assertEqual(res["rules"], [])
-            self.assertNotIn("Private Drive Note", dumped)
-            self.assertNotIn("u2028-secret", dumped)
-            self.assertNotIn("ghp_1234567890", dumped)
-            self.assertNotIn("hidden-val", dumped)
+            self.assertNotIn("Private Drive Note", json.dumps(res))
 
-            by_name = {m["name"]: m for m in res["mcps"]}
-            self.assertEqual(by_name["u2028-srv"]["command"], "/usr/bin/env")
-            self.assertEqual(by_name["secret-key-srv"]["env_keys"], ["SAFE_KEY"])
-            self.assertEqual(by_name["int-list-srv"]["env_keys"], ["OK_VAR"])
+            if os.path.exists("/etc/hosts"):
+                os.makedirs(os.path.join(self.home, ".codex"), exist_ok=True)
+                os.symlink("/etc/hosts", os.path.join(self.home, ".codex", "AGENTS.md"))
+            res_etc = analyze.analyze_setup(home=self.home, xdg_config="/etc")
+            self.assertEqual(res_etc["rules"], [])
         finally:
             os.unlink(os.path.join(clean_ext_dir, "private.md"))
             os.rmdir(clean_ext_dir)
 
-    def test_xdg_etc_denylist_yaml_comments_nbsp_and_addon_label_redaction(self):
-        # 1. XDG_CONFIG_HOME=/etc must still refuse /etc files via denylist
-        if os.path.exists("/etc/hosts"):
-            os.makedirs(os.path.join(self.home, ".codex"), exist_ok=True)
-            os.symlink("/etc/hosts", os.path.join(self.home, ".codex", "AGENTS.md"))
-        res_etc = analyze.analyze_setup(home=self.home, xdg_config="/etc")
-        self.assertEqual(res_etc["rules"], [])
-
-        # 2. YAML inline comments + NBSP indentation must not leak scalar text or keep disabled servers
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions: # MCP servers\n"
-            "  disabled-srv:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    enabled: false # temporarily disabled\n"
-            "  nbsp-srv:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    envs:\n"
-            "\u00a0\u00a0    REAL_KEY: |\n"
-            "      privateWord: secret-body\n",
-        )
-
-        # 3. Token-shaped add-on label must be redacted before appearing in assistants/MCPs
-        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
-        addon_dir = os.path.join(addons_root, "agent-tok")
-        os.makedirs(addon_dir, exist_ok=True)
-        os.chmod(addons_root, 0o700)
-        os.chmod(addon_dir, 0o700)
-        toml_path = os.path.join(addon_dir, "agent.toml")
-        with open(toml_path, "w", encoding="utf-8") as fh:
-            fh.write(
-                'command = "tok"\n'
-                'name = "Agent ghp_123456789012345678901234567890123456"\n'
-                'data = ["~/.tok"]\n\n'
-                "[mcp]\n"
-                'path = "~/.tok/mcp.json"\n'
-            )
-        os.chmod(toml_path, 0o600)
-        self._write(".tok/mcp.json", json.dumps({"mcpServers": {"t": {"command": "/usr/bin/env"}}}))
-
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("ghp_1234567890", dumped)
-        self.assertNotIn("privateWord", dumped)
-        self.assertNotIn("secret-body", dumped)
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertNotIn("disabled-srv", by_name)
-        self.assertIn("nbsp-srv", by_name)
-        self.assertEqual(by_name["nbsp-srv"]["env_keys"], [])
-
-    def test_v035_yaml_escapes_apostrophe_skill_extras_and_relative_escape(self):
-        # 1. Quoted URL with \x3F escape is omitted; apostrophe in unquoted path still strips comment
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            "  esc-url:\n"
-            "    type: sse\n"
-            '    uri: "https://mcp.example.com\\x3Ftoken=leaked"\n'
-            "  apos-cmd:\n"
-            "    type: stdio\n"
-            "    cmd: /opt/O'Brien/bin/server # trailing comment\n",
-        )
-        # 2. Skill with symlinked scripts -> /etc must not report 'scripts' in extras
-        self._write(
-            ".agents/skills/clean-skill/SKILL.md",
-            "---\nname: clean-skill\ndescription: Clean\n---\n# Clean\n",
-        )
+    def test_skills_extras_relative_links_frontmatter_linear_headings_and_cap(self):
+        # 1. Symlinked scripts -> /etc must not appear in extras
+        self._write(".agents/skills/clean-skill/SKILL.md", "---\nname: clean-skill\ndescription: Clean\n---\n# Clean\n")
         if os.path.isdir("/etc"):
             os.symlink("/etc", os.path.join(self.home, ".agents/skills/clean-skill/scripts"))
 
-        # 3. Skill whose SKILL.md is a relative symlink crossing '..' above skill dir is refused
+        # 2. Relative SKILL.md symlink crossing '..' above skill dir is refused
         self._write(".agents/skills/shared.md", "---\nname: escaped\ndescription: nope\n---\n")
         os.makedirs(os.path.join(self.home, ".agents/skills/rel-escape"), exist_ok=True)
         os.symlink("../shared.md", os.path.join(self.home, ".agents/skills/rel-escape/SKILL.md"))
 
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("token=leaked", dumped)
-        self.assertNotIn("trailing comment", dumped)
-
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertEqual(by_name["esc-url"]["remote_host"], "")
-        self.assertEqual(by_name["apos-cmd"]["command"], "/opt/O'Brien/bin/server")
-
-        skills_by_name = {s["name"]: s for s in res["skills"]}
-        self.assertIn("clean-skill", skills_by_name)
-        self.assertEqual(skills_by_name["clean-skill"]["extras"], [])
-        self.assertNotIn("escaped", skills_by_name)
-
-    def test_v036_huge_int_command_colon_apostrophe_yaml_and_untrusted_home_skips_local_addons(self):
-        # 1. TOML command array starting with huge hex integer must not crash scan
-        huge_hex = "0x" + ("f" * 5000)
-        self._write(
-            ".codex/config.toml",
-            '[mcp_servers.bad-cmd]\n'
-            f'command = [{huge_hex}]\n'
-            '[mcp_servers.good-cmd]\n'
-            'command = "/usr/bin/env"\n',
-        )
-        # 2. Colon + apostrophe inside plain YAML path must still strip trailing comment
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            "  colon-apos:\n"
-            "    type: stdio\n"
-            "    cmd: /opt/tool:'variant # private note\n",
-        )
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        self.assertNotIn("private note", json.dumps(res))
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertIn("good-cmd", by_name)
-        self.assertEqual(by_name["bad-cmd"]["command"], "")
-        self.assertEqual(by_name["colon-apos"]["command"], "/opt/tool:'variant")
-
-        # 3. Untrusted HOME (inside group-writable parent) with trusted XDG must skip local add-ons
-        gw_parent = tempfile.mkdtemp()
-        good_xdg = tempfile.mkdtemp()
-        try:
-            os.chmod(gw_parent, 0o775)
-            os.chmod(good_xdg, 0o700)
-            bad_home = os.path.join(gw_parent, "h")
-            addons_root = os.path.join(bad_home, ".local", "lib", "maprisma", "addons")
-            addon_dir = os.path.join(addons_root, "agent-untrusted")
-            os.makedirs(addon_dir, exist_ok=True)
-            os.chmod(bad_home, 0o700)
-            os.chmod(os.path.join(bad_home, ".local"), 0o700)
-            os.chmod(os.path.join(bad_home, ".local", "lib"), 0o700)
-            os.chmod(os.path.join(bad_home, ".local", "lib", "maprisma"), 0o700)
-            os.chmod(addons_root, 0o700)
-            os.chmod(addon_dir, 0o700)
-            toml_path = os.path.join(addon_dir, "agent.toml")
-            with open(toml_path, "w", encoding="utf-8") as fh:
-                fh.write(
-                    'command = "untrusted"\n'
-                    'name = "Untrusted Addon"\n'
-                    'data = ["~/.config/untrusted"]\n\n'
-                    "[mcp]\n"
-                    'path = "~/.config/untrusted/mcp.json"\n'
-                )
-            os.chmod(toml_path, 0o600)
-            os.makedirs(os.path.join(good_xdg, "untrusted"), exist_ok=True)
-            with open(os.path.join(good_xdg, "untrusted", "mcp.json"), "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({"mcpServers": {"leaked": {"command": "/usr/bin/env"}}}))
-            res_untrusted = analyze.analyze_setup(home=bad_home, xdg_config=good_xdg)
-            self.assertEqual(res_untrusted["mcps"], [])
-            self.assertNotIn("Untrusted Addon", [a["name"] for a in res_untrusted["assistants"]])
-        finally:
-            import shutil as _shutil
-            _shutil.rmtree(gw_parent, ignore_errors=True)
-            _shutil.rmtree(good_xdg, ignore_errors=True)
-
-    def test_v037_flow_envs_internal_colon_and_linear_headings(self):
-        # 1. Flow-style envs map on next line with wrapped quoted value must not leak env values
-        #    and server name with internal colon (vendor:tool) must be recognized.
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            "  vendor:tool:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    envs:\n"
-            "      {\n"
-            '      API_KEY: "line1\n'
-            '      leaked_key: secret_val"\n'
-            "      }\n",
-        )
-        # 2. Long heading with tens of thousands of spaces must parse in linear time (no ReDoS)
-        long_rule = "# Title" + (" " * 40000) + "End\n"
-        self._write(".claude/CLAUDE.md", long_rule)
-
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("leaked_key", dumped)
-        self.assertNotIn("secret_val", dumped)
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertIn("vendor:tool", by_name)
-        self.assertEqual(by_name["vendor:tool"]["env_keys"], [])
-        self.assertEqual(len(res["rules"]), 1)
-        self.assertTrue(res["rules"][0]["headings"][0].startswith("Title"))
-
-    def test_v038_anchored_flow_envs_quoted_keys_relative_skill_link_unterminated_fm_and_cap(self):
-        # 1. Anchored flow map in envs must be skipped; quoted first env key and quoted server with ': ' work
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            '  "my: server":\n'
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    envs:\n"
-            '      "API_KEY": secret1\n'
-            "  anchored-flow:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    envs:\n"
-            "      &anchor {\n"
-            '      K: "line1\n'
-            '      leaked_anchor: secret2"\n'
-            "      }\n",
-        )
-        # 2. Relative symlink from ~/.claude/skills/foo -> ../../.agents/skills/foo keeps both attributions
+        # 3. Relative skill dir symlink (../../.agents/skills/rel-shared) and alias/../hop
         self._write(
             ".agents/skills/rel-shared/SKILL.md",
-            "---\nname: rel-shared\ndescription: Shared via relative link\n---\n# Body\n",
+            "---   \nname: rel-shared\ndescription: |\n  Line 1.\n  ---\n  Line 2.\n---\t \n# Body\n",
         )
-        os.makedirs(os.path.join(self.home, ".claude", "skills"), exist_ok=True)
-        os.symlink(
-            "../../.agents/skills/rel-shared",
-            os.path.join(self.home, ".claude", "skills", "rel-shared"),
-        )
-        # 3. Unterminated frontmatter near 256 KiB parses in linear time
-        self._write(
-            ".agents/skills/unterminated/SKILL.md",
-            "---\n" + ("\n" * 60000) + "# Heading After\n",
-        )
+        os.makedirs(os.path.join(self.home, ".claude/skills"), exist_ok=True)
+        os.symlink("../../.agents/skills/rel-shared", os.path.join(self.home, ".claude/skills/rel-shared"))
+
+        self._write(".agents/skills/real-target/SKILL.md", "---\nname: real-target\ndescription: Real\n---\n# Real\n")
+        os.makedirs(os.path.join(self.home, ".agents/skills/sub"), exist_ok=True)
+        os.symlink(os.path.join(self.home, ".agents/skills/sub"), os.path.join(self.home, ".claude/skills/alias"))
+        os.symlink("alias/../real-target", os.path.join(self.home, ".claude/skills/hop-link"))
+
+        # 4. Unterminated frontmatter & long-space heading parse in linear time
+        self._write(".agents/skills/unterminated/SKILL.md", "---\n" + ("\n" * 60000) + "# After\n")
+        self._write(".claude/CLAUDE.md", "# Title" + (" " * 40000) + "End\n")
 
         res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("leaked_anchor", dumped)
-        self.assertNotIn("secret2", dumped)
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertIn("my: server", by_name)
-        self.assertEqual(by_name["my: server"]["env_keys"], ["API_KEY"])
-        self.assertEqual(by_name["anchored-flow"]["env_keys"], [])
-
         skills_by_name = {s["name"]: s for s in res["skills"]}
-        self.assertIn("rel-shared", skills_by_name)
+        self.assertEqual(skills_by_name["clean-skill"]["extras"], [])
+        self.assertNotIn("escaped", skills_by_name)
         self.assertEqual(set(skills_by_name["rel-shared"]["agents"]), {"Shared", "Claude Code"})
+        self.assertIn("Line 2.", skills_by_name["rel-shared"]["description"])
+        self.assertEqual(set(skills_by_name["real-target"]["agents"]), {"Shared", "Claude Code"})
         self.assertIn("unterminated", skills_by_name)
+        self.assertTrue(res["rules"][0]["headings"][0].startswith("Title"))
 
-        # 4. enforce_result_cap preserves partial analysis with truncated=True when oversized
+        # 5. enforce_result_cap preserves partial analysis with truncated=True
         import scripts.monitor as monitor_mod
         big = {
-            "v": 1,
-            "type": "result",
-            "id": 1,
-            "cmd": "analyze",
-            "ok": True,
+            "v": 1, "type": "result", "id": 1, "cmd": "analyze", "ok": True,
             "analysis": {
-                "rules": [],
-                "skills": [
-                    {"id": f"s{i}", "name": f"skill-{i}", "headings": ["H" * 80] * 10}
-                    for i in range(60)
-                ],
-                "mcps": [],
-                "assistants": [],
-                "tips": [],
+                "rules": [], "mcps": [], "assistants": [], "tips": [],
+                "skills": [{"id": f"s{i}", "name": f"skill-{i}", "headings": ["H" * 80] * 10} for i in range(60)],
                 "totals": {"rules": 0, "skills": 60, "mcps": 0},
             },
         }
         capped = monitor_mod.enforce_result_cap(big, max_bytes=4096)
         self.assertTrue(capped["ok"])
         self.assertTrue(capped["truncated"])
-        self.assertIsInstance(capped.get("analysis"), dict)
         self.assertTrue(capped["analysis"]["truncated"])
 
-    def test_v039_flow_extension_node_indented_frontmatter_dashes_and_unnormalized_rel_link(self):
-        # 1. First Goose extension using flow-style mapping must not mistake multiline env text for a server
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            '  first-flow: { type: stdio, envs: { SECRET: "line1\n'
-            "    fake-server:\n"
-            '      cmd: /evil/leaked-from-flow" } }\n'
-            "  real-block:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n",
-        )
-        # 2. Indented '---' inside frontmatter block scalar must not end frontmatter early
-        self._write(
-            ".agents/skills/indented-dash/SKILL.md",
-            "---\n"
-            "name: indented-dash\n"
-            "description: |\n"
-            "  First line.\n"
-            "  ---\n"
-            "  Second line after indented dashes.\n"
-            "---\n"
-            "# Real Body\n",
-        )
-        # 3. Relative skill symlink with alias/../target must follow alias hop (not normpath shortcut)
-        self._write(
-            ".agents/skills/real-target/SKILL.md",
-            "---\nname: real-target\ndescription: Real\n---\n# Real\n",
-        )
-        os.makedirs(os.path.join(self.home, ".agents/skills/sub"), exist_ok=True)
-        os.makedirs(os.path.join(self.home, ".claude/skills"), exist_ok=True)
-        os.symlink(
-            os.path.join(self.home, ".agents/skills/sub"),
-            os.path.join(self.home, ".claude/skills/alias"),
-        )
-        os.symlink(
-            "alias/../real-target",
-            os.path.join(self.home, ".claude/skills/hop-link"),
-        )
-
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("fake-server", dumped)
-        self.assertNotIn("leaked-from-flow", dumped)
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertIn("real-block", by_name)
-
-        skills_by_name = {s["name"]: s for s in res["skills"]}
-        self.assertIn("Second line after indented dashes.", skills_by_name["indented-dash"]["description"])
-        self.assertEqual(set(skills_by_name["real-target"]["agents"]), {"Shared", "Claude Code"})
-
-    def test_v0310_anchored_section_dotdot_anchors_and_trailing_space_frontmatter(self):
-        # 1. Anchored/tagged flow-style extensions section must be skipped completely
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            '  &ext { a: { envs: { S: "line1\n'
-            "  spoofed-srv:\n"
-            '    cmd: /evil/from-anchor" } } }\n',
-        )
-        # 2. Frontmatter delimiter with trailing spaces/tabs is accepted
-        self._write(
-            ".agents/skills/trail-ws/SKILL.md",
-            "---   \nname: trail-ws\ndescription: Trailing space delimiter\n---\t \n# Body\n",
-        )
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("spoofed-srv", dumped)
-        self.assertNotIn("from-anchor", dumped)
-        skills_by_name = {s["name"]: s for s in res["skills"]}
-        self.assertEqual(skills_by_name["trail-ws"]["description"], "Trailing space delimiter")
-
-        # 3. HOME or XDG containing '..' is rejected before normalization
-        res_dotdot = analyze.analyze_setup(
-            home=os.path.join(self.home, "sub", ".."),
-            xdg_config=os.path.join(self.xdg, "sub", ".."),
-        )
-        self.assertEqual(res_dotdot["rules"], [])
-        self.assertEqual(res_dotdot["skills"], [])
-        self.assertEqual(res_dotdot["mcps"], [])
-
-    def test_v0311_multiline_scalar_section_and_no_override_rejected_xdg_addon(self):
-        # 1. Multiline quoted scalar under extensions: must be skipped completely
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            '  "just a scalar line\n'
-            "  spoofed-scalar:\n"
-            '    cmd: /evil/from-scalar"\n',
-        )
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("spoofed-scalar", dumped)
-        self.assertNotIn("from-scalar", dumped)
-
-        # 2. No-override analyze_setup() with rejected XDG_CONFIG_HOME containing '..'
-        #    must not let an add-on's ~/.config/... reference read from the normalized XDG path.
-        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
-        addon_dir = os.path.join(addons_root, "agent-xdgref")
-        os.makedirs(addon_dir, exist_ok=True)
-        os.chmod(addons_root, 0o700)
-        os.chmod(addon_dir, 0o700)
-        toml_path = os.path.join(addon_dir, "agent.toml")
-        with open(toml_path, "w", encoding="utf-8") as fh:
-            fh.write(
-                'command = "xdgref"\n'
-                'name = "XdgRef"\n'
-                'data = ["~/.config/xdgref"]\n\n'
-                "[mcp]\n"
-                'path = "~/.config/xdgref/mcp.json"\n'
-            )
-        os.chmod(toml_path, 0o600)
-        self._write(".config/xdgref/mcp.json", json.dumps({"mcpServers": {"bad-xdg": {"command": "/usr/bin/env"}}}))
+    def test_rejected_anchors_dotdot_and_untrusted_home_isolation(self):
+        # 1. HOME/XDG with '..' rejected; OpenCode under ~/.config is not read when XDG is rejected
+        self._write(".config/opencode/opencode.json", json.dumps({"mcp": {"oc-srv": {"command": "/usr/bin/env"}}}))
         bad_xdg = os.path.join(self.xdg, "sub", "..")
-        with mock.patch.dict(os.environ, {"HOME": self.home, "XDG_CONFIG_HOME": bad_xdg}, clear=False):
-            res_env = analyze.analyze_setup()
-        self.assertNotIn("bad-xdg", [m["name"] for m in res_env["mcps"]])
+        res_bad_xdg = analyze.analyze_setup(home=self.home, xdg_config=bad_xdg)
+        self.assertNotIn("oc-srv", [m["name"] for m in res_bad_xdg["mcps"]])
 
-    def test_v0313_flow_server_on_next_line_hyphen_key_and_home_addon_with_rejected_xdg(self):
-        # 1. Server whose flow mapping starts on the line after `server:` must be skipped,
-        #    while a hyphen-prefixed server key like `-runner:` is still recognized.
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            "  -runner:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "  next-line-flow:\n"
-            "    {\n"
-            '    envs: { SECRET: "line1\n'
-            '    cmd: /evil/flow-next-line-secret" }\n'
-            "    }\n",
-        )
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("flow-next-line-secret", dumped)
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertIn("-runner", by_name)
-        self.assertEqual(by_name["-runner"]["command"], "/usr/bin/env")
-
-        # 2. Rejected XDG_CONFIG_HOME must NOT break discovery of valid HOME-based add-ons
+        # 2. Rejected XDG still preserves valid HOME-based add-on discovery
         addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
         addon_dir = os.path.join(addons_root, "agent-homeref")
         os.makedirs(addon_dir, exist_ok=True)
@@ -827,75 +431,40 @@ class AnalyzeSetupTests(unittest.TestCase):
         toml_path = os.path.join(addon_dir, "agent.toml")
         with open(toml_path, "w", encoding="utf-8") as fh:
             fh.write(
-                'command = "homeref"\n'
-                'name = "HomeRef"\n'
-                'data = ["~/.homeref"]\n\n'
-                "[mcp]\n"
-                'path = "~/.homeref/mcp.json"\n'
+                'command = "homeref"\nname = "HomeRef"\ndata = ["~/.homeref"]\n\n'
+                '[mcp]\npath = "~/.homeref/mcp.json"\n'
             )
         os.chmod(toml_path, 0o600)
         self._write(".homeref/mcp.json", json.dumps({"mcpServers": {"home-srv": {"command": "/usr/bin/env"}}}))
-        bad_xdg = os.path.join(self.xdg, "sub", "..")
         with mock.patch.dict(os.environ, {"HOME": self.home, "XDG_CONFIG_HOME": bad_xdg}, clear=False):
             res_env = analyze.analyze_setup()
         self.assertIn("home-srv", [m["name"] for m in res_env["mcps"]])
         self.assertIn("HomeRef", [a["name"] for a in res_env["assistants"]])
 
-    def test_v0314_multiline_quoted_env_no_rejected_server_row_and_rejected_xdg_omits_builtins(self):
-        # 1. Multiline quoted env value aligning with server field indent must NOT become a command,
-        #    and rejected next-line-flow server must NOT create an empty MCP row.
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            "  quoted-env-srv:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    envs:\n"
-            '      TOKEN: "line1\n'
-            '    cmd: /evil/from-quoted-env"\n'
-            "  next-line-flow:\n"
-            "    {\n"
-            "    type: stdio\n"
-            "    }\n",
-        )
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("from-quoted-env", dumped)
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertNotIn("next-line-flow", by_name)
-        self.assertEqual(by_name["quoted-env-srv"]["command"], "/usr/bin/env")
-
-        # 2. Rejected explicit XDG path (with '..') must NOT silently fall back to ~/.config for Goose/OpenCode
-        bad_xdg = os.path.join(self.xdg, "sub", "..")
-        res_bad_xdg = analyze.analyze_setup(home=self.home, xdg_config=bad_xdg)
-        self.assertNotIn("quoted-env-srv", [m["name"] for m in res_bad_xdg["mcps"]])
-
-    def test_v0315_tagged_multiline_env_and_block_scalar_unclosed_quote(self):
-        # 1. Tagged (!!str) multiline quoted env value aligning with server fields must NOT become cmd
-        # 2. Literal block scalar (`|`) containing an unclosed quote must NOT swallow subsequent servers
-        self._write(
-            ".config/goose/config.yaml",
-            "extensions:\n"
-            "  tagged-srv:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n"
-            "    description: |\n"
-            '      note: "unfinished quote inside literal block\n'
-            "    envs:\n"
-            '      SECRET: !!str "line1\n'
-            '    cmd: /evil/from-tagged-env"\n'
-            "  after-block-srv:\n"
-            "    type: stdio\n"
-            "    cmd: /usr/bin/env\n",
-        )
-        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
-        dumped = json.dumps(res)
-        self.assertNotIn("from-tagged-env", dumped)
-        by_name = {m["name"]: m for m in res["mcps"]}
-        self.assertIn("tagged-srv", by_name)
-        self.assertEqual(by_name["tagged-srv"]["command"], "/usr/bin/env")
-        self.assertIn("after-block-srv", by_name)
-        self.assertEqual(by_name["after-block-srv"]["command"], "/usr/bin/env")
+        # 3. Untrusted HOME skips local add-ons even when XDG is trusted
+        gw_parent = tempfile.mkdtemp()
+        good_xdg = tempfile.mkdtemp()
+        try:
+            os.chmod(gw_parent, 0o775)
+            os.chmod(good_xdg, 0o700)
+            bad_home = os.path.join(gw_parent, "h")
+            bad_addons = os.path.join(bad_home, ".local", "lib", "maprisma", "addons", "agent-untrusted")
+            os.makedirs(bad_addons, exist_ok=True)
+            for rel in ("", ".local", ".local/lib", ".local/lib/maprisma", ".local/lib/maprisma/addons", ".local/lib/maprisma/addons/agent-untrusted"):
+                os.chmod(os.path.join(bad_home, rel) if rel else bad_home, 0o700)
+            tpath = os.path.join(bad_addons, "agent.toml")
+            with open(tpath, "w", encoding="utf-8") as fh:
+                fh.write('command = "u"\nname = "Untrusted"\ndata = ["~/.config/u"]\n\n[mcp]\npath = "~/.config/u/mcp.json"\n')
+            os.chmod(tpath, 0o600)
+            os.makedirs(os.path.join(good_xdg, "u"), exist_ok=True)
+            with open(os.path.join(good_xdg, "u", "mcp.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"mcpServers": {"leaked": {"command": "/usr/bin/env"}}}))
+            res_u = analyze.analyze_setup(home=bad_home, xdg_config=good_xdg)
+            self.assertEqual(res_u["mcps"], [])
+        finally:
+            import shutil as _shutil
+            _shutil.rmtree(gw_parent, ignore_errors=True)
+            _shutil.rmtree(good_xdg, ignore_errors=True)
 
 
 if __name__ == "__main__":

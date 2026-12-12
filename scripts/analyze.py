@@ -52,7 +52,6 @@ MCP_EST_TOKENS_PER_SERVER = 1500
 
 _FM_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
-_YAML_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -871,266 +870,6 @@ def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict 
     }
 
 
-def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, dict]:
-    """Minimal safe parser for YAML MCP sections (e.g. Goose extensions in config.yaml)."""
-    servers: dict[str, dict] = {}
-    in_section = False
-    section_indent = -1
-    current_server: str | None = None
-    server_indent = -1
-    field_indent = -1
-    in_envs = False
-    skip_envs = False
-    envs_indent = -1
-    env_key_indent = -1
-
-    def unquote(s: str) -> str | None:
-        t = s.strip()
-        if not t:
-            return ""
-        if t[0] == '"':
-            if len(t) < 2 or not t.endswith('"'):
-                return None
-            inner = t[1:-1]
-            # Reject undecoded YAML backslash escapes (e.g. \x3F) so credentials/queries cannot slip through.
-            if "\\" in inner:
-                return None
-            return inner
-        if t[0] == "'":
-            if len(t) < 2 or not t.endswith("'"):
-                return None
-            return t[1:-1].replace("''", "'")
-        return t
-
-    def scan_yaml_line(line: str, open_quote: str | None) -> tuple[str, str | None]:
-        """Strip inline comments outside quotes and track unclosed multiline quotes across lines."""
-        in_single = open_quote == "'"
-        in_double = open_quote == '"'
-        escaped = False
-        at_scalar_start = open_quote is None
-        in_node_prop = False
-        for i, ch in enumerate(line):
-            if escaped:
-                escaped = False
-                continue
-            if in_double:
-                if ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_double = False
-                continue
-            if in_single:
-                if ch == "'":
-                    if i + 1 < len(line) and line[i + 1] == "'":
-                        escaped = True
-                    else:
-                        in_single = False
-                continue
-            if in_node_prop:
-                if ch in (" ", "\t"):
-                    in_node_prop = False
-                    at_scalar_start = True
-                continue
-            if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
-                return line[:i], None
-            if at_scalar_start and ch in ("&", "!"):
-                in_node_prop = True
-                at_scalar_start = False
-            elif at_scalar_start and ch == '"':
-                in_double = True
-                at_scalar_start = False
-            elif at_scalar_start and ch == "'":
-                in_single = True
-                at_scalar_start = False
-            elif ch == ":" and (i + 1 == len(line) or line[i + 1] in (" ", "\t")):
-                at_scalar_start = True
-            elif ch not in (" ", "\t"):
-                at_scalar_start = False
-        still_open = "'" if in_single else ('"' if in_double else None)
-        return line, still_open
-
-    def find_yaml_colon(s: str) -> int:
-        """Find the first YAML mapping separator ':' outside quotes (followed by space/tab or EOL)."""
-        in_single = False
-        in_double = False
-        escaped = False
-        for i, ch in enumerate(s):
-            if escaped:
-                escaped = False
-                continue
-            if in_double:
-                if ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_double = False
-                continue
-            if in_single:
-                if ch == "'":
-                    if i + 1 < len(s) and s[i + 1] == "'":
-                        escaped = True
-                    else:
-                        in_single = False
-                continue
-            if i == 0 and ch == '"':
-                in_double = True
-            elif i == 0 and ch == "'":
-                in_single = True
-            elif ch == ":" and (i + 1 == len(s) or s[i + 1] in (" ", "\t")):
-                return i
-        return -1
-
-    _block_scalar_re = re.compile(r"^(?:(?:&\S+|!\S+)\s+)*[|>][0-9]*[+-]?$")
-    open_quote: str | None = None
-    block_scalar_indent: int | None = None
-    for raw_line in _YAML_LINE_SPLIT_RE.split(raw):
-        raw_indent = len(raw_line) - len(raw_line.lstrip(" "))
-        if block_scalar_indent is not None:
-            if not raw_line.strip(" \t"):
-                continue
-            if raw_indent > block_scalar_indent:
-                # Skip literal/folded block-scalar body lines BEFORE quote scanning.
-                continue
-            block_scalar_indent = None
-        was_quoted = open_quote is not None
-        cleaned_line, open_quote = scan_yaml_line(raw_line, open_quote)
-        if was_quoted:
-            # Skip continuation lines of a multiline quoted scalar completely.
-            continue
-        trimmed = cleaned_line.strip(" \t")
-        if not trimmed:
-            continue
-        # YAML 1.2 indentation counts ASCII spaces only (never NBSP or other Unicode whitespace).
-        indent = len(cleaned_line) - len(cleaned_line.lstrip(" "))
-        # Detect block scalar header (`|` or `>`) anywhere in the document so its body is skipped.
-        _hdr_colon = find_yaml_colon(trimmed)
-        if _hdr_colon > 0:
-            _hdr_val = trimmed[_hdr_colon + 1 :].strip(" \t")
-            if _block_scalar_re.match(_hdr_val):
-                block_scalar_indent = indent
-        if not in_section:
-            if indent == 0 and trimmed == f"{section_key}:":
-                in_section = True
-                section_indent = indent
-            continue
-        if indent <= section_indent:
-            break
-        if in_envs and indent <= envs_indent:
-            in_envs = False
-            skip_envs = False
-            env_key_indent = -1
-        if server_indent < 0 or indent <= server_indent:
-            colon = find_yaml_colon(trimmed)
-            if server_indent < 0:
-                # Require an unambiguous block-mapping entry (`key: ...`) on the first line;
-                # skip multiline scalars, flow maps, sequences, anchors, tags, or aliases.
-                if (
-                    trimmed[0] in ("{", "[", "&", "!", "*")
-                    or trimmed == "-"
-                    or trimmed.startswith(("- ", "-\t"))
-                    or colon <= 0
-                ):
-                    break
-                server_indent = indent
-            if colon > 0 and colon == len(trimmed) - 1:
-                candidate = unquote(trimmed[:colon])
-                field_indent = -1
-                in_envs = False
-                skip_envs = False
-                env_key_indent = -1
-                current_server = candidate or None
-            else:
-                current_server = None
-                field_indent = -1
-                in_envs = False
-                skip_envs = False
-                env_key_indent = -1
-            continue
-        if current_server is None:
-            continue
-        if field_indent < 0:
-            colon = find_yaml_colon(trimmed)
-            if (
-                trimmed[0] in ("{", "[", "&", "!", "*")
-                or trimmed == "-"
-                or trimmed.startswith(("- ", "-\t"))
-                or colon <= 0
-            ):
-                # Flow-style, scalar, anchored, tagged, or sequence server value: skip entire server node.
-                current_server = None
-                continue
-            field_indent = indent
-            target = servers.setdefault(current_server, {})
-        elif in_envs:
-            target = servers.setdefault(current_server, {})
-            if skip_envs:
-                continue
-            if env_key_indent < 0:
-                # Allowlist unambiguous block-map env entries only; skip anchors, tags, flow maps, lists, scalars.
-                colon = find_yaml_colon(trimmed)
-                first_key = unquote(trimmed[:colon]) if colon > 0 else None
-                if not first_key or not _ENV_KEY_RE.match(first_key):
-                    skip_envs = True
-                    continue
-                env_key_indent = indent
-                env_set = target.setdefault("env", set())
-                if len(env_set) < MAX_ENV_KEYS:
-                    env_set.add(first_key)
-                continue
-            elif indent > env_key_indent:
-                # Skip multiline scalar continuation or nested structures inside an env value.
-                continue
-            elif indent < env_key_indent:
-                in_envs = False
-                skip_envs = False
-                env_key_indent = -1
-                continue
-            if trimmed.startswith("-"):
-                continue
-            colon = find_yaml_colon(trimmed)
-            if colon > 0:
-                k = unquote(trimmed[:colon])
-                if k and _ENV_KEY_RE.match(k):
-                    env_set = target.setdefault("env", set())
-                    if len(env_set) < MAX_ENV_KEYS:
-                        env_set.add(k)
-            continue
-        elif indent != field_indent:
-            # Skip nested mappings, lists, or multiline scalar bodies under another field.
-            continue
-        else:
-            target = servers.setdefault(current_server, {})
-            if trimmed == "-" or trimmed.startswith(("- ", "-\t")):
-                continue
-            colon = find_yaml_colon(trimmed)
-            if colon <= 0:
-                continue
-        key = unquote(trimmed[:colon])
-        val = trimmed[colon + 1:].strip()
-        if key in ("envs", "env"):
-            if not val:
-                in_envs = True
-                skip_envs = False
-                envs_indent = indent
-                env_key_indent = -1
-        elif key in ("cmd", "command"):
-            if val not in ("|", ">", "|-", ">-") and not val.startswith("[") and not val.startswith("{"):
-                cleaned = unquote(val)
-                if cleaned:
-                    target["command"] = cleaned
-        elif key in ("uri", "url", "serverUrl", "httpUrl"):
-            if val not in ("|", ">", "|-", ">-"):
-                cleaned = unquote(val)
-                if cleaned:
-                    target["url"] = cleaned
-        elif key == "enabled" and val.lower() == "false":
-            target["enabled"] = False
-        elif key == "disabled" and val.lower() == "true":
-            target["disabled"] = True
-        elif key == "type" and val.lower() == "builtin":
-            target["enabled"] = False
-    return servers
-
-
 def _lookup_nested_key(data: dict, dotted_key: str):
     cur = data
     for seg in dotted_key.split("."):
@@ -1168,18 +907,13 @@ def _scan_mcps(
     toml_sources = []
     if home:
         toml_sources.append(("Codex", os.path.join(home, ".codex", "config.toml"), "mcp_servers"))
-    yaml_sources = []
-    if xdg:
-        yaml_sources.append(("Goose", os.path.join(xdg, "goose", "config.yaml"), "extensions"))
     for a in discovered_agents:
         if not a.get("is_addon") or not a.get("config_path"):
             continue
         style = a.get("config_style") or "plain"
         if style == "toml":
             toml_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcp_servers"))
-        elif style == "yaml":
-            yaml_sources.append((a["label"], a["config_path"], a.get("config_key") or "extensions"))
-        else:
+        elif style != "yaml":
             json_sources.append((a["label"], a["config_path"], a.get("config_key") or "mcpServers", MAX_CONFIG_BYTES))
     merged: dict[tuple[str, str, str, str], dict] = {}
 
@@ -1235,14 +969,6 @@ def _scan_mcps(
             if isinstance(servers, dict):
                 for name, cfg in servers.items():
                     record(_parse_mcp_entry(name, cfg, agent_label, home))
-
-    # YAML sources (Goose + any YAML add-on agents)
-    for agent_label, path, section_key in yaml_sources:
-        yaml_raw = _read_safe_text(path, MAX_CONFIG_BYTES, allowed_roots=allowed_roots)
-        if yaml_raw is not None:
-            servers = _parse_yaml_mcps(yaml_raw, section_key=section_key)
-            for name, cfg in servers.items():
-                record(_parse_mcp_entry(name, cfg, agent_label, home))
 
     mcps = list(merged.values())
     mcps.sort(key=lambda m: (m["command_found"] is not False, -len(m["agents"]), m["name"].lower()))
