@@ -741,8 +741,8 @@ def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict 
         return None
     url = cfg.get("url") or cfg.get("serverUrl") or cfg.get("httpUrl")
     cmd_raw = cfg.get("command")
-    if isinstance(cmd_raw, list) and cmd_raw:
-        cmd_str = str(cmd_raw[0])
+    if isinstance(cmd_raw, list) and cmd_raw and isinstance(cmd_raw[0], str):
+        cmd_str = cmd_raw[0].strip()
     elif isinstance(cmd_raw, str):
         cmd_str = cmd_raw.strip()
     else:
@@ -851,7 +851,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             elif at_scalar_start and ch == "'":
                 in_single = True
                 at_scalar_start = False
-            elif ch == ":":
+            elif ch == ":" and (i + 1 == len(line) or line[i + 1] in (" ", "\t")):
                 at_scalar_start = True
             elif ch not in (" ", "\t"):
                 at_scalar_start = False
@@ -1168,10 +1168,10 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
     raw_xdg = os.path.abspath(xdg_config) if xdg_config else _xdg_config(raw_home)
 
     # Validate anchor directories through the trusted hop-by-hop walker so untrusted
-    # XDG/HOME symlinks can never grant the in-home ownership exception.
-    trusted_anchors = tuple(
-        a for a in (_resolve_trusted_anchor(raw_home), _resolve_trusted_anchor(raw_xdg)) if a
-    )
+    # XDG/HOME symlinks can never grant the in-home ownership exception or local add-on discovery.
+    trusted_home = _resolve_trusted_anchor(raw_home)
+    trusted_xdg = _resolve_trusted_anchor(raw_xdg)
+    trusted_anchors = tuple(a for a in (trusted_home, trusted_xdg) if a)
     if not trusted_anchors:
         return {
             "rules": [],
@@ -1194,6 +1194,7 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
         raw_agents = connect_module.list_analyzable_agents(
             home=home,
             xdg_config=xdg_config,
+            allow_local_addons=trusted_home is not None,
         )
     except Exception:
         raw_agents = []

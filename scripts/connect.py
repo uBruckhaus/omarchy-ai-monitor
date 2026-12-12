@@ -342,12 +342,14 @@ def _parse_addon_spec(agent_id: str, text: str, ctx):
     }
 
 
-def _discover_dynamic_specs(ctx) -> list:
+def _discover_dynamic_specs(ctx, *, allow_local: bool = True) -> list:
     seen = {a["id"] for a in _AGENTS}
     found = []
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     allowed_uids = (_euid(), 0)
-    roots = [(ctx.home, (".local", "lib", "maprisma", "addons"))]
+    roots = []
+    if allow_local:
+        roots.append((ctx.home, (".local", "lib", "maprisma", "addons")))
     if not ctx.explicit_home:
         roots.append(("/", ("usr", "share", "maprisma", "addons")))
     for base_dir, rel_parts in roots:
@@ -1347,11 +1349,11 @@ def detect(*, home=None) -> list:
     return out
 
 
-def list_analyzable_agents(*, home=None, xdg_config=None) -> list:
+def list_analyzable_agents(*, home=None, xdg_config=None, allow_local_addons: bool = True) -> list:
     """Built-in and dynamic add-on agents with install status and config/rule/data paths (read-only)."""
     ctx = _Ctx(home, xdg_config=xdg_config)
     builtin_ids = {spec["id"] for spec in _AGENTS}
-    specs = list(_AGENTS) + list(_discover_dynamic_specs(ctx))
+    specs = list(_AGENTS) + list(_discover_dynamic_specs(ctx, allow_local=allow_local_addons))
     out = []
     for spec in specs:
         out.append({

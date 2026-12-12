@@ -512,6 +512,68 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertEqual(skills_by_name["clean-skill"]["extras"], [])
         self.assertNotIn("escaped", skills_by_name)
 
+    def test_v036_huge_int_command_colon_apostrophe_yaml_and_untrusted_home_skips_local_addons(self):
+        # 1. TOML command array starting with huge hex integer must not crash scan
+        huge_hex = "0x" + ("f" * 5000)
+        self._write(
+            ".codex/config.toml",
+            '[mcp_servers.bad-cmd]\n'
+            f'command = [{huge_hex}]\n'
+            '[mcp_servers.good-cmd]\n'
+            'command = "/usr/bin/env"\n',
+        )
+        # 2. Colon + apostrophe inside plain YAML path must still strip trailing comment
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            "  colon-apos:\n"
+            "    type: stdio\n"
+            "    cmd: /opt/tool:'variant # private note\n",
+        )
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        self.assertNotIn("private note", json.dumps(res))
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertIn("good-cmd", by_name)
+        self.assertEqual(by_name["bad-cmd"]["command"], "")
+        self.assertEqual(by_name["colon-apos"]["command"], "/opt/tool:'variant")
+
+        # 3. Untrusted HOME (inside group-writable parent) with trusted XDG must skip local add-ons
+        gw_parent = tempfile.mkdtemp()
+        good_xdg = tempfile.mkdtemp()
+        try:
+            os.chmod(gw_parent, 0o775)
+            os.chmod(good_xdg, 0o700)
+            bad_home = os.path.join(gw_parent, "h")
+            addons_root = os.path.join(bad_home, ".local", "lib", "maprisma", "addons")
+            addon_dir = os.path.join(addons_root, "agent-untrusted")
+            os.makedirs(addon_dir, exist_ok=True)
+            os.chmod(bad_home, 0o700)
+            os.chmod(os.path.join(bad_home, ".local"), 0o700)
+            os.chmod(os.path.join(bad_home, ".local", "lib"), 0o700)
+            os.chmod(os.path.join(bad_home, ".local", "lib", "maprisma"), 0o700)
+            os.chmod(addons_root, 0o700)
+            os.chmod(addon_dir, 0o700)
+            toml_path = os.path.join(addon_dir, "agent.toml")
+            with open(toml_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    'command = "untrusted"\n'
+                    'name = "Untrusted Addon"\n'
+                    'data = ["~/.config/untrusted"]\n\n'
+                    "[mcp]\n"
+                    'path = "~/.config/untrusted/mcp.json"\n'
+                )
+            os.chmod(toml_path, 0o600)
+            os.makedirs(os.path.join(good_xdg, "untrusted"), exist_ok=True)
+            with open(os.path.join(good_xdg, "untrusted", "mcp.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"mcpServers": {"leaked": {"command": "/usr/bin/env"}}}))
+            res_untrusted = analyze.analyze_setup(home=bad_home, xdg_config=good_xdg)
+            self.assertEqual(res_untrusted["mcps"], [])
+            self.assertNotIn("Untrusted Addon", [a["name"] for a in res_untrusted["assistants"]])
+        finally:
+            import shutil as _shutil
+            _shutil.rmtree(gw_parent, ignore_errors=True)
+            _shutil.rmtree(good_xdg, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
