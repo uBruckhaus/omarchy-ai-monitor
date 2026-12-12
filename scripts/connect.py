@@ -412,6 +412,12 @@ def _discover_dynamic_specs(
                 agent_id = name[len("agent-"):]
                 if not store.is_valid_agent_id(agent_id) or agent_id in seen:
                     continue
+                if base_dir == "/" and allow_local:
+                    local_override = _load_dynamic_spec_by_id(agent_id, ctx, allow_system=False)
+                    if local_override is not None:
+                        seen.add(agent_id)
+                        found.append(local_override)
+                        continue
                 try:
                     entry_fd = os.open(name, dir_flags, dir_fd=root_fd)
                 except OSError:
@@ -441,7 +447,7 @@ def _discover_dynamic_specs(
     return found
 
 
-def _load_dynamic_spec_by_id(agent_id: str, ctx):
+def _load_dynamic_spec_by_id(agent_id: str, ctx, *, allow_system: bool = True):
     if not store.is_valid_agent_id(agent_id):
         return None
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -449,7 +455,7 @@ def _load_dynamic_spec_by_id(agent_id: str, ctx):
     roots = []
     if ctx.home:
         roots.append((ctx.home, (".local", "lib", "maprisma", "addons")))
-    if not ctx.explicit_home:
+    if allow_system and not ctx.explicit_home:
         roots.append(("/", ("usr", "share", "maprisma", "addons")))
     dirname = "agent-" + agent_id
     for base_dir, rel_parts in roots:

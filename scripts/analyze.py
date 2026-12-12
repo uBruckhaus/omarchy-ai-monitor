@@ -817,10 +817,15 @@ def _remote_host(url: str) -> str:
 def _command_exists(cmd: str) -> bool | None:
     if not cmd:
         return None
-    if os.path.isabs(cmd) or os.sep in cmd:
-        expanded = os.path.expanduser(cmd)
-        return os.path.isfile(expanded) and os.access(expanded, os.X_OK)
-    return shutil.which(cmd) is not None
+    if "\x00" in cmd:
+        return False
+    try:
+        if os.path.isabs(cmd) or os.sep in cmd:
+            expanded = os.path.expanduser(cmd)
+            return os.path.isfile(expanded) and os.access(expanded, os.X_OK)
+        return shutil.which(cmd) is not None
+    except (OSError, ValueError):
+        return False
 
 
 def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict | None:

@@ -546,6 +546,20 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertEqual(store_mod.redact_secrets(hostile_jwt), hostile_jwt)
         wrapped_jwt = "_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c_"
         self.assertEqual(store_mod.redact_secrets(wrapped_jwt), "_[REDACTED]")
+        # 4. NUL byte inside ~user/path MCP command must not crash scan; sibling entry still appears
+        self._write(
+            ".claude.json",
+            json.dumps({
+                "mcpServers": {
+                    "nul-cmd": {"command": "~root\x00/bin/x"},
+                    "ok-cmd": {"command": "/usr/bin/env"},
+                }
+            }),
+        )
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertIn("ok-cmd", by_name)
+        self.assertFalse(by_name["nul-cmd"]["command_found"])
 
 
 if __name__ == "__main__":
