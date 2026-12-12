@@ -603,6 +603,81 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertEqual(len(res["rules"]), 1)
         self.assertTrue(res["rules"][0]["headings"][0].startswith("Title"))
 
+    def test_v038_anchored_flow_envs_quoted_keys_relative_skill_link_unterminated_fm_and_cap(self):
+        # 1. Anchored flow map in envs must be skipped; quoted first env key and quoted server with ': ' work
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            '  "my: server":\n'
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    envs:\n"
+            '      "API_KEY": secret1\n'
+            "  anchored-flow:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    envs:\n"
+            "      &anchor {\n"
+            '      K: "line1\n'
+            '      leaked_anchor: secret2"\n'
+            "      }\n",
+        )
+        # 2. Relative symlink from ~/.claude/skills/foo -> ../../.agents/skills/foo keeps both attributions
+        self._write(
+            ".agents/skills/rel-shared/SKILL.md",
+            "---\nname: rel-shared\ndescription: Shared via relative link\n---\n# Body\n",
+        )
+        os.makedirs(os.path.join(self.home, ".claude", "skills"), exist_ok=True)
+        os.symlink(
+            "../../.agents/skills/rel-shared",
+            os.path.join(self.home, ".claude", "skills", "rel-shared"),
+        )
+        # 3. Unterminated frontmatter near 256 KiB parses in linear time
+        self._write(
+            ".agents/skills/unterminated/SKILL.md",
+            "---\n" + ("\n" * 60000) + "# Heading After\n",
+        )
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("leaked_anchor", dumped)
+        self.assertNotIn("secret2", dumped)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertIn("my: server", by_name)
+        self.assertEqual(by_name["my: server"]["env_keys"], ["API_KEY"])
+        self.assertEqual(by_name["anchored-flow"]["env_keys"], [])
+
+        skills_by_name = {s["name"]: s for s in res["skills"]}
+        self.assertIn("rel-shared", skills_by_name)
+        self.assertEqual(set(skills_by_name["rel-shared"]["agents"]), {"Shared", "Claude Code"})
+        self.assertIn("unterminated", skills_by_name)
+
+        # 4. enforce_result_cap preserves partial analysis with truncated=True when oversized
+        import scripts.monitor as monitor_mod
+        big = {
+            "v": 1,
+            "type": "result",
+            "id": 1,
+            "cmd": "analyze",
+            "ok": True,
+            "analysis": {
+                "rules": [],
+                "skills": [
+                    {"id": f"s{i}", "name": f"skill-{i}", "headings": ["H" * 80] * 10}
+                    for i in range(60)
+                ],
+                "mcps": [],
+                "assistants": [],
+                "tips": [],
+                "totals": {"rules": 0, "skills": 60, "mcps": 0},
+            },
+        }
+        capped = monitor_mod.enforce_result_cap(big, max_bytes=4096)
+        self.assertTrue(capped["ok"])
+        self.assertTrue(capped["truncated"])
+        self.assertIsInstance(capped.get("analysis"), dict)
+        self.assertTrue(capped["analysis"]["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

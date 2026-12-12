@@ -793,6 +793,30 @@ def enforce_result_cap(result: dict, max_bytes: int = MAX_RESULT_BYTES) -> dict:
         if len(_encode_line(res)) <= max_bytes:
             return res
 
+    # Analyze result: trim headings first, then drop lowest-weight items while keeping partial analysis.
+    if isinstance(res.get("analysis"), dict):
+        an = dict(res["analysis"])
+        an["rules"] = [dict(r) for r in (an.get("rules") or []) if isinstance(r, dict)]
+        an["skills"] = [dict(s) for s in (an.get("skills") or []) if isinstance(s, dict)]
+        an["mcps"] = [dict(m) for m in (an.get("mcps") or []) if isinstance(m, dict)]
+        an["assistants"] = list(an.get("assistants") or [])
+        an["tips"] = list(an.get("tips") or [])
+        an["truncated"] = True
+        res["analysis"] = an
+        for s in an["skills"]:
+            if s.get("headings"):
+                s["headings"] = []
+        for r in an["rules"]:
+            if r.get("headings"):
+                r["headings"] = []
+        if len(_encode_line(res)) <= max_bytes:
+            return res
+        for key in ("skills", "mcps", "rules", "tips", "assistants"):
+            while an[key] and len(_encode_line(res)) > max_bytes:
+                an[key].pop()
+        if len(_encode_line(res)) <= max_bytes:
+            return res
+
     return {
         "v": PROTOCOL_VERSION,
         "type": "result",

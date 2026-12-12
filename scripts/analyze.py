@@ -50,7 +50,6 @@ MAX_TIPS = 12
 MAX_ENV_KEYS = 12
 MCP_EST_TOKENS_PER_SERVER = 1500
 
-_FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
 _FM_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
 _YAML_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
@@ -506,12 +505,19 @@ def _extract_headings(body: str) -> list[str]:
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """Minimal safe YAML-like frontmatter parser (no external yaml dependency)."""
-    m = _FRONTMATTER_RE.match(text)
-    if not m:
+    """Minimal linear-time YAML-like frontmatter parser (no regex backtracking or external deps)."""
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
         return {}, text
-    raw_fm = m.group(1)
-    body = text[m.end():]
+    end_idx = -1
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx < 0:
+        return {}, text
+    fm_lines = lines[1:end_idx]
+    body = "".join(lines[end_idx + 1 :])
     meta: dict[str, str] = {}
     current_key: str | None = None
     buf: list[str] = []
@@ -520,7 +526,8 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
         if current_key is not None:
             meta[current_key] = " ".join(x.strip() for x in buf if x.strip()).strip()
 
-    for line in raw_fm.splitlines():
+    for raw_line in fm_lines:
+        line = raw_line.rstrip("\r\n")
         if current_key is not None and (line.startswith("  ") or line.startswith("\t")):
             buf.append(line.strip())
             continue
@@ -659,13 +666,37 @@ def _scan_skills(
                 continue
             entries.sort()
             for entry in entries[: MAX_SKILLS * 2]:
-                opened_skill = _open_trusted_path(
-                    entry,
-                    expect_dir=True,
-                    allowed_roots=allowed_roots,
-                    start_fd=root_fd,
-                    start_canonical=canonical_root,
-                )
+                try:
+                    entry_lst = os.lstat(entry, dir_fd=root_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(entry_lst.st_mode):
+                    if entry_lst.st_uid not in (_euid(), 0):
+                        continue
+                    try:
+                        link_target = os.readlink(entry, dir_fd=root_fd)
+                    except OSError:
+                        continue
+                    if not link_target or "\x00" in link_target:
+                        continue
+                    resolved_target = (
+                        link_target
+                        if os.path.isabs(link_target)
+                        else os.path.normpath(os.path.join(canonical_root, link_target))
+                    )
+                    opened_skill = _open_trusted_path(
+                        resolved_target,
+                        expect_dir=True,
+                        allowed_roots=allowed_roots,
+                    )
+                else:
+                    opened_skill = _open_trusted_path(
+                        entry,
+                        expect_dir=True,
+                        allowed_roots=allowed_roots,
+                        start_fd=root_fd,
+                        start_canonical=canonical_root,
+                    )
                 if opened_skill is None:
                     continue
                 skill_fd, real_dir = opened_skill
@@ -959,11 +990,17 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             if skip_envs:
                 continue
             if env_key_indent < 0:
-                # Skip unsupported flow-style envs maps/lists (e.g. `{ ... }` on the next line).
-                if trimmed[0] in ("{", "[", "-", '"', "'"):
+                # Allowlist unambiguous block-map env entries only; skip anchors, tags, flow maps, lists, scalars.
+                colon = find_yaml_colon(trimmed)
+                first_key = unquote(trimmed[:colon]) if colon > 0 else None
+                if not first_key or not _ENV_KEY_RE.match(first_key):
                     skip_envs = True
                     continue
                 env_key_indent = indent
+                env_set = target.setdefault("env", set())
+                if len(env_set) < MAX_ENV_KEYS:
+                    env_set.add(first_key)
+                continue
             elif indent > env_key_indent:
                 # Skip multiline scalar continuation or nested structures inside an env value.
                 continue
