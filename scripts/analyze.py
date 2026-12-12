@@ -417,6 +417,21 @@ def _open_trusted_path(
                     return None
                 return file_fd, canonical
 
+        # If path ended in '..' and we expect a directory, validate the descriptor left on the stack.
+        if expect_dir and fd_stack and resolved_parts:
+            canonical = os.sep + os.sep.join(resolved_parts)
+            if not _is_disallowed_system_path(canonical):
+                top_fd = fd_stack[-1]
+                try:
+                    st = os.fstat(top_fd)
+                except OSError:
+                    close_stack()
+                    return None
+                within_home = _is_within_canonical(canonical, allowed_roots)
+                if _is_trusted_dir_stat(st, uid) and (within_home or (uid > 0 and st.st_uid == uid)):
+                    res_fd = fd_stack.pop()
+                    close_stack()
+                    return res_fd, canonical
         close_stack()
         return None
     except Exception:
@@ -507,11 +522,11 @@ def _extract_headings(body: str) -> list[str]:
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Minimal linear-time YAML-like frontmatter parser (no regex backtracking or external deps)."""
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].rstrip("\r\n") != "---":
+    if not lines or lines[0].rstrip(" \t\r\n") != "---":
         return {}, text
     end_idx = -1
     for i in range(1, len(lines)):
-        if lines[i].rstrip("\r\n") == "---":
+        if lines[i].rstrip(" \t\r\n") == "---":
             end_idx = i
             break
     if end_idx < 0:
@@ -964,8 +979,8 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             env_key_indent = -1
         if server_indent < 0 or indent <= server_indent:
             if server_indent < 0:
-                if trimmed[0] in ("{", "[", "-"):
-                    # Flow-style or sequence section value: skip the entire section safely.
+                # Reject flow-style, sequence, anchored, tagged, or alias section values immediately.
+                if trimmed[0] in ("{", "[", "-", "&", "!", "*"):
                     break
                 server_indent = indent
             colon = find_yaml_colon(trimmed)
@@ -1270,15 +1285,31 @@ def _build_tips(rules: list[dict], skills: list[dict], mcps: list[dict], assista
     return tips[:MAX_TIPS]
 
 
+def _has_dotdot_segment(path: str | None) -> bool:
+    return bool(path) and ".." in path.split(os.sep)
+
+
 def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> dict:
     """Inspect rules, skills, and MCP servers read-only and return a clean summary."""
-    raw_home = os.path.abspath(home or os.path.expanduser("~"))
-    raw_xdg = os.path.abspath(xdg_config) if xdg_config else _xdg_config(raw_home)
+    raw_home_in = home if home is not None else os.path.expanduser("~")
+    raw_xdg_in = xdg_config if xdg_config is not None else os.environ.get("XDG_CONFIG_HOME", "")
+
+    if _has_dotdot_segment(raw_home_in):
+        raw_home = ""
+    else:
+        raw_home = os.path.abspath(raw_home_in) if raw_home_in else ""
+
+    if raw_xdg_in and os.path.isabs(raw_xdg_in) and not _has_dotdot_segment(raw_xdg_in):
+        raw_xdg = os.path.abspath(raw_xdg_in)
+    elif raw_xdg_in and _has_dotdot_segment(raw_xdg_in):
+        raw_xdg = ""
+    else:
+        raw_xdg = os.path.join(raw_home, ".config") if raw_home else ""
 
     # Validate anchor directories through the trusted hop-by-hop walker so untrusted
     # XDG/HOME symlinks can never grant the in-home ownership exception or local add-on discovery.
-    trusted_home = _resolve_trusted_anchor(raw_home)
-    trusted_xdg = _resolve_trusted_anchor(raw_xdg)
+    trusted_home = _resolve_trusted_anchor(raw_home) if raw_home else None
+    trusted_xdg = _resolve_trusted_anchor(raw_xdg) if raw_xdg else None
     trusted_anchors = tuple(a for a in (trusted_home, trusted_xdg) if a)
     if not trusted_anchors:
         return {
@@ -1297,11 +1328,13 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
             },
         }
     allowed_roots = trusted_anchors
+    scan_home = trusted_home or ""
+    scan_xdg = trusted_xdg or (os.path.join(scan_home, ".config") if scan_home else "")
 
     try:
         raw_agents = connect_module.list_analyzable_agents(
-            home=home,
-            xdg_config=xdg_config,
+            home=trusted_home if home is not None else None,
+            xdg_config=trusted_xdg if xdg_config is not None else None,
             allow_local_addons=trusted_home is not None,
         )
     except Exception:
@@ -1314,14 +1347,14 @@ def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> 
         discovered_agents.append({**a, "label": clean_label})
 
     installed_labels = [a["label"] for a in discovered_agents if a.get("installed")]
-    if os.path.isdir(os.path.join(raw_home, ".cursor")):
+    if scan_home and os.path.isdir(os.path.join(scan_home, ".cursor")):
         installed_labels.append("Cursor")
-    if os.path.isdir(os.path.join(raw_home, ".codeium", "windsurf")):
+    if scan_home and os.path.isdir(os.path.join(scan_home, ".codeium", "windsurf")):
         installed_labels.append("Windsurf")
 
-    rules = _scan_rules(raw_home, raw_xdg, discovered_agents, allowed_roots=allowed_roots)
-    skills = _scan_skills(raw_home, raw_xdg, discovered_agents, allowed_roots=allowed_roots)
-    mcps = _scan_mcps(raw_home, raw_xdg, discovered_agents, allowed_roots=allowed_roots)
+    rules = _scan_rules(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
+    skills = _scan_skills(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
+    mcps = _scan_mcps(scan_home, scan_xdg, discovered_agents, allowed_roots=allowed_roots)
     assistants = _build_assistants_summary(
         rules,
         skills,

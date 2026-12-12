@@ -729,6 +729,36 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertIn("Second line after indented dashes.", skills_by_name["indented-dash"]["description"])
         self.assertEqual(set(skills_by_name["real-target"]["agents"]), {"Shared", "Claude Code"})
 
+    def test_v0310_anchored_section_dotdot_anchors_and_trailing_space_frontmatter(self):
+        # 1. Anchored/tagged flow-style extensions section must be skipped completely
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            '  &ext { a: { envs: { S: "line1\n'
+            "  spoofed-srv:\n"
+            '    cmd: /evil/from-anchor" } } }\n',
+        )
+        # 2. Frontmatter delimiter with trailing spaces/tabs is accepted
+        self._write(
+            ".agents/skills/trail-ws/SKILL.md",
+            "---   \nname: trail-ws\ndescription: Trailing space delimiter\n---\t \n# Body\n",
+        )
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("spoofed-srv", dumped)
+        self.assertNotIn("from-anchor", dumped)
+        skills_by_name = {s["name"]: s for s in res["skills"]}
+        self.assertEqual(skills_by_name["trail-ws"]["description"], "Trailing space delimiter")
+
+        # 3. HOME or XDG containing '..' is rejected before normalization
+        res_dotdot = analyze.analyze_setup(
+            home=os.path.join(self.home, "sub", ".."),
+            xdg_config=os.path.join(self.xdg, "sub", ".."),
+        )
+        self.assertEqual(res_dotdot["rules"], [])
+        self.assertEqual(res_dotdot["skills"], [])
+        self.assertEqual(res_dotdot["mcps"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

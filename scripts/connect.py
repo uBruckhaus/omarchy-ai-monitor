@@ -174,6 +174,8 @@ def _parse_home_or_xdg_ref(raw, ctx):
         base, rel = "home", trimmed[2:]
     else:
         return None
+    if ".." in rel.split("/") or "\\" in rel:
+        return None
     norm = os.path.normpath(rel)
     if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
         return None
