@@ -193,14 +193,32 @@ def _parse_home_or_xdg_ref(raw, ctx, *, allow_missing_root: bool = False):
     return (base, norm)
 
 
-def _open_trusted_dir_chain(base_dir: str, rel_parts: tuple[str, ...]) -> int | None:
-    """Walk base_dir/rel_parts with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, checking uid & mode at every step."""
+def _open_trusted_dir_chain(
+    base_dir: str,
+    rel_parts: tuple[str, ...],
+    *,
+    readable: bool = True,
+) -> int | None:
+    """Walk base_dir/rel_parts with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, checking uid & mode at every step."""
     if not os.path.isdir(os.path.join(base_dir, *rel_parts)):
         return None
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    trav_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    read_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    base_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | getattr(os, "O_CLOEXEC", 0)
+    ) if (rel_parts or not readable) else (
+        os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    )
     allowed_uids = (_euid(), 0)
     try:
-        cur_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        cur_fd = os.open(base_dir, base_flags)
     except OSError:
         return None
     try:
@@ -208,9 +226,11 @@ def _open_trusted_dir_chain(base_dir: str, rel_parts: tuple[str, ...]) -> int | 
         if not stat.S_ISDIR(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
             os.close(cur_fd)
             return None
-        for part in rel_parts:
+        last_idx = len(rel_parts) - 1
+        for idx, part in enumerate(rel_parts):
+            step_flags = read_flags if (readable and idx == last_idx) else trav_flags
             try:
-                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                next_fd = os.open(part, step_flags, dir_fd=cur_fd)
             except OSError:
                 os.close(cur_fd)
                 return None
@@ -380,7 +400,12 @@ def _discover_dynamic_specs(
 ) -> list:
     seen = {a["id"] for a in _AGENTS}
     found = []
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     allowed_uids = (_euid(), 0)
     roots = []
     if allow_local and ctx.home:
@@ -467,7 +492,12 @@ def _load_dynamic_spec_by_id(
 ):
     if not store.is_valid_agent_id(agent_id):
         return None
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     allowed_uids = (_euid(), 0)
     roots = []
     if ctx.home:
@@ -476,7 +506,7 @@ def _load_dynamic_spec_by_id(
         roots.append(("/", ("usr", "share", "maprisma", "addons")))
     dirname = "agent-" + agent_id
     for base_dir, rel_parts in roots:
-        root_fd = _open_trusted_dir_chain(base_dir, rel_parts)
+        root_fd = _open_trusted_dir_chain(base_dir, rel_parts, readable=False)
         if root_fd is None:
             continue
         try:

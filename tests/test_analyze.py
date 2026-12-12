@@ -607,7 +607,7 @@ class AnalyzeSetupTests(unittest.TestCase):
             os.makedirs(os.path.join(sub_home, ".claude"), exist_ok=True)
             with open(os.path.join(sub_home, ".claude", "CLAUDE.md"), "w", encoding="utf-8") as fh:
                 fh.write("# Under 0711 Ancestor\n")
-            os.chmod(exec_only, 0o711)
+            os.chmod(exec_only, 0o111)
             res_0711 = analyze.analyze_setup(home=sub_home, xdg_config=os.path.join(sub_home, ".config"))
             self.assertEqual([r["label"] for r in res_0711["rules"]], ["Claude Code"])
         finally:

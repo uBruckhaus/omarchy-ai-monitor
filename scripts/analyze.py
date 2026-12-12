@@ -592,6 +592,8 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
 
 
 def _display_path(path: str, home: str) -> str:
+    if not home:
+        return path
     if path == home:
         return "~"
     if path.startswith(home + os.sep):
