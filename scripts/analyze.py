@@ -1060,8 +1060,13 @@ def _build_assistants_summary(
         m_tok = sum(m["est_tokens"] for m in m_list)
         total = r_tok + s_tok + m_tok
         level = "heavy" if total >= 12000 else ("moderate" if total >= 4000 else "light")
+        pub_id = (
+            "addon:" + hashlib.sha256(aid.encode("utf-8", errors="replace")).hexdigest()[:16]
+            if aid.startswith("addon:")
+            else aid
+        )
         out.append({
-            "id": aid,
+            "id": pub_id,
             "name": name,
             "rules_tokens": r_tok,
             "skills_count": len(s_seen),

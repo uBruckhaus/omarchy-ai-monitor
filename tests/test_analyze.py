@@ -561,6 +561,45 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertIn("ok-cmd", by_name)
         self.assertFalse(by_name["nul-cmd"]["command_found"])
 
+    def test_v0326_dot_config_normalization_opaque_addon_id_and_cursor_collision(self):
+        addons_root = os.path.join(self.home, ".local", "lib", "maprisma", "addons")
+        # 1. Add-on with token-shaped ID + ~/./.config MCP path + HOME data dir
+        tok_id = "ghp_123456789012345678901234567890123456"
+        tok_dir = os.path.join(addons_root, "agent-" + tok_id)
+        os.makedirs(tok_dir, exist_ok=True)
+        os.chmod(addons_root, 0o700)
+        os.chmod(tok_dir, 0o700)
+        t1 = os.path.join(tok_dir, "agent.toml")
+        with open(t1, "w", encoding="utf-8") as fh:
+            fh.write(
+                f'command = "tok"\nname = "TokAddon"\ndata = ["~/.tokdata"]\n\n'
+                '[mcp]\npath = "~/./.config/tok/mcp.json"\n'
+            )
+        os.chmod(t1, 0o600)
+        self._write(".tokdata/AGENTS.md", "# Tok Home Rule\n")
+        self._write(".config/tok/mcp.json", json.dumps({"mcpServers": {"tok-xdg": {"command": "/usr/bin/env"}}}))
+
+        # 2. Built-in Cursor + separate agent-cursor add-on stay distinct
+        cur_dir = os.path.join(addons_root, "agent-cursor")
+        os.makedirs(cur_dir, exist_ok=True)
+        os.chmod(cur_dir, 0o700)
+        t2 = os.path.join(cur_dir, "agent.toml")
+        with open(t2, "w", encoding="utf-8") as fh:
+            fh.write('command = "cur"\nname = "Cursor Addon"\ndata = ["~/.cur-addon"]\n\n[mcp]\npath = "~/.cur-addon/mcp.json"\n')
+        os.chmod(t2, 0o600)
+        self._write(".cursor/mcp.json", json.dumps({"mcpServers": {"builtin-cur": {"command": "/usr/bin/env"}}}))
+        self._write(".cur-addon/mcp.json", json.dumps({"mcpServers": {"addon-cur": {"command": "/usr/bin/env"}}}))
+
+        bad_xdg = os.path.join(self.xdg, "sub", "..")
+        res = analyze.analyze_setup(home=self.home, xdg_config=bad_xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn(tok_id, dumped)
+        self.assertNotIn("tok-xdg", dumped)
+        self.assertIn("TokAddon", [r["label"] for r in res["rules"]])
+        names = [a["name"] for a in res["assistants"]]
+        self.assertIn("Cursor", names)
+        self.assertIn("Cursor Addon", names)
+
 
 if __name__ == "__main__":
     unittest.main()

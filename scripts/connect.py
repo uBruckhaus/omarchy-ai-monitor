@@ -168,17 +168,23 @@ def _parse_home_or_xdg_ref(raw, ctx, *, allow_missing_root: bool = False):
         return None
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in trimmed):
         return None
-    if trimmed.startswith("~/.config/"):
-        base, rel = "xdg", trimmed[len("~/.config/"):]
-    elif trimmed.startswith("~/"):
-        base, rel = "home", trimmed[2:]
-    else:
+    if not trimmed.startswith("~/"):
         return None
+    rel = trimmed[2:]
     if ".." in rel.split("/") or "\\" in rel:
         return None
     norm = os.path.normpath(rel)
     if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
         return None
+    if norm == ".config":
+        return None
+    if norm.startswith(".config/"):
+        base = "xdg"
+        norm = norm[len(".config/"):]
+        if not norm or norm == "." or norm.startswith(".."):
+            return None
+    else:
+        base = "home"
     resolved = ctx.path((base, norm))
     if not resolved:
         return (base, norm) if allow_missing_root else None
