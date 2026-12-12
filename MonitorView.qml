@@ -2646,6 +2646,24 @@ PanelKeyCatcher {
               title: root.t("helpNumbersTitle")
               lines: [root.t("helpNumbers1"), root.t("helpNumbers2"), root.t("helpNumbers3"), root.t("helpNumbers4")]
             }
+            HelpSection {
+              title: root.tx("Analyze: covered agents & what is scanned")
+              lines: [
+                root.tx("Analyze inspects your assistant setup read-only (never runs skill scripts or starts MCP servers; env values, HTTP headers, and URL credentials are excluded from the summary). Symlinks to user-owned files on data drives are followed when all parent folders are trusted; system paths and files writable by other accounts are skipped."),
+                root.tx("• Claude Code — Rules (~/.claude/CLAUDE.md), Skills (~/.agents/skills, ~/.claude/skills), MCPs (~/.claude.json, JSON)."),
+                root.tx("• Antigravity — Rules (~/.gemini/GEMINI.md), Skills (~/.agents/skills, ~/.gemini/config/skills, ~/.gemini/antigravity-cli/skills), MCPs (~/.gemini/config/mcp_config.json, JSON)."),
+                root.tx("• Gemini CLI — Rules (~/.gemini/GEMINI.md), Skills (~/.agents/skills, ~/.gemini/skills), MCPs (~/.gemini/settings.json, JSON)."),
+                root.tx("• Pi — Rules (~/.pi/agent/AGENTS.md), Skills (~/.agents/skills, ~/.pi/agent/skills), MCPs (~/.pi/agent/mcp.json, JSON)."),
+                root.tx("• Codex — Rules (~/.codex/AGENTS.md), Skills (~/.agents/skills, ~/.codex/skills), MCPs (~/.codex/config.toml, TOML)."),
+                root.tx("• OpenCode — Rules (~/.config/opencode/AGENTS.md), Skills (~/.agents/skills, ~/.config/opencode/skills), MCPs (~/.config/opencode/opencode.json, JSON)."),
+                root.tx("• Copilot CLI — Rules (~/.copilot/copilot-instructions.md), Skills (~/.agents/skills, ~/.copilot/skills), MCPs (~/.copilot/mcp-config.json, JSON)."),
+                root.tx("• LM Studio — Skills (~/.agents/skills), MCPs (~/.lmstudio/mcp.json, JSON). No global rule file."),
+                root.tx("• Cursor & Windsurf — Skills (~/.cursor/skills, ~/.codeium/windsurf/skills), MCPs (~/.cursor/mcp.json, ~/.codeium/windsurf/mcp_config.json, JSON). No global rule file."),
+                root.tx("• Goose — Rules (~/.config/goose/.goosehints), Skills (~/.agents/skills, ~/.config/goose/skills). MCPs in config.yaml are not scanned because this plugin uses Python's standard library only (no external YAML parser) for strict security."),
+                root.tx("• Maprisma add-on agents (agent-*/agent.toml) — Rules (<data>/AGENTS.md), Skills (<data>/skills), and JSON or TOML MCP configs (YAML add-on configs are skipped for the same stdlib-only reason)."),
+                root.tx("Not scanned and why: YAML MCP files (stdlib-only safety), symlinks into system directories or writable shared folders (security), disabled MCP entries, and files exceeding size caps (256 KiB rules/skills, 1 MiB configs, 8 MiB ~/.claude.json).")
+              ]
+            }
           }
           Column {
             width: root.wide ? Math.max(0, Math.floor((root.pageWidth - root.colGap * 2) / 2)) : root.pageWidth
@@ -2654,7 +2672,9 @@ PanelKeyCatcher {
               title: root.t("helpReadTitle")
               lines: [root.t("helpReadMap"), root.t("helpReadToday"),
                       root.tx("History: earlier days. Pick a time span, a group, a topic or an agent. The bar under each day shows when the work happened, one colour per agent. Copy as text copies the list shown here. Save (Markdown) and Export CSV both write the filtered view (range, group, topic and agent) to a file in ~/Documents/AI Monitor."),
-                      root.t("helpReadStats"), root.t("helpKeys"),
+                      root.t("helpReadStats"),
+                      root.tx("Analyze: read-only overview of your Rules, Skills, and MCP tools, estimated startup context per installed assistant, and health tips. Click any card to inspect its headings or details."),
+                      root.t("helpKeys"),
                       root.t("helpResize"), root.t("helpMove"), root.t("helpWindow")]
             }
             HelpSection {
