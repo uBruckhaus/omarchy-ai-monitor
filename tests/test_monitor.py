@@ -785,7 +785,10 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
             mon.close()
         self.assertTrue(res["ok"])
         self.assertFalse(emit)
-        self.assertEqual(res["settings"], {"retention_days": 365, "agents_read_history": False})
+        self.assertEqual(
+            res["settings"],
+            {"retention_days": 365, "agents_read_history": False, "ui_mode": "everyday"},
+        )
         self.assertNotIn("problem", res)
         self.assertFalse(os.path.exists(self._config()))  # reading never writes
 
@@ -807,7 +810,10 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
             res, emit, _q = mon.handle_command({"cmd": "settings", "id": "s2", "retention_days": 30})
             self.assertTrue(res["ok"], res)
             self.assertTrue(emit)
-            self.assertEqual(res["settings"], {"retention_days": 30, "agents_read_history": False})
+            self.assertEqual(
+                res["settings"],
+                {"retention_days": 30, "agents_read_history": False, "ui_mode": "everyday"},
+            )
             self.assertEqual(res["pruned"], 1)
             with open(self._config(), encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh), {"retention_days": 30, "future_key": "kept"})
@@ -904,7 +910,10 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
                 {"cmd": "settings", "id": "r1", "agents_read_history": True})
             self.assertTrue(res["ok"], res)
             self.assertTrue(emit)
-            self.assertEqual(res["settings"], {"retention_days": 90, "agents_read_history": True})
+            self.assertEqual(
+                res["settings"],
+                {"retention_days": 90, "agents_read_history": True, "ui_mode": "everyday"},
+            )
             self.assertEqual(res["pruned"], 0)
             with open(self._config(), encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh), {"retention_days": 90, "future_key": "kept",
@@ -918,6 +927,37 @@ class TestMonitorSettingsAndClear(MonitorTestBase):
                 {"cmd": "settings", "id": "r3", "agents_read_history": False})
             self.assertTrue(res["ok"], res)
             self.assertIs(res["settings"]["agents_read_history"], False)
+            # ui_mode switch
+            res, emit, _q = mon.handle_command(
+                {"cmd": "settings", "id": "m1", "ui_mode": "developer"})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(emit)
+            self.assertEqual(res["settings"]["ui_mode"], "developer")
+            self.assertEqual(mon.build_snapshot()["ui_mode"], "developer")
+            bad_m, emit_bad, _q = mon.handle_command(
+                {"cmd": "settings", "id": "m2", "ui_mode": "hacker"})
+            self.assertFalse(bad_m["ok"])
+            self.assertFalse(emit_bad)
+            # quick_log + history search query
+            ql, emit_ql, _q = mon.handle_command({
+                "cmd": "quick_log",
+                "id": "q1",
+                "title": "Plan summer holiday",
+                "summary": "Compared train routes to Italy.",
+                "topic": "Travel",
+                "agent": "ChatGPT Web",
+                "duration_minutes": 10,
+            })
+            self.assertTrue(ql["ok"], ql)
+            self.assertTrue(emit_ql)
+            self.assertEqual(ql["work"]["title"], "Plan summer holiday")
+            self.assertEqual(ql["work"]["agent"], "ChatGPT Web")
+            hist, _eh, _q = mon.handle_command({"cmd": "history", "id": "h1", "days": 7, "query": "Italy"})
+            self.assertTrue(hist["ok"], hist)
+            self.assertEqual(sum(len(d["works"]) for d in hist["days"]), 1)
+            hist_none, _eh2, _q = mon.handle_command({"cmd": "history", "id": "h2", "days": 7, "query": "nonexistentxyz"})
+            self.assertTrue(hist_none["ok"])
+            self.assertEqual(sum(len(d["works"]) for d in hist_none["days"]), 0)
             self.assertIs(store_module.agents_read_history(), False)
         finally:
             mon.close()

@@ -25,7 +25,11 @@ PanelKeyCatcher {
   property QtObject bar: null
   property var snapshot: ({})          // pushed by the host
   property real snapshotAt: Date.now() // when it arrived
-  property var settingsInfo: ({ retention_days: 365, agents_read_history: false, problem: "" })
+  property var settingsInfo: ({ retention_days: 365, agents_read_history: false, ui_mode: "everyday", problem: "" })
+  readonly property string uiMode: (root.snapshot && typeof root.snapshot.ui_mode === "string")
+    ? (root.snapshot.ui_mode === "developer" ? "developer" : "everyday")
+    : ((root.settingsInfo && root.settingsInfo.ui_mode === "developer") ? "developer" : "everyday")
+  readonly property bool isDeveloper: root.uiMode === "developer"
 
   // Set by the host. active: the panel is open or the window shows (clocks,
   // pulses and page data run only then). fixedHeight: the view has a set height
@@ -173,13 +177,28 @@ PanelKeyCatcher {
   readonly property string todayDay: (root.snapshot.today && root.snapshot.today.day) || Model.localDay(new Date(root.minuteMs))
 
   // ------------------------------------------------------------------ pages
-  property string page: "map"
+  property string page: "today"
   property bool settingsOpen: false
   property bool helpOpen: false
   property bool confirmClear: false
   property bool confirmReadHistory: false   // asked once: "Really allow?"
   property string selectedAgent: ""
   property bool guideOpen: false
+  // Quick note (manual log for browser AIs / everyday notes)
+  property bool quickLogOpen: false
+  property string quickLogTitle: ""
+  property string quickLogSummary: ""
+  property string quickLogTopic: ""
+  property string quickLogAgent: ""
+  property string quickLogMinutes: "5"
+  property string quickLogRepo: ""
+  property string quickLogGithubUrl: ""
+  property string quickLogMessage: ""
+  property bool quickLogUrgent: false
+  property bool quickLogBusy: false
+  property string handoffCopiedId: ""
+  property var bulkConnectResults: []
+  property bool bulkConnectUrgent: false
 
   // Track when an inline TextInput has focus so 1-4 / ? / Backspace stay in the input.
   property bool textInputActive: false
@@ -203,6 +222,7 @@ PanelKeyCatcher {
     root.guideOpen = false
     root.sortNowOpen = false
     root.cardGroupPickerId = ""
+    root.quickLogOpen = false
     root.closeTopicGroupEditors()
   }
   function setPage(name) {
@@ -261,8 +281,8 @@ PanelKeyCatcher {
   onTextKey: function(text) {
     if (root.textInputActive) return
     if (text === "\b") { root.goBack(false); return }
-    // 1-4 switch pages, ? opens the help (when no settings or help page covers them).
-    var pages = ({ "1": "map", "2": "today", "3": "history", "4": "stats" })
+    // 1-5 switch pages, ? opens the help (when no settings or help page covers them).
+    var pages = ({ "1": "map", "2": "today", "3": "history", "4": "stats", "5": "analyze" })
     if (pages[text] !== undefined && !root.settingsOpen && !root.helpOpen) { root.setPage(pages[text]); return }
     if (text === "?") { if (root.helpOpen) root.helpOpen = false; else root.openHelp() }
   }
@@ -289,6 +309,7 @@ PanelKeyCatcher {
     if (root.settingsOpen) root.requestTopics()
     if (root.page === "history") root.requestHistory()
     else if (root.page === "stats" && (root.statsPeriod !== "7d" || root.statsGroup !== "")) root.requestStats()
+    else if (root.page === "analyze") root.requestAnalyze()
   }
 
   // ------------------------------------------------------------------ commands and results
@@ -305,6 +326,7 @@ PanelKeyCatcher {
     function onHelperReset() {
       root.pending = ({})
       root.busyAgent = ""
+      root.quickLogBusy = false
       root.historyLoading = false
       root.statsLoading = false
       root.topicBusyKey = ""
@@ -341,6 +363,14 @@ PanelKeyCatcher {
       root.busyAgent = ""
       root.mapWarning = res.warning || ""
       var label = res.agent && res.agent.label ? res.agent.label : (meta ? root.labelOf(meta.agent) : "")
+      if (meta.bulk) {
+        var line = res.ok
+          ? root.t("msgConnected", [label])
+          : (label + ": " + root.t("msgNotPossible", [res.message || ""]))
+        var nextBulk = root.bulkConnectResults.concat([line])
+        root.bulkConnectResults = nextBulk
+        if (!res.ok) root.bulkConnectUrgent = true
+      }
       if (res.ok) {
         root.mapMessageUrgent = false
         if (cmd === "connect") root.mapMessage = root.t("msgConnected", [label])
@@ -370,11 +400,20 @@ PanelKeyCatcher {
       root.historyLoading = false
       if (!res.ok) { root.historyError = res.message || ""; return }
       root.historyError = ""
+      root.historyStale = false
       root.historyData = res.days || []
       root.historyTruncated = res.truncated === true
       if (Array.isArray(res.uncategorised_topics)) root.uncategorisedTopics = res.uncategorised_topics
       root.knownTopics = Model.collect(root.historyData, "topic", root.knownTopics)
       root.knownAgents = Model.collect(root.historyData, "agent", root.knownAgents)
+      return
+    }
+    if (cmd === "analyze") {
+      if (res.id !== root.analysisReq) return
+      root.analysisLoading = false
+      if (!res.ok) { root.analysisError = res.message || ""; return }
+      root.analysisError = ""
+      root.analysisData = res.analysis || null
       return
     }
     if (cmd === "stats") {
@@ -389,7 +428,33 @@ PanelKeyCatcher {
       root.exportMessage = res.ok ? root.t("savedTo", [res.path || ""]) : root.t("saveFailed", [res.message || ""])
       return
     }
+    if (cmd === "quick_log") {
+      if (!meta) return
+      root.quickLogBusy = false
+      root.quickLogUrgent = !res.ok
+      root.quickLogMessage = res.ok ? root.t("quickLogSaved") : (res.message || "")
+      if (meta.bulk) {
+        var line = res.ok
+          ? root.t("msgConnected", [label])
+          : (label + ": " + root.t("msgNotPossible", [res.message || ""]))
+        var nextBulk = root.bulkConnectResults.concat([line])
+        root.bulkConnectResults = nextBulk
+        if (!res.ok) root.bulkConnectUrgent = true
+      }
+      if (res.ok) {
+        root.quickLogTitle = ""
+        root.quickLogSummary = ""
+        root.quickLogTopic = ""
+        root.quickLogRepo = ""
+        root.quickLogGithubUrl = ""
+        root.quickLogOpen = false
+      }
+      return
+    }
     if (cmd === "settings") {
+      if (res.settings && typeof res.settings === "object") {
+        root.settingsInfo = Object.assign({}, root.settingsInfo, res.settings)
+      }
       if (Array.isArray(res.topics)) root.topicsInfo = res.topics
       if (res.topic_group_map && typeof res.topic_group_map === "object") root.topicGroupMap = res.topic_group_map
       if (Array.isArray(res.topic_groups)) root.topicGroupsFallback = res.topic_groups
@@ -494,6 +559,14 @@ PanelKeyCatcher {
       if (meta) {
         root.settingsUrgent = !res.ok
         root.settingsMessage = res.ok ? root.tn("clearedN", res.deleted || 0) : (res.message || "")
+      }
+      if (meta.bulk) {
+        var line = res.ok
+          ? root.t("msgConnected", [label])
+          : (label + ": " + root.t("msgNotPossible", [res.message || ""]))
+        var nextBulk = root.bulkConnectResults.concat([line])
+        root.bulkConnectResults = nextBulk
+        if (!res.ok) root.bulkConnectUrgent = true
       }
       if (res.ok) {
         // Forget what was deleted: names in the filters, open cards, the filters.
@@ -620,6 +693,7 @@ PanelKeyCatcher {
     return ""
   }
   function tokensText(work) {
+    if (!root.isDeveloper) return ""
     var parts = []
     if (work.input_tokens !== null && work.input_tokens !== undefined) parts.push(root.t("tokensIn", [work.input_tokens]))
     if (work.output_tokens !== null && work.output_tokens !== undefined) parts.push(root.t("tokensOut", [work.output_tokens]))
@@ -699,19 +773,62 @@ PanelKeyCatcher {
   property string historyReq: ""
   property var knownTopics: []
   property var knownAgents: []
+  property string historyQuery: ""
+  property bool historyStale: false
   property string exportMessage: ""
   property bool exportUrgent: false
   property bool historyCopied: false
   property bool sortNowOpen: false
   property string cardGroupPickerId: ""
-  Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.copiedKey = "" } }
+  Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.copiedKey = ""; root.handoffCopiedId = "" } }
+  Timer { id: searchDebounce; interval: 260; onTriggered: root.requestHistory() }
 
   function requestHistory() {
+    root.historyStale = true
     root.historyReq = root.send({ cmd: "history", days: root.historyDays,
                                   topic: root.historyTopic === "" ? null : root.historyTopic,
                                   agent: root.historyAgent === "" ? null : root.historyAgent,
-                                  group: root.historyGroup === "" ? null : root.historyGroup })
+                                  group: root.historyGroup === "" ? null : root.historyGroup,
+                                  query: root.historyQuery.trim() === "" ? null : root.historyQuery.trim() })
     root.historyLoading = root.historyReq !== ""
+  }
+  function copyForAi(work) {
+    var txt = Model.formatHandoffText(work, root.isDeveloper)
+    if (txt && root.copyText(txt)) {
+      root.handoffCopiedId = work.id || "copied"
+      copiedTimer.restart()
+    }
+  }
+  function submitQuickLog() {
+    if (root.quickLogBusy) return
+    var title = root.quickLogTitle.trim()
+    if (!title) return
+    var mins = parseInt(root.quickLogMinutes, 10)
+    if (isNaN(mins) || mins < 0) mins = 5
+    var payload = {
+      cmd: "quick_log",
+      title: title,
+      summary: root.quickLogSummary.trim(),
+      topic: root.quickLogTopic.trim() || null,
+      agent: root.quickLogAgent.trim() || "ChatGPT Web",
+      duration_minutes: Math.min(1440, mins)
+    }
+    if (root.isDeveloper) {
+      if (root.quickLogRepo.trim() !== "") payload.repo_name = root.quickLogRepo.trim()
+      if (root.quickLogGithubUrl.trim() !== "") payload.github_url = root.quickLogGithubUrl.trim()
+    }
+    root.quickLogMessage = ""
+    if (root.send(payload, { cmd: "quick_log" }) !== "") {
+      root.quickLogBusy = true
+    }
+  }
+  function connectDetectedAgents() {
+    var list = root.agents.filter(function(a) { return a.installed && !a.connected && a.mode === "auto" && !a.problem })
+    root.bulkConnectResults = []
+    root.bulkConnectUrgent = false
+    for (var i = 0; i < list.length; i++) {
+      root.send({ cmd: "connect", agent: list[i].id }, { cmd: "connect", agent: list[i].id, bulk: true })
+    }
   }
   function historyAsText() {
     var lines = [root.t("copyHeader", [root.historyDays])]
@@ -747,9 +864,49 @@ PanelKeyCatcher {
                     topic: root.historyTopic === "" ? null : root.historyTopic,
                     agent: root.historyAgent === "" ? null : root.historyAgent,
                     group: root.historyGroup === "" ? null : root.historyGroup,
+                    query: root.historyQuery.trim() === "" ? null : root.historyQuery.trim(),
                     group_names: gnames },
                   { cmd: "export", fmt: chosen }) === "")
       root.exportMessage = ""
+  }
+
+  // ------------------------------------------------------------------ analyze
+  property var analysisData: null
+  property bool analysisLoading: false
+  property string analysisError: ""
+  property string analysisReq: ""
+  property var expandedAnalysis: ({})
+  function requestAnalyze() {
+    root.analysisReq = root.send({ cmd: "analyze" })
+    root.analysisLoading = root.analysisReq !== ""
+  }
+  function toggleAnalysisItem(key) {
+    var next = Object.assign({}, root.expandedAnalysis)
+    next[key] = !next[key]
+    root.expandedAnalysis = next
+  }
+  function analysisLevelLabel(level) {
+    if (level === "heavy") return root.t("analyzeLevelHeavy")
+    if (level === "moderate") return root.t("analyzeLevelModerate")
+    return root.t("analyzeLevelLight")
+  }
+  function analysisLevelColor(level) {
+    if (level === "heavy") return Commons.Color.urgent
+    if (level === "moderate") return "#eed49f"
+    return root.green
+  }
+  function analysisTipText(tip) {
+    if (!tip) return ""
+    var n = Number(tip.count || 0)
+    var code = tip.code || ""
+    var head = ""
+    if (code === "missing_mcp") head = root.tn("analyzeTipMissingMcp", n)
+    else if (code === "large_rules") head = root.tn("analyzeTipLargeRules", n)
+    else if (code === "long_skill_desc") head = root.tn("analyzeTipLongSkill", n)
+    else if (code === "duplicate_skills") head = root.tn("analyzeTipDupSkills", n)
+    else if (code === "heavy_startup") head = root.tn("analyzeTipHeavy", n)
+    var items = Array.isArray(tip.items) ? tip.items.filter(function(x) { return !!x }) : []
+    return items.length > 0 ? (head + ": " + items.join(", ")) : head
   }
 
   // ------------------------------------------------------------------ stats
@@ -952,6 +1109,12 @@ PanelKeyCatcher {
     root.settingsMessage = ""
     var days = value === "forever" ? null : Number(value)
     root.send({ cmd: "settings", retention_days: days }, { cmd: "settings" })
+  }
+  function setUiMode(mode) {
+    var chosen = mode === "developer" ? "developer" : "everyday"
+    root.settingsMessage = ""
+    root.settingsInfo = Object.assign({}, root.settingsInfo, { ui_mode: chosen })
+    root.send({ cmd: "settings", ui_mode: chosen }, { cmd: "settings" })
   }
   // Settings → Topics: [{topic, key, works, muted}] from monitor.py (works = finished
   // works kept). A topic switched off is stored in config.json muted_topics.
@@ -1541,6 +1704,53 @@ PanelKeyCatcher {
         font.family: root.font
         font.pixelSize: Style.font.caption
       }
+      // Developer mode: optional Git repository / branch / commit range & GitHub link
+      Flow {
+        visible: root.isDeveloper && (!!card.work.repo_name || Model.shortGitRange(card.work) !== "" || Model.safeRepoUrl(card.work.github_url) !== "")
+        width: parent.width
+        spacing: Style.space(6)
+        Text {
+          visible: !!card.work.repo_name || Model.shortGitRange(card.work) !== ""
+          textFormat: Text.PlainText
+          text: [
+            card.work.repo_name ? (card.work.repo_name + (card.work.repo_branch ? "@" + card.work.repo_branch : "")) : "",
+            Model.shortGitRange(card.work)
+          ].filter(function(x) { return x !== "" }).join(" · ")
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.caption * 0.92
+        }
+        Button {
+          readonly property string safeUrl: Model.safeRepoUrl(card.work.github_url)
+          visible: safeUrl !== ""
+          text: root.t("gitOpenGithub")
+          iconText: "\u{F02A4}"
+          bordered: true
+          radius: root.corners.control
+          fontSize: Style.font.caption * 0.9
+          iconSize: Style.font.caption * 0.9
+          foreground: Commons.Color.accent
+          fontFamily: root.font
+          onClicked: Qt.openUrlExternally(safeUrl)
+        }
+      }
+      // Expanded card actions: "Copy for another AI" handoff recap
+      Row {
+        visible: card.open
+        spacing: Style.space(6)
+        Button {
+          text: root.handoffCopiedId === card.work.id ? root.t("copiedForAi") : root.t("copyForAi")
+          iconText: root.glyph(root.handoffCopiedId === card.work.id ? 0xF012C : 0xF018F)
+          bordered: true
+          radius: root.corners.control
+          fontSize: Style.font.caption * 0.92
+          iconSize: Style.font.caption * 0.92
+          foreground: root.fg
+          fontFamily: root.font
+          tooltipText: root.t("copyForAiTip")
+          onClicked: root.copyForAi(card.work)
+        }
+      }
       Text {
         visible: !card.open && (card.highlights.length > 0 || card.extra !== "" || (card.compact && !!card.work.summary))
         textFormat: Text.PlainText
@@ -1978,7 +2188,7 @@ PanelKeyCatcher {
       radius: root.corners.control
       foreground: root.fg
       fontFamily: root.font
-      enabled: root.historyData.length > 0
+      enabled: root.historyData.length > 0 && !root.historyStale && !root.historyLoading
       tooltipText: root.t("copyTextTip")
       onClicked: root.copyHistory()
     }
@@ -1993,6 +2203,7 @@ PanelKeyCatcher {
       onClicked: root.saveHistory("markdown")
     }
     Button {
+      visible: root.isDeveloper
       text: root.tx("Export CSV")
       iconText: "\u{F0219}"
       bordered: true
@@ -2294,7 +2505,7 @@ PanelKeyCatcher {
       PanelHero {
         foreground: root.fg
         fontFamily: root.font
-        title: "AI Monitor"
+        title: "AI Journal"
         meta: root.activeWorks.length > 0
           ? root.t("heroWorking", [root.activeWorks[0].title || root.t("untitled"), root.activeWorks[0].agent || root.t("unknownAgent")])
           : root.tn("heroToday", root.doneToday.length)
@@ -2503,6 +2714,47 @@ PanelKeyCatcher {
             Row {
               spacing: Style.space(10)
               Text {
+                id: modeLabel
+                anchors.verticalCenter: parent.verticalCenter
+                width: root.settingsLabelWidth
+                textFormat: Text.PlainText
+                text: root.t("setMode")
+                wrapMode: Text.WordWrap
+                color: root.dim
+                font.family: root.font
+                font.pixelSize: Style.font.caption
+              }
+              Row {
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+                Button {
+                  text: root.t("modeEveryday")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: !root.isDeveloper ? Commons.Color.accent : root.dim
+                  fontFamily: root.font
+                  onClicked: root.setUiMode("everyday")
+                }
+                Button {
+                  text: root.t("modeDeveloper")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: root.isDeveloper ? Commons.Color.accent : root.dim
+                  fontFamily: root.font
+                  onClicked: root.setUiMode("developer")
+                }
+              }
+            }
+            Caption {
+              width: parent.width
+              text: root.isDeveloper ? root.t("modeDeveloperHint") : root.t("modeEverydayHint")
+            }
+
+            Row {
+              spacing: Style.space(10)
+              Text {
                 id: languageLabel
                 anchors.verticalCenter: parent.verticalCenter
                 width: root.settingsLabelWidth
@@ -2611,7 +2863,7 @@ PanelKeyCatcher {
               Caption {
                 x: root.settingsLabelWidth + Style.space(10)
                 width: parent.width - x
-                text: root.t("shotKeyHint", ["AI Monitor"])
+                text: root.t("shotKeyHint", ["AI Journal"])
               }
             }
 
@@ -3484,11 +3736,16 @@ PanelKeyCatcher {
                               popupRadius: root.corners.radius
                               showLabel: false
                               fontFamily: root.font
-                              options: [
-                                { value: "contains", label: root.tx("Contains") },
-                                { value: "is", label: root.tx("Equals") },
-                                { value: "regex", label: root.tx("Regex") }
-                              ]
+                              options: (root.isDeveloper || root.ruleDraftMatch === "regex")
+                                ? [
+                                    { value: "contains", label: root.tx("Contains") },
+                                    { value: "is", label: root.tx("Equals") },
+                                    { value: "regex", label: root.tx("Regex") }
+                                  ]
+                                : [
+                                    { value: "contains", label: root.tx("Contains") },
+                                    { value: "is", label: root.tx("Equals") }
+                                  ]
                               value: root.ruleDraftMatch
                               onChanged: function(v) {
                                 root.ruleDraftMatch = v
@@ -3670,6 +3927,7 @@ PanelKeyCatcher {
             PageTab { label: root.t("tabToday"); icon: 0xF00ED; active: root.page === "today"; onActivated: root.setPage("today") }
             PageTab { label: root.t("tabHistory"); icon: 0xF02DA; active: root.page === "history"; onActivated: root.setPage("history") }
             PageTab { label: root.t("tabStats"); icon: 0xF0128; active: root.page === "stats"; onActivated: root.setPage("stats") }
+            PageTab { label: root.t("tabAnalyze"); icon: 0xF0349; active: root.page === "analyze"; onActivated: root.setPage("analyze") }
           }
           // Wide panel: a short summary right of the tabs. Hidden through opacity
           // (not visible), so its width can be measured to see whether it fits next
@@ -4027,7 +4285,7 @@ PanelKeyCatcher {
                   Text {
                     anchors.horizontalCenter: parent.horizontalCenter
                     textFormat: Text.PlainText
-                    text: "AI Monitor"
+                    text: "AI Journal"
                     color: root.fg
                     font.family: root.font
                     font.pixelSize: Style.font.caption
@@ -4452,6 +4710,229 @@ PanelKeyCatcher {
             expandScope: "today"
           }
 
+          // Friendly beginner welcome card when no assistant is connected yet
+          Rectangle {
+            visible: root.connectedCount === 0 && root.liveWorks.length === 0 && root.doneToday.length === 0
+            width: parent.width
+            height: welcomeCol.implicitHeight + Style.space(16)
+            radius: root.corners.radius
+            color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.09)
+            border.width: 1
+            border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.35)
+            Column {
+              id: welcomeCol
+              x: Style.space(12)
+              y: Style.space(8)
+              width: parent.width - Style.space(24)
+              spacing: Style.space(6)
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.t("welcomeTitle")
+                wrapMode: Text.WordWrap
+                color: root.fg
+                font.family: root.font
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+              }
+              Caption {
+                width: parent.width
+                text: root.t("welcomeBody")
+                color: root.fg
+              }
+              Flow {
+                width: parent.width
+                spacing: Style.space(8)
+                Button {
+                  visible: root.agents.some(function(a) { return a.installed && !a.connected && a.mode === "auto" && !a.problem })
+                  text: root.t("welcomeConnectAll")
+                  iconText: "\u{F0337}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: Commons.Color.accent
+                  fontFamily: root.font
+                  onClicked: root.connectDetectedAgents()
+                }
+                Button {
+                  text: root.t("welcomeOpenMap")
+                  iconText: "\u{F1049}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.fg
+                  fontFamily: root.font
+                  onClicked: root.setPage("map")
+                }
+                Button {
+                  text: root.t("quickLogBtn")
+                  iconText: "\u{F0415}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.fg
+                  fontFamily: root.font
+                  onClicked: root.quickLogOpen = true
+                }
+              }
+            }
+          }
+
+          // Bulk connect summary banner on Today (shows every assistant's result including partial failures)
+          Rectangle {
+            visible: root.bulkConnectResults.length > 0
+            width: parent.width
+            height: bulkCol.implicitHeight + Style.space(12)
+            radius: root.corners.radius
+            color: root.bulkConnectUrgent
+              ? Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.12)
+              : Qt.rgba(root.green.r, root.green.g, root.green.b, 0.12)
+            border.width: 1
+            border.color: root.bulkConnectUrgent ? Commons.Color.urgent : root.green
+            Column {
+              id: bulkCol
+              x: Style.space(10)
+              y: Style.space(6)
+              width: parent.width - Style.space(20)
+              spacing: Style.space(4)
+              Repeater {
+                model: root.bulkConnectResults
+                Caption {
+                  required property string modelData
+                  width: bulkCol.width
+                  text: modelData
+                  color: root.fg
+                }
+              }
+              Button {
+                text: root.t("dismiss")
+                bordered: true
+                radius: root.corners.control
+                fontSize: Style.font.caption
+                foreground: root.dim
+                fontFamily: root.font
+                onClicked: { root.bulkConnectResults = []; root.bulkConnectUrgent = false }
+              }
+            }
+          }
+
+          // Quick note bar + inline collapsible form (great for ChatGPT/Claude/Gemini web sessions)
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+            Button {
+              text: root.quickLogOpen ? root.t("quickLogCancel") : root.t("quickLogBtn")
+              iconText: root.glyph(root.quickLogOpen ? 0xF0156 : 0xF0415)
+              bordered: true
+              radius: root.corners.control
+              fontSize: Style.font.caption
+              iconSize: Style.font.caption
+              foreground: root.fg
+              fontFamily: root.font
+              onClicked: { root.quickLogOpen = !root.quickLogOpen; root.quickLogMessage = "" }
+            }
+            Caption {
+              anchors.verticalCenter: parent.verticalCenter
+              visible: root.quickLogMessage !== ""
+              text: root.quickLogMessage
+              color: root.quickLogUrgent ? Commons.Color.urgent : root.green
+            }
+          }
+          Rectangle {
+            visible: root.quickLogOpen
+            width: parent.width
+            height: quickLogCol.implicitHeight + Style.space(16)
+            radius: root.corners.radius
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.045)
+            border.width: 1
+            border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
+            Column {
+              id: quickLogCol
+              x: Style.space(10)
+              y: Style.space(8)
+              width: parent.width - Style.space(20)
+              spacing: Style.space(6)
+              Caption { width: parent.width; text: root.t("quickLogHint") }
+              PlainTextField {
+                width: parent.width
+                text: root.quickLogTitle
+                placeholder: root.t("quickLogTitlePh")
+                maximumLength: 160
+                onEdited: function(v) { root.quickLogTitle = v }
+                onAccepted: root.submitQuickLog()
+              }
+              PlainTextField {
+                width: parent.width
+                text: root.quickLogSummary
+                placeholder: root.t("quickLogSummaryPh")
+                maximumLength: 500
+                onEdited: function(v) { root.quickLogSummary = v }
+              }
+              Flow {
+                width: parent.width
+                spacing: Style.space(6)
+                PlainTextField {
+                  width: Math.max(Style.space(120), Math.floor((quickLogCol.width - Style.space(12)) * 0.4))
+                  text: root.quickLogTopic
+                  placeholder: root.t("quickLogTopicPh")
+                  maximumLength: 60
+                  onEdited: function(v) { root.quickLogTopic = v }
+                }
+                PlainTextField {
+                  width: Math.max(Style.space(120), Math.floor((quickLogCol.width - Style.space(12)) * 0.4))
+                  text: root.quickLogAgent
+                  placeholder: root.t("quickLogAgentPh")
+                  maximumLength: 80
+                  onEdited: function(v) { root.quickLogAgent = v }
+                }
+                PlainTextField {
+                  width: Style.space(70)
+                  text: root.quickLogMinutes
+                  placeholder: root.t("quickLogMins")
+                  maximumLength: 4
+                  onEdited: function(v) { root.quickLogMinutes = v }
+                }
+              }
+              Flow {
+                visible: root.isDeveloper
+                width: parent.width
+                spacing: Style.space(6)
+                PlainTextField {
+                  width: Math.max(Style.space(130), Math.floor((quickLogCol.width - Style.space(6)) * 0.42))
+                  text: root.quickLogRepo
+                  placeholder: root.t("gitRepo")
+                  maximumLength: 120
+                  onEdited: function(v) { root.quickLogRepo = v }
+                }
+                PlainTextField {
+                  width: Math.max(Style.space(150), Math.floor((quickLogCol.width - Style.space(6)) * 0.56))
+                  text: root.quickLogGithubUrl
+                  placeholder: "https://github.com/owner/repo"
+                  maximumLength: 300
+                  onEdited: function(v) { root.quickLogGithubUrl = v }
+                }
+              }
+              Row {
+                spacing: Style.space(8)
+                Button {
+                  text: root.t("quickLogSave")
+                  iconText: "\u{F012C}"
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: Commons.Color.accent
+                  fontFamily: root.font
+                  enabled: !root.quickLogBusy && root.quickLogTitle.trim() !== ""
+                  onClicked: root.submitQuickLog()
+                }
+                Button {
+                  text: root.t("quickLogCancel")
+                  bordered: true
+                  radius: root.corners.control
+                  foreground: root.dim
+                  fontFamily: root.font
+                  onClicked: root.quickLogOpen = false
+                }
+              }
+            }
+          }
+
           PanelSectionHeader { text: root.t("runningNow").toUpperCase(); foreground: root.fg; fontFamily: root.font }
           Caption {
             visible: root.liveWorks.length === 0
@@ -4497,6 +4978,43 @@ PanelKeyCatcher {
           visible: root.page === "history"
           width: parent.width
           spacing: Style.space(8)
+
+          // Plain-text search across notes, topics, assistants (and repo names in Developer mode)
+          Row {
+            width: parent.width
+            spacing: Style.space(6)
+            PlainTextField {
+              width: parent.width - (clearSearchBtn.visible ? clearSearchBtn.implicitWidth + Style.space(6) : 0)
+              text: root.historyQuery
+              placeholder: root.t("searchPlaceholder")
+              maximumLength: 120
+              onEdited: function(v) {
+                root.historyQuery = v
+                root.historyStale = true
+                searchDebounce.restart()
+              }
+              onAccepted: {
+                searchDebounce.stop()
+                root.requestHistory()
+              }
+            }
+            Button {
+              id: clearSearchBtn
+              visible: root.historyQuery !== ""
+              text: "✕"
+              bordered: true
+              radius: root.corners.control
+              fontSize: Style.font.caption
+              foreground: root.dim
+              fontFamily: root.font
+              tooltipText: root.t("searchClear")
+              onClicked: {
+                root.historyQuery = ""
+                searchDebounce.stop()
+                root.requestHistory()
+              }
+            }
+          }
 
           // Filters; on a wide panel Copy and Save sit on the same line, right.
           Item {
@@ -5424,7 +5942,7 @@ PanelKeyCatcher {
 
             Column {
               id: matrixCol
-              visible: groupExtraGrid.hasMatrix
+              visible: root.isDeveloper && groupExtraGrid.hasMatrix
               width: groupExtraGrid.cellWidth
               spacing: Style.space(5)
               PanelSectionHeader { text: root.tx("Group × agent").toUpperCase(); foreground: root.fg; fontFamily: root.font }
@@ -5491,6 +6009,415 @@ PanelKeyCatcher {
                 }
               }
             }
+          }
+        }
+
+        // ------------------------------------------------------------ analyze
+        Column {
+          id: analyzePage
+          visible: root.page === "analyze"
+          width: parent.width
+          spacing: Style.space(10)
+
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+            Caption {
+              width: parent.width - refreshAnalyzeBtn.implicitWidth - Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.t("analyzeIntro")
+              color: root.fg
+            }
+            Button {
+              id: refreshAnalyzeBtn
+              text: root.t("analyzeRefresh")
+              iconText: "\u{F0450}"
+              bordered: true
+              radius: root.corners.control
+              fontSize: Style.font.caption
+              iconSize: Style.font.caption
+              foreground: root.fg
+              fontFamily: root.font
+              enabled: !root.analysisLoading
+              onClicked: root.requestAnalyze()
+            }
+          }
+
+          // Plain-language 3-card mental model
+          Grid {
+            width: parent.width
+            columns: root.wide ? 3 : 1
+            columnSpacing: Style.space(8)
+            rowSpacing: Style.space(6)
+            Repeater {
+              model: [
+                { title: root.t("analyzeRulesTitle"), desc: root.t("analyzeRulesWhat"), count: root.analysisData && root.analysisData.totals ? root.analysisData.totals.rules : 0 },
+                { title: root.t("analyzeSkillsTitle"), desc: root.t("analyzeSkillsWhat"), count: root.analysisData && root.analysisData.totals ? root.analysisData.totals.skills : 0 },
+                { title: root.t("analyzeMcpsTitle"), desc: root.t("analyzeMcpsWhat"), count: root.analysisData && root.analysisData.totals ? root.analysisData.totals.mcps : 0 }
+              ]
+              Rectangle {
+                required property var modelData
+                width: root.wide ? Math.max(0, Math.floor((analyzePage.width - Style.space(16)) / 3)) : analyzePage.width
+                height: legendCol.implicitHeight + Style.space(12)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+                Column {
+                  id: legendCol
+                  x: Style.space(10)
+                  y: Style.space(6)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(2)
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: modelData.title + " (" + modelData.count + ")"
+                    color: root.fg
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                  Caption { width: parent.width; text: modelData.desc }
+                }
+              }
+            }
+          }
+
+          Caption { visible: root.analysisLoading; width: parent.width; text: root.t("analyzeLoading") }
+          Caption { visible: root.analysisError !== ""; width: parent.width; text: root.analysisError; color: Commons.Color.urgent }
+
+          // Health tips
+          Rectangle {
+            visible: !!(root.analysisData && Array.isArray(root.analysisData.tips) && root.analysisData.tips.length > 0)
+            width: parent.width
+            height: tipsCol.implicitHeight + Style.space(14)
+            radius: root.corners.radius
+            color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.08)
+            border.width: 1
+            border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.3)
+            Column {
+              id: tipsCol
+              x: Style.space(10)
+              y: Style.space(7)
+              width: parent.width - Style.space(20)
+              spacing: Style.space(4)
+              PanelSectionHeader { text: root.t("analyzeTipsTitle").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+              Repeater {
+                model: (root.analysisData && root.analysisData.tips) || []
+                Text {
+                  required property var modelData
+                  width: tipsCol.width
+                  textFormat: Text.PlainText
+                  wrapMode: Text.WordWrap
+                  text: (modelData.kind === "warn" ? "⚠ " : "• ") + root.analysisTipText(modelData)
+                  color: modelData.kind === "warn" ? Commons.Color.urgent : root.fg
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                }
+              }
+            }
+          }
+
+          // Startup context weight per assistant
+          Column {
+            visible: !!(root.analysisData && Array.isArray(root.analysisData.assistants) && root.analysisData.assistants.length > 0)
+            width: parent.width
+            spacing: Style.space(6)
+            PanelSectionHeader { text: root.t("analyzeWeightTitle").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+            Caption { width: parent.width; text: root.t("analyzeWeightNote") }
+            Repeater {
+              model: (root.analysisData && root.analysisData.assistants) || []
+              Rectangle {
+                id: asstRow
+                required property var modelData
+                width: analyzePage.width
+                height: asstCol.implicitHeight + Style.space(12)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035)
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+                Column {
+                  id: asstCol
+                  x: Style.space(10)
+                  y: Style.space(6)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(3)
+                  Item {
+                    width: parent.width
+                    height: Math.max(asstName.implicitHeight, asstBadge.implicitHeight)
+                    Text {
+                      id: asstName
+                      anchors.left: parent.left
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: "● " + (asstRow.modelData.name || "")
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: true
+                      Text {
+                        textFormat: Text.PlainText
+                        text: "●"
+                        color: Model.agentColor(asstRow.modelData.name)
+                        font.family: root.font
+                        font.pixelSize: Style.font.bodySmall
+                      }
+                    }
+                    Text {
+                      id: asstBadge
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: root.analysisLevelLabel(asstRow.modelData.level)
+                        + (root.isDeveloper ? (" · " + root.t("analyzeAlwaysTokens", [asstRow.modelData.total_always_tokens || 0])) : "")
+                      color: root.analysisLevelColor(asstRow.modelData.level)
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                  }
+                  Caption {
+                    width: parent.width
+                    text: [
+                      root.t("analyzeRulesTitle") + ": " + root.t("analyzeAlwaysTokens", [asstRow.modelData.rules_tokens || 0]),
+                      root.t("analyzeSkillsTitle") + ": " + (asstRow.modelData.skills_count || 0),
+                      root.t("analyzeMcpsTitle") + ": " + (asstRow.modelData.mcp_count || 0)
+                    ].join(" · ")
+                  }
+                }
+              }
+            }
+          }
+
+          // Rules list
+          Column {
+            visible: !!(root.analysisData && Array.isArray(root.analysisData.rules) && root.analysisData.rules.length > 0)
+            width: parent.width
+            spacing: Style.space(6)
+            PanelSectionHeader { text: root.t("analyzeRulesTitle").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+            Repeater {
+              model: (root.analysisData && root.analysisData.rules) || []
+              Rectangle {
+                id: ruleCard
+                required property var modelData
+                readonly property string itemKey: "rule:" + (ruleCard.modelData.id || ruleCard.modelData.label)
+                readonly property bool open: root.expandedAnalysis[itemKey] === true
+                width: analyzePage.width
+                height: ruleCol.implicitHeight + Style.space(12)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035)
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleAnalysisItem(ruleCard.itemKey) }
+                Column {
+                  id: ruleCol
+                  x: Style.space(10)
+                  y: Style.space(6)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(3)
+                  Item {
+                    width: parent.width
+                    height: Math.max(ruleLbl.implicitHeight, ruleRight.implicitHeight)
+                    Text {
+                      id: ruleLbl
+                      anchors.left: parent.left
+                      width: parent.width - ruleRight.implicitWidth - Style.space(8)
+                      elide: Text.ElideRight
+                      textFormat: Text.PlainText
+                      text: (ruleCard.modelData.label || "") + " · " + (ruleCard.modelData.name || "")
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                    Text {
+                      id: ruleRight
+                      anchors.right: parent.right
+                      textFormat: Text.PlainText
+                      text: root.tn("analyzeLinesN", ruleCard.modelData.lines || 0)
+                        + " · " + root.t("analyzeAlwaysTokens", [ruleCard.modelData.always_tokens || 0])
+                      color: root.analysisLevelColor(ruleCard.modelData.level)
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                  Caption { visible: ruleCard.open && root.isDeveloper && !!ruleCard.modelData.path; width: parent.width; text: ruleCard.modelData.path || "" }
+                  Caption {
+                    visible: ruleCard.open && Array.isArray(ruleCard.modelData.headings) && ruleCard.modelData.headings.length > 0
+                    width: parent.width
+                    text: root.t("analyzeInside") + " " + (ruleCard.modelData.headings || []).join(" · ")
+                    color: root.fg
+                  }
+                }
+              }
+            }
+          }
+
+          // Skills list
+          Column {
+            visible: !!(root.analysisData && Array.isArray(root.analysisData.skills) && root.analysisData.skills.length > 0)
+            width: parent.width
+            spacing: Style.space(6)
+            PanelSectionHeader { text: root.t("analyzeSkillsTitle").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+            Repeater {
+              model: (root.analysisData && root.analysisData.skills) || []
+              Rectangle {
+                id: skCard
+                required property var modelData
+                readonly property string itemKey: "skill:" + (skCard.modelData.id || skCard.modelData.name)
+                readonly property bool open: root.expandedAnalysis[itemKey] === true
+                width: analyzePage.width
+                height: skCol.implicitHeight + Style.space(12)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035)
+                border.width: 1
+                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleAnalysisItem(skCard.itemKey) }
+                Column {
+                  id: skCol
+                  x: Style.space(10)
+                  y: Style.space(6)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(3)
+                  Item {
+                    width: parent.width
+                    height: Math.max(skName.implicitHeight, skTok.implicitHeight)
+                    Text {
+                      id: skName
+                      anchors.left: parent.left
+                      width: parent.width - skTok.implicitWidth - Style.space(8)
+                      elide: Text.ElideRight
+                      textFormat: Text.PlainText
+                      text: (skCard.modelData.name || "") + (skCard.modelData.shadowed ? " ⚠" : "")
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                    Text {
+                      id: skTok
+                      anchors.right: parent.right
+                      textFormat: Text.PlainText
+                      text: root.isDeveloper
+                        ? (root.t("analyzeAlwaysTokens", [skCard.modelData.always_tokens || 0]) + " / " + root.t("analyzeOnDemandTokens", [skCard.modelData.ondemand_tokens || 0]))
+                        : root.analysisLevelLabel(skCard.modelData.level)
+                      color: root.analysisLevelColor(skCard.modelData.level)
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                  Text {
+                    visible: !!skCard.modelData.description
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: skCard.modelData.description || ""
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: skCard.open ? 20 : 2
+                    elide: Text.ElideRight
+                    color: root.dim
+                    font.family: root.font
+                    font.pixelSize: Style.font.caption
+                  }
+                  Caption {
+                    visible: skCard.open
+                    width: parent.width
+                    text: ((skCard.modelData.agents || []).join(", "))
+                      + ((skCard.modelData.extras || []).length > 0 ? (" · " + (skCard.modelData.extras || []).join(", ")) : "")
+                      + (root.isDeveloper && skCard.modelData.path ? (" · " + skCard.modelData.path) : "")
+                  }
+                  Caption {
+                    visible: skCard.open && Array.isArray(skCard.modelData.headings) && skCard.modelData.headings.length > 0
+                    width: parent.width
+                    text: root.t("analyzeInside") + " " + (skCard.modelData.headings || []).join(" · ")
+                    color: root.fg
+                  }
+                }
+              }
+            }
+          }
+
+          // MCP servers list
+          Column {
+            visible: !!(root.analysisData && Array.isArray(root.analysisData.mcps) && root.analysisData.mcps.length > 0)
+            width: parent.width
+            spacing: Style.space(6)
+            PanelSectionHeader { text: root.t("analyzeMcpsTitle").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+            Repeater {
+              model: (root.analysisData && root.analysisData.mcps) || []
+              Rectangle {
+                id: mcpCard
+                required property var modelData
+                readonly property string itemKey: "mcp:" + (mcpCard.modelData.name || "") + "|" + (mcpCard.modelData.transport || "") + "|" + (mcpCard.modelData.command || mcpCard.modelData.remote_host || "")
+                readonly property bool open: root.expandedAnalysis[itemKey] === true
+                width: analyzePage.width
+                height: mcpCol.implicitHeight + Style.space(12)
+                radius: root.corners.radius
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035)
+                border.width: 1
+                border.color: mcpCard.modelData.command_found === false ? Commons.Color.urgent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleAnalysisItem(mcpCard.itemKey) }
+                Column {
+                  id: mcpCol
+                  x: Style.space(10)
+                  y: Style.space(6)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(3)
+                  Item {
+                    width: parent.width
+                    height: Math.max(mcpName.implicitHeight, mcpBadge.implicitHeight)
+                    Text {
+                      id: mcpName
+                      anchors.left: parent.left
+                      width: parent.width - mcpBadge.implicitWidth - Style.space(8)
+                      elide: Text.ElideRight
+                      textFormat: Text.PlainText
+                      text: mcpCard.modelData.name || ""
+                      color: root.fg
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                    Text {
+                      id: mcpBadge
+                      anchors.right: parent.right
+                      textFormat: Text.PlainText
+                      text: mcpCard.modelData.command_found === false
+                        ? root.t("analyzeMcpMissing")
+                        : (mcpCard.modelData.transport === "remote" ? root.t("analyzeMcpRemote") : root.t("analyzeMcpLocal"))
+                      color: mcpCard.modelData.command_found === false ? Commons.Color.urgent : root.dim
+                      font.family: root.font
+                      font.pixelSize: Style.font.caption
+                      font.bold: mcpCard.modelData.command_found === false
+                    }
+                  }
+                  Caption {
+                    width: parent.width
+                    text: ((mcpCard.modelData.agents || []).join(", "))
+                      + (mcpCard.modelData.remote_host ? (" · " + mcpCard.modelData.remote_host) : "")
+                      + (root.isDeveloper && mcpCard.modelData.command ? (" · " + mcpCard.modelData.command) : "")
+                  }
+                  Caption {
+                    visible: mcpCard.open && Array.isArray(mcpCard.modelData.env_keys) && mcpCard.modelData.env_keys.length > 0
+                    width: parent.width
+                    text: root.t("analyzeMcpEnvKeys", [(mcpCard.modelData.env_keys || []).join(", ")])
+                  }
+                }
+              }
+            }
+          }
+
+          Caption {
+            visible: !root.analysisLoading && root.analysisError === "" && root.analysisData
+              && root.analysisData.totals && (root.analysisData.totals.rules + root.analysisData.totals.skills + root.analysisData.totals.mcps) === 0
+            width: parent.width
+            text: root.t("analyzeEmpty")
+          }
+
+          // Optional gentle hint to AI Agents Map (zero dependency)
+          Caption {
+            width: parent.width
+            text: root.t("analyzeMapHint")
           }
         }
       }

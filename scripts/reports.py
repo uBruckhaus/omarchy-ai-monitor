@@ -234,7 +234,7 @@ def today(store) -> dict:
 
 
 def history(store, *, days=DEFAULT_HISTORY_DAYS, topic=None, agent=None,
-            group=None) -> list[dict]:
+            group=None, query=None) -> list[dict]:
     """Return works grouped by local day (YYYY-MM-DD), newest day first."""
     clean_days = _validate_days(days, DEFAULT_HISTORY_DAYS)
     works = store.list(
@@ -242,6 +242,7 @@ def history(store, *, days=DEFAULT_HISTORY_DAYS, topic=None, agent=None,
         topic=topic,
         agent=agent,
         group=group,
+        query=query,
         status="all",
         limit=MAX_LIST_WORKS,
     )
@@ -1006,23 +1007,35 @@ def _render_csv(works: list[dict], group_meta: dict[str, dict],
 def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
            target_dir: str | None = None, topic: str | None = None,
            agent: str | None = None, group: str | None = None,
+           query: str | None = None,
            group_names: dict[str, str] | None = None) -> str:
     """Export work history atomically as Markdown or CSV and return the file path."""
     if not isinstance(fmt, str) or fmt not in VALID_FORMATS:
         raise ReportError('fmt must be "markdown" or "csv".')
     clean_days = _validate_days(days, DEFAULT_EXPORT_DAYS)
+    clean_query = query.strip() if isinstance(query, str) and query.strip() else None
 
     directory = _prepare_export_dir(default_export_dir() if target_dir is None else target_dir)
 
     if fmt == "csv":
         if hasattr(store, "export_works"):
-            works = store.export_works(
-                days=clean_days,
-                topic=topic,
-                agent=agent,
-                group=group,
-                limit=MAX_EXPORT_WORKS,
-            )
+            try:
+                works = store.export_works(
+                    days=clean_days,
+                    topic=topic,
+                    agent=agent,
+                    group=group,
+                    query=clean_query,
+                    limit=MAX_EXPORT_WORKS,
+                )
+            except TypeError:
+                works = store.export_works(
+                    days=clean_days,
+                    topic=topic,
+                    agent=agent,
+                    group=group,
+                    limit=MAX_EXPORT_WORKS,
+                )
             now_ts = int(store._now()) if hasattr(store, "_now") else _store_now_ts(store)
         else:
             works = sorted(
@@ -1031,6 +1044,7 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
                     topic=topic,
                     agent=agent,
                     group=group,
+                    query=clean_query,
                     status="all",
                     limit=MAX_LIST_WORKS,
                 ),
@@ -1049,23 +1063,47 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
     rep = store.report(days=clean_days, group_by="group", topic=topic, agent=agent, group=group)
     now_ts = _store_now_ts(store, rep)
     today_day = _local_date(now_ts).isoformat()
-
-    raw_totals = rep.get("totals") or {}
-    totals = {
-        "works": max(0, int(raw_totals.get("works") or 0)),
-        "active_seconds": _int_seconds(raw_totals.get("active_seconds")),
-        "input_tokens": _nullable_int(raw_totals.get("input_tokens")),
-        "output_tokens": _nullable_int(raw_totals.get("output_tokens")),
-        "cost_usd": _nullable_cost(raw_totals.get("cost_usd")),
-    }
     period = rep.get("period") if isinstance(rep.get("period"), dict) else {}
-    by_group = _build_by_group(rep.get("groups") or [], totals["active_seconds"], totals["works"])
+    days_grouped = history(
+        store, days=clean_days, topic=topic, agent=agent, group=group, query=clean_query,
+    )
+
+    if clean_query:
+        matched_works = [w for d in days_grouped for w in (d.get("works") or [])]
+        total_secs = sum(_int_seconds(w.get("active_seconds")) for w in matched_works)
+        in_toks = [_nullable_int(w.get("input_tokens")) for w in matched_works]
+        out_toks = [_nullable_int(w.get("output_tokens")) for w in matched_works]
+        costs = [_nullable_cost(w.get("cost_usd")) for w in matched_works]
+        totals = {
+            "works": len(matched_works),
+            "active_seconds": total_secs,
+            "input_tokens": sum(x for x in in_toks if x is not None) if any(x is not None for x in in_toks) else None,
+            "output_tokens": sum(x for x in out_toks if x is not None) if any(x is not None for x in out_toks) else None,
+            "cost_usd": round(sum(x for x in costs if x is not None), 6) if any(x is not None for x in costs) else None,
+        }
+        g_agg: dict[str, dict] = {}
+        for w in matched_works:
+            gid = w.get("group") or UNCATEGORISED_ID
+            b = g_agg.setdefault(gid, {"key": gid, "works": 0, "active_seconds": 0})
+            b["works"] += 1
+            b["active_seconds"] += _int_seconds(w.get("active_seconds"))
+        by_group = _build_by_group(list(g_agg.values()), totals["active_seconds"], totals["works"])
+    else:
+        raw_totals = rep.get("totals") or {}
+        totals = {
+            "works": max(0, int(raw_totals.get("works") or 0)),
+            "active_seconds": _int_seconds(raw_totals.get("active_seconds")),
+            "input_tokens": _nullable_int(raw_totals.get("input_tokens")),
+            "output_tokens": _nullable_int(raw_totals.get("output_tokens")),
+            "cost_usd": _nullable_cost(raw_totals.get("cost_usd")),
+        }
+        by_group = _build_by_group(rep.get("groups") or [], totals["active_seconds"], totals["works"])
+
     if group_names:
         for grp in by_group:
             gid = grp.get("id")
             if gid and group_names.get(gid):
                 grp["name"] = group_names[gid]
-    days_grouped = history(store, days=clean_days, topic=topic, agent=agent, group=group)
 
     filename = f"ai-monitor-{today_day}.md"
     dest_path = os.path.join(directory, filename)

@@ -87,7 +87,7 @@ AGENT_COMMANDS = ("refresh", "connect", "disconnect", "undo")
 # Works whose agent died: checked at start, then at most this often while works are open.
 ORPHAN_CHECK_SECONDS = 60.0
 # Commands that only answer: no snapshot follows their result.
-READ_ONLY_COMMANDS = ("history", "stats", "guide", "topic_groups")
+READ_ONLY_COMMANDS = ("history", "stats", "guide", "topic_groups", "analyze")
 # "Keep history" choices of the panel; None keeps everything.
 RETENTION_CHOICES = (30, 90, 365, None)
 # Agents a payment type can be set for (connect.py ids = store.AGENT_ALIASES keys).
@@ -139,6 +139,10 @@ STR_CAPS = {
     "step": 600,
     "snippet": 4000,
     "cmd": 32,
+    "repo_name": 120,
+    "repo_branch": 120,
+    "git_sha": 40,
+    "github_url": 300,
 }
 
 _CONTROL_INLINE = re.compile(
@@ -315,6 +319,11 @@ def _sanitize_work(work: dict) -> tuple[dict, bool]:
         "billing": work.get("billing") if work.get("billing") in store_module.BILLING_TYPES else None,
         "billing_plan": _clean_opt(work.get("billing_plan"), store_module.BILLING_PLAN_CAP),
         "group": clean_text(work.get("group") or store_module.UNCATEGORISED_ID, 40),
+        "repo_name": _clean_opt(work.get("repo_name"), STR_CAPS["repo_name"]),
+        "repo_branch": _clean_opt(work.get("repo_branch"), STR_CAPS["repo_branch"]),
+        "git_base_sha": store_module.clean_git_sha(work.get("git_base_sha")),
+        "git_head_sha": store_module.clean_git_sha(work.get("git_head_sha")),
+        "github_url": store_module.clean_repo_url(work.get("github_url")),
         "highlights": highlights,
         "tags": tags,
     }
@@ -815,13 +824,15 @@ def _check_own_dir(path: str) -> None:
 
 
 def read_settings() -> dict:
-    """{"retention_days": int|None, "agents_read_history": bool, "problem": str|None}
+    """{"retention_days": int|None, "agents_read_history": bool, "ui_mode": str, "problem": str|None}
     as the store and the MCP server read them (an unusable file: read history off)."""
     config = store_module._read_config()
     read_history = store_module.agents_read_history(config) if config is not None else False
+    mode = store_module.ui_mode(config) if config is not None else store_module.DEFAULT_UI_MODE
     if config is None:
         return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
                 "agents_read_history": False,
+                "ui_mode": store_module.DEFAULT_UI_MODE,
                 "problem": "The settings file " + store_module.config_path() + " cannot be used "
                            "(damaged, or other accounts can change it or its folder), so old "
                            "works are not deleted and nothing is saved. Fix or delete it."}
@@ -829,9 +840,11 @@ def read_settings() -> dict:
     if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
         return {"retention_days": store_module.DEFAULT_RETENTION_DAYS,
                 "agents_read_history": read_history,
+                "ui_mode": mode,
                 "problem": "The settings file holds an unknown history length, so old works "
                            "are not deleted. Saving a choice here fixes it."}
-    return {"retention_days": value, "agents_read_history": read_history, "problem": None}
+    return {"retention_days": value, "agents_read_history": read_history,
+            "ui_mode": mode, "problem": None}
 
 
 def write_settings(retention_days) -> str:
@@ -1539,6 +1552,7 @@ class Monitor:
             "topic_groups_custom": tgroups_custom,
             "error": error_text,
             "agents_read_history": store_module.agents_read_history(),
+            "ui_mode": store_module.ui_mode(),
         }
         if truncated:
             snapshot["truncated"] = True
@@ -1616,8 +1630,15 @@ class Monitor:
         if cmd == "history":
             return self._cmd_history(req_id, params), False, False
 
+        if cmd == "quick_log":
+            result = self._cmd_quick_log(req_id, params)
+            return result, bool(result.get("ok")), False
+
         if cmd == "stats":
             return self._cmd_stats(req_id, params), False, False
+
+        if cmd == "analyze":
+            return self._cmd_analyze(req_id, params), False, False
 
         if cmd in ("connect", "disconnect", "undo", "guide"):
             return self._cmd_connector(req_id, cmd, params), cmd not in READ_ONLY_COMMANDS, False
@@ -1698,14 +1719,19 @@ class Monitor:
         topic = params.get("topic")
         agent = params.get("agent")
         group = params.get("group")
+        query = params.get("query")
         if topic is not None and not isinstance(topic, str):
             return self._result(req_id, "history", False, "topic must be text.")
         if agent is not None and not isinstance(agent, str):
             return self._result(req_id, "history", False, "agent must be text.")
         if group is not None and not isinstance(group, str):
             return self._result(req_id, "history", False, "group must be text.")
+        if query is not None and not isinstance(query, str):
+            return self._result(req_id, "history", False, "query must be text.")
         try:
-            raw_days = reports.history(st, days=days, topic=topic, agent=agent, group=group)
+            raw_days = reports.history(
+                st, days=days, topic=topic, agent=agent, group=group, query=query,
+            )
         except Exception as exc:  # noqa: BLE001
             log_diag(f"history failed: {exc}", self._err)
             return self._result(req_id, "history", False, str(exc) or "Could not load history.")
@@ -1738,6 +1764,62 @@ class Monitor:
         if truncated:
             extra["truncated"] = True
         return self._result(req_id, "stats", True, "Loaded statistics.", **extra)
+
+    def _cmd_analyze(self, req_id, params: dict) -> dict:
+        """Read-only scan of Rules, Skills, and MCP servers."""
+        try:
+            import analyze as analyze_module
+            raw = analyze_module.analyze_setup()
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"analyze failed: {exc}", self._err)
+            return self._result(req_id, "analyze", False, str(exc) or "Could not analyze setup.")
+        return self._result(req_id, "analyze", True, "Analyzed setup.", analysis=raw)
+
+    def _cmd_quick_log(self, req_id, params: dict) -> dict:
+        """Log a quick manual entry (e.g. from a browser AI or everyday note)."""
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "quick_log", False, self.store_error or "Work log unavailable.")
+        title = params.get("title")
+        if not isinstance(title, str) or not title.strip():
+            return self._result(req_id, "quick_log", False, "A title is required.")
+        summary = params.get("summary")
+        if summary is not None and not isinstance(summary, str):
+            return self._result(req_id, "quick_log", False, "summary must be text.")
+        clean_summary = (summary or "").strip() or title.strip()
+        topic = params.get("topic")
+        if topic is not None and not isinstance(topic, str):
+            return self._result(req_id, "quick_log", False, "topic must be text.")
+        agent = params.get("agent")
+        if agent is not None and not isinstance(agent, str):
+            return self._result(req_id, "quick_log", False, "agent must be text.")
+        duration = params.get("duration_minutes", 5)
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            duration = 5
+        repo_name = params.get("repo_name")
+        repo_branch = params.get("repo_branch")
+        github_url = params.get("github_url")
+        for fname, fval in (("repo_name", repo_name), ("repo_branch", repo_branch), ("github_url", github_url)):
+            if fval is not None and not isinstance(fval, str):
+                return self._result(req_id, "quick_log", False, f"{fname} must be text.")
+        try:
+            work = st.log(
+                title.strip(),
+                clean_summary,
+                topic=(topic or "").strip() or None,
+                agent=(agent or "").strip() or "Manual note",
+                duration_minutes=int(max(0, min(1440, duration))),
+                repo_name=(repo_name or "").strip() or None,
+                repo_branch=(repo_branch or "").strip() or None,
+                github_url=(github_url or "").strip() or None,
+            )
+        except store_module.TopicMuted as exc:
+            return self._result(req_id, "quick_log", False, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"quick_log failed: {exc}", self._err)
+            return self._result(req_id, "quick_log", False, str(exc) or "Could not save note.")
+        clean_work, _trunc = _sanitize_work(work)
+        return self._result(req_id, "quick_log", True, "Saved note.", work=clean_work)
 
     def _cmd_connector(self, req_id, cmd: str, params: dict) -> dict:
         conn = self._load_connect()
@@ -1807,12 +1889,15 @@ class Monitor:
         topic = params.get("topic")
         agent = params.get("agent")
         group = params.get("group")
+        query = params.get("query")
         if topic is not None and not isinstance(topic, str):
             return self._result(req_id, "export", False, "topic must be text.")
         if agent is not None and not isinstance(agent, str):
             return self._result(req_id, "export", False, "agent must be text.")
         if group is not None and not isinstance(group, str):
             return self._result(req_id, "export", False, "group must be text.")
+        if query is not None and not isinstance(query, str):
+            return self._result(req_id, "export", False, "query must be text.")
         raw_gnames = params.get("group_names")
         group_names = None
         if isinstance(raw_gnames, dict):
@@ -1825,7 +1910,7 @@ class Monitor:
         try:
             path = reports.export(
                 st, days=days, fmt=fmt, topic=topic, agent=agent, group=group,
-                group_names=group_names,
+                query=query, group_names=group_names,
             )
         except Exception as exc:  # noqa: BLE001
             log_diag(f"export failed: {exc}", self._err)
@@ -1847,7 +1932,8 @@ class Monitor:
         info = read_settings()
         return {
             "settings": {"retention_days": info["retention_days"],
-                         "agents_read_history": info["agents_read_history"]},
+                         "agents_read_history": info["agents_read_history"],
+                         "ui_mode": info["ui_mode"]},
             **self._topics_payload(),
             **self._topic_groups_payload(),
             **({"problem": clean_text(info["problem"], STR_CAPS["problem"])} if info["problem"] else {}),
@@ -2050,11 +2136,12 @@ class Monitor:
                             **self._settings_payload())
 
     def _cmd_settings(self, req_id, params: dict) -> tuple[dict, bool]:
-        """Read the settings, or write retention_days (and prune right away) and/or
-        agents_read_history.  Both values are checked before anything is written."""
+        """Read the settings, or write retention_days (and prune right away),
+        agents_read_history, and/or ui_mode. Values are checked before writing."""
         has_days = "retention_days" in params
         has_read = "agents_read_history" in params
-        if not has_days and not has_read:
+        has_mode = "ui_mode" in params
+        if not has_days and not has_read and not has_mode:
             return self._result(req_id, "settings", True, "Loaded settings.",
                                 **self._settings_payload()), False
         days = None
@@ -2067,12 +2154,18 @@ class Monitor:
         if has_read and not isinstance(read_history, bool):
             return self._result(req_id, "settings", False,
                                 "Assistants may read the history must be on or off."), False
+        mode = params.get("ui_mode")
+        if has_mode and (not isinstance(mode, str) or mode not in store_module.UI_MODES):
+            return self._result(req_id, "settings", False,
+                                "Experience mode must be everyday or developer."), False
 
         def change(data):
             if has_days:
                 data["retention_days"] = days
             if has_read:
                 data["agents_read_history"] = read_history
+            if has_mode:
+                data["ui_mode"] = mode
         try:
             write_config(change)
         except SettingsError as exc:

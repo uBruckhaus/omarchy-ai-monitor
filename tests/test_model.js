@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, REGEX_TOO_COMPLEX, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey, groupWorksByTopicCluster, clusterTopicStats})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, REGEX_TOO_COMPLEX, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey, groupWorksByTopicCluster, clusterTopicStats, safeRepoUrl, shortGitRange, formatHandoffText})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -329,3 +329,37 @@ const zeroStats = M.clusterTopicStats([
 assert.strictEqual(zeroStats.length, 2)
 assert.ok(Math.abs(zeroStats[0].share - 0.5) < 1e-6)
 assert.ok(Math.abs(zeroStats[1].share - 0.5) < 1e-6)
+
+// safeRepoUrl, shortGitRange, formatHandoffText (AI Journal Everyday/Developer modes)
+assert.strictEqual(M.safeRepoUrl("https://github.com/uBruckhaus/omarchy-ai-monitor"), "https://github.com/uBruckhaus/omarchy-ai-monitor")
+assert.strictEqual(M.safeRepoUrl("https://gitlab.com/org/repo/-/commit/abc1234"), "https://gitlab.com/org/repo/-/commit/abc1234")
+assert.strictEqual(M.safeRepoUrl("javascript:alert(1)"), "")
+assert.strictEqual(M.safeRepoUrl("https://evil.example/a/b"), "")
+assert.strictEqual(M.safeRepoUrl("https://github.com/a/b/../c"), "")
+
+assert.strictEqual(M.shortGitRange({ git_base_sha: "abcdef123456", git_head_sha: "9876543210ff" }), "abcdef1..9876543")
+assert.strictEqual(M.shortGitRange({ git_head_sha: "9876543210ff" }), "9876543")
+assert.strictEqual(M.shortGitRange({}), "")
+
+const sampleWork = {
+  title: "Plan summer trip",
+  topic: "Travel",
+  agent: "Claude",
+  summary: "Compared night trains from Munich to Rome.",
+  highlights: ["Booked flexible ticket", "Saved hotel shortlist"],
+  repo_name: "trip-notes",
+  repo_branch: "main",
+  git_base_sha: "1111111aaaa",
+  git_head_sha: "2222222bbbb",
+  github_url: "https://github.com/uBruckhaus/trip-notes",
+}
+const everydayHandoff = M.formatHandoffText(sampleWork, false)
+assert.ok(everydayHandoff.includes("Previous task: Plan summer trip [Travel] — via Claude"))
+assert.ok(everydayHandoff.includes("Summary: Compared night trains"))
+assert.ok(everydayHandoff.includes("- Booked flexible ticket"))
+assert.ok(!everydayHandoff.includes("Repository:"))
+assert.ok(!everydayHandoff.includes("https://github.com"))
+
+const devHandoff = M.formatHandoffText(sampleWork, true)
+assert.ok(devHandoff.includes("Repository: trip-notes @main (1111111..2222222)"))
+assert.ok(devHandoff.includes("Link: https://github.com/uBruckhaus/trip-notes"))

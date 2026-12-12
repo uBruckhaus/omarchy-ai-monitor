@@ -204,7 +204,7 @@ Ui.BarWidget {
       return root.t("tipWork", [w.title || root.t("untitled"), w.agent || root.t("unknownAgent")])
     })
     if (root.activeWorks.length > 3) lines.push(root.tn("tipMore", root.activeWorks.length - 3))
-    return "AI Monitor\n" + lines.join("\n")
+    return "AI Journal\n" + lines.join("\n")
   }
 
   // ------------------------------------------------------------------ helper process

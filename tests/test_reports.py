@@ -833,6 +833,24 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
         fallback_personal = reports.stats(_ReportOnlyStore(self.st), period="all", group="personal")
         self.assertEqual(fallback_personal["group_trend"], all_personal["group_trend"])
 
+    def test_export_respects_query_filter_for_markdown_and_csv(self):
+        self.st.log("Italian train trip", "Booked Munich to Rome night train.", topic="Travel", duration_minutes=15)
+        self.st.log("Private tax note", "Reviewed receipts.", topic="Finance", duration_minutes=45)
+        export_dir = os.path.join(self.tmp.name, "q_export")
+        md_path = reports.export(self.st, days=7, fmt="markdown", target_dir=export_dir, query="Rome")
+        with open(md_path, encoding="utf-8") as fh:
+            md_text = fh.read()
+        self.assertIn("Italian train trip", md_text)
+        self.assertNotIn("Private tax note", md_text)
+        self.assertIn("15 min", md_text)
+        self.assertNotIn("1 h 00 min", md_text)
+
+        csv_path = reports.export(self.st, days=7, fmt="csv", target_dir=export_dir, query="Rome")
+        with open(csv_path, encoding="utf-8") as fh:
+            csv_text = fh.read()
+        self.assertIn("Italian train trip", csv_text)
+        self.assertNotIn("Private tax note", csv_text)
+
 
 if __name__ == "__main__":
     unittest.main()

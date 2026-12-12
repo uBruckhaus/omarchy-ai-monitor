@@ -63,7 +63,7 @@ Item {
 
   FloatingWindow {
     id: window
-    title: "AI Monitor"
+    title: "AI Journal"
     color: Commons.Color.popups.background
     implicitWidth: root.initialWidth
     implicitHeight: root.initialHeight
@@ -83,7 +83,7 @@ Item {
       anchors.fill: parent
       anchors.margins: Style.spacing.popupPadding
       pluginId: "ubruckhaus.ai-monitor"
-      folderName: "AI Monitor"
+      folderName: "AI Journal"
       active: root.hostWidget ? root.hostWidget.screenshotKey : false
       panelOpen: window.visible
       returnFocus: root.view

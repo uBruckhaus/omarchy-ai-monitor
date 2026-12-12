@@ -1,29 +1,21 @@
-# AI Monitor
+# AI Journal
 
-An Omarchy bar widget that keeps a simple diary of the work your AI assistants
-do for you: writing and editing texts, research, planning, learning,
-translating, emails, spreadsheets, home automation, pictures, websites and more.
+> **Your private, plain-language journal of everything your AI assistants do for you.**
 
-![AI Monitor: Map, History with CSV export, custom group reporting in Stats, and Manage topic groups](preview.png)
+An Omarchy bar widget and pop-out window that keeps a clean, searchable diary of the work your AI assistants finish: writing and editing texts, research, planning, learning, translating, emails, spreadsheets, smart home, images, websites, and coding.
 
-**Made for everyone, not only for developers.** You don't need to know what
-an MCP server is or edit any settings file:
+![AI Journal: Today with Quick Note & Welcome, Searchable History, Drag-to-Connect Map, and Everyday / Developer Mode](preview.png)
 
-- **Connect by dragging.** Drag an agent onto AI Monitor in the middle of the
-  map. AI Monitor makes the change for you, and **Undo** puts it back.
-- **Custom reporting with your own topic groups.** Define your own groups with
-  custom colours, symbols, topic pins and matching rules, then slice your work
-  in **Stats** (daily/weekly group bars, period trends, Group × agent tables)
-  and **History** (group filter, **Sort now** banner, filtered Markdown & CSV
-  exports).
-- **Plain words.** Every finished task comes back as a short note: what was
-  done, a summary and how long it took. No code, no diffs.
-- **Private topics stay private.** In Settings → Topics you switch a topic
-  off, and AI Monitor stores nothing about it from then on.
-- **Where you want it.** A quick look from the bar, or the same pages as a
-  normal window that you move, tile or maximize.
-- **Built-in help in 8 languages**, with a 3-step start and a dedicated topic
-  groups guide.
+**Starts simple for everyone — grows with you when you want Developer power:**
+
+- **Analyze (Rules · Skills · MCPs · Token Impact):** Look inside your AI setup without opening a terminal. See what each assistant loads before your first message, what is inside every Skill (`SKILL.md`), Rule file, and MCP tool, and catch heavy rules or missing MCP commands — 100% read-only, never spawns third-party MCP servers, and never reads secret env values.
+- **Everyday Mode (default):** Plain words, zero jargon. See what your AI assistants finished today, log quick notes from browser AIs (ChatGPT, Claude, Gemini web), search past notes in an instant, and copy a clean recap to continue in another AI chat. No tokens, regexes, or Git noise in your way.
+- **Developer Mode (1-click switch in Settings):** Unlock token & cost breakdowns, Group × Agent matrices, CSV exports, custom regex topic rules, and optional Git/GitHub repository, branch, commit range (`base..head`), and clickable GitHub links.
+- **Connect by dragging (or 1 click):** Click **Connect detected assistants** on the Welcome card, or drag an agent onto **AI Journal** in the middle of the Map. AI Journal updates the config safely, saves a backup, and **Undo** puts it back.
+- **Copy for another AI:** Never re-explain your work when switching assistants. One click on any task card copies a clean handoff recap ready to paste into any chat.
+- **Private topics stay private:** Switch any topic off in Settings → Topics and AI Journal stores nothing about it from then on. Everything stays 100% local on your machine.
+- **Where you want it:** A quick look from the bar, or the same pages as a normal window you can move, tile, or maximize.
+- **Built-in help in 8 languages** (English, German, French, Spanish, Italian, Portuguese, Dutch, Polish).
 
 | Map & Today | Custom group Stats | History & CSV | Settings & Topics |
 |---|---|---|---|
@@ -33,30 +25,42 @@ an MCP server is or edit any settings file:
 
 ### What it is
 
-When an AI assistant finishes a task, it writes a short note into AI Monitor:
+When an AI assistant finishes a task, it writes a short note into AI Journal:
 what it did, a short summary and how long it took. For example
 “Write the newsletter”, “Plan the holiday trip”, “Research e-bikes” or
-“Fix the website”. A click on the bar icon shows these notes:
+“Fix the website”. You can also log quick notes by hand for browser AIs like
+ChatGPT, Claude, or Gemini web. A click on the bar icon shows these notes:
 
-- **Map**: AI Monitor in the middle, your AI agents around it. A line means
-  the agent is connected. An agent that is working right now glows green;
+- **Today**: the tasks running now (with a clock), today's finished tasks, a
+  **+ Quick note** button for browser AIs, and a 1-click **Welcome** card when
+  no assistant is connected yet. Click any card to see its full summary,
+  highlights, and **Copy for another AI** (plus Git repository / branch /
+  commit range and GitHub link in Developer mode).
+- **History**: earlier days with instant **plain-text search** (across titles,
+  summaries, highlights, topics, assistants, and repository names) plus time
+  span, group, topic and agent filters. A bar under each day shows when the work
+  happened, one colour per agent. Each card's topic chip shows its group colour
+  and opens **Put into group…** to pin the topic; uncategorised topics appear in
+  a **Sort now** banner. *Copy as text* puts the list shown on the clipboard;
+  *Save* (Markdown, with a *By group* summary) and (in Developer mode)
+  *Export CSV* (all rows of the range up to 50,000, oldest first) both follow
+  the active view filters and write into `~/Documents/AI Monitor`.
+- **Map**: AI Journal in the middle, your AI assistants around it. A line means
+  the assistant is connected. An assistant that is working right now glows green;
   point at it to see its task.
-- **Today**: the tasks running now (with a clock) and today's finished tasks.
-  Click a card to see the whole summary and its highlights.
-- **History**: earlier days, with time span, group, topic and agent filters. A bar
-  under each day shows when the work happened, one colour per agent. Each card's
-  topic chip shows its group colour and opens **Put into group…** to pin the
-  topic; uncategorised topics of all time appear in a **Sort now** banner.
-  *Copy as text* puts the list shown on the clipboard; *Save* (Markdown, with a
-  *By group* summary) and *Export CSV* (all rows of the range up to 50,000,
-  oldest first) both follow the active view filters (time span, group, topic and
-  agent) and write into `~/Documents/AI Monitor`.
 - **Stats**: how many tasks and how much time, per agent, per topic, per group
   and per payment type (subscriptions with their plan, e.g. “covered by your
   subscription (Claude Max)”), for 7 days, 30 days or everything kept, with an
   optional group filter. Includes a daily stacked chart (coloured by agent or by
   group), expandable *By group* totals, *Groups by week*, *This period vs last*
-  and a *Group × agent* table.
+  and (in Developer mode) a *Group × agent* table.
+- **Analyze**: a 100% read-only inspector of your **Rules** (`CLAUDE.md`,
+  `GEMINI.md`, `AGENTS.md`, etc.), **Skills** (`SKILL.md` across `~/.agents`,
+  `~/.claude`, `~/.gemini`, `~/.codex`, `~/.pi`), and **MCP tools**. Explains
+  always-on vs on-demand token weight per assistant, shows what is inside each
+  rule/skill/MCP (headings, descriptions, local vs remote, missing commands,
+  env key names only — never secret values), and surfaces actionable health
+  tips.
 
 The bar icon turns green while an agent is working; its tooltip names the task
 and the agent.
@@ -164,6 +168,11 @@ panel says so.
 
 Settings:
 
+- **Experience mode**: **Everyday** (default — clean plain-language journal,
+  hides tokens, CSV export, Group × agent matrix, and Git details) or
+  **Developer** (adds tokens/costs, CSV export, Group × agent matrix, and
+  optional Git/GitHub repository context). Stored under `ui_mode` in
+  `~/.config/ai-monitor/config.json` (shared with Maprisma AI Journal).
 - **Language**: system or one of the eight.
 - **Keep history**: 30, 90 or 365 days, or forever. A shorter choice deletes
   older finished tasks right away.
@@ -243,7 +252,8 @@ the clipboard (text is passed on stdin, never on a command line).
 | file names in `~/.config/omarchy/theme-manager` and `~/.local/state/omarchy/toggles/hypr` | while the bar runs (the folders are watched) | whether the panel should be see-through (only the names `popup-glass`, `window-glassy.lua`, `window-opaque.lua`; no content) |
 | `PATH` and the agents' own folders (`~/.claude`, `~/.gemini/antigravity-cli`, `~/.config/opencode`, `~/.copilot`, `~/.lmstudio`, `~/.codex`, `~/.config/goose`, `~/.pi/agent`, plus any data folders declared by trusted Maprisma add-ons) | while the panel is open | is the agent installed? |
 | `~/.local/lib/maprisma/addons/agent-*/agent.toml` and `/usr/share/maprisma/addons/agent-*/agent.toml` (max 64 KiB each, non-symlink regular files owned by your account or root inside non-group/other-writable directories) | while the panel is open, and when changing agent connections or billing | discovers installed Maprisma agent add-ons dynamically (only `[mcp]` path/format/key/shape/write under `~` or `$XDG_CONFIG_HOME`, `command`, `name`/`label`, and `data`) |
-| every agent MCP config and rule file in the table below (up to 8 MiB for `~/.claude.json`, 1 MiB for the others) | **only while the panel is open** (when it opens, and at most once a minute when the panel refreshes), and on Connect, Disconnect and Undo | is the `ai-monitor` entry and the rule block there? Nothing else from these files is kept, shown or exported. (`~/.claude/settings.json` is not read while the panel is open; it is read and updated only on Connect, Disconnect and Undo for Claude Code.) |
+| User skill folders (`~/.agents/skills`, `~/.claude/skills`, `~/.gemini/skills`, `~/.gemini/antigravity-cli/skills`, `~/.codex/skills`, `~/.pi/agent/skills` — `SKILL.md` up to 256 KiB each, non-escaping symlinks only) | **only when you open the Analyze tab** (or press Refresh scan) | read-only inspection of skill names, descriptions, headings and estimated token weight (never executes scripts; `redact_secrets()` applied) |
+| every agent MCP config and rule file in the table below (up to 8 MiB for `~/.claude.json`, 1 MiB for the others) | **only while the panel is open** (when it opens, and at most once a minute when the panel refreshes), on **Analyze** scan, and on Connect, Disconnect and Undo | is the `ai-monitor` entry and the rule block there, plus read-only Analyze inspection of rule size/headings and MCP server names/transports/env key names (never reads or displays env values, headers, or URL credentials; never spawns MCP binaries). (`~/.claude/settings.json` is not read while the panel is open; it is read and updated only on Connect, Disconnect and Undo for Claude Code.) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | on Connect, Disconnect and Undo | what the last changes were |
 
 **Files it changes, and when**
@@ -254,7 +264,7 @@ the clipboard (text is passed on stdin, never on a command line).
 | `~/.config/ai-monitor/config.json` (+ `.lock`) | only when you change Keep history or an agent's payment type, switch a topic on or off, edit topic groups, or switch Assistants may read the history | written atomically under an exclusive file lock (`config.json.lock`, 0600, max 64 KiB); a damaged file, or one other accounts can change, is never overwritten. `muted_topics`: up to 100 topics, stored in lower case with single spaces (60 characters at most) |
 | `~/.local/share/ai-monitor/connect-undo.json`, `connect-state.json` | only on Connect, Disconnect and Undo | the last 20 changes, and what Connect created (0600) |
 | `~/Documents/AI Monitor/ai-monitor-<date>.md` (or `.csv`) | only when you press Save or Export CSV | the folder is created (or set to) 0700, the file 0600 |
-| `~/Pictures/AI Monitor/<timestamp>.png` (and optional `.txt` note), staged via `$XDG_RUNTIME_DIR/ubruckhaus.ai-monitor-shot` | only when **Settings → F12 takes a screenshot** is switched on (off by default) and you press **F12** | captures the open panel or window via `shot_save.py` |
+| `~/Pictures/AI Journal/<timestamp>.png` (and optional `.txt` note), staged via `$XDG_RUNTIME_DIR/ubruckhaus.ai-monitor-shot` | only when **Settings → F12 takes a screenshot** is switched on (off by default) and you press **F12** | captures the open panel or window via `shot_save.py` |
 | the agent settings and rule files below, and `<file>.ai-monitor.bak` next to each | **only on Connect, Disconnect and Undo**, for that one agent | see below |
 
 Nothing else is written. Language, corners, the panel's size and position and
@@ -263,7 +273,7 @@ plugins” cards open `https://plugins.omarchy.org/…` in your browser only whe
 you click one.
 
 **The window** (*Open in window*) is a normal window of the shell (title “AI
-Monitor”). While it is open, AI Monitor reads exactly what it reads while the
+Journal”). While it is open, AI Journal reads exactly what it reads while the
 panel is open (the rows marked “while the panel is open” above apply to the
 window too); the only thing it adds is its size, saved as `windowWidth` and
 `windowHeight` in the widget's entry in the shell settings. To bring an open
@@ -327,8 +337,9 @@ for Claude Code):
   (Settings → Assistants may read the history): tools `work_list`,
   `work_report`, resources `aimonitor://active`, `aimonitor://recent`, prompt
   `work_digest`.
-- **Files**:
-  - `scripts/store.py`: SQLite store (schema v3, additive migrations).
+- **Store** (`scripts/store.py`): SQLite store (schema v4, additive migrations;
+  optional `repo_name`, `repo_branch`, `git_base_sha`, `git_head_sha`,
+  `github_url` validated to `https://github.com|gitlab.com|codeberg.org`).
   - `scripts/connect.py`: Connect, Disconnect, Undo and the copy guides.
   - `scripts/reports.py`: today, history, stats and export.
   - `scripts/monitor.py`: the panel's helper (JSON lines on stdin/stdout).

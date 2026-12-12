@@ -168,6 +168,10 @@ _MODEL = _s(80, "Model name, if known.")
 _TAGS = _l(12, 40, "Short keywords.")
 _HIGHLIGHTS = _l(12, 200, "1-5 short plain-language bullets of what was achieved.")
 _DAYS = _i(1, 365, "How many days back (default 7).")
+_REPO_NAME = _s(120, "Optional repository or project name (Developer mode), e.g. 'omarchy-ai-monitor'.")
+_REPO_BRANCH = _s(120, "Optional git branch name (Developer mode), e.g. 'main'.")
+_GIT_SHA = _s(40, "Optional git commit SHA (7-40 hex chars, Developer mode).")
+_GITHUB_URL = _s(300, "Optional https:// GitHub, GitLab, or Codeberg URL (Developer mode).")
 
 TOOLS = [
     {
@@ -183,6 +187,11 @@ TOOLS = [
             "model": _MODEL,
             "language": _s(16, "Language of the texts, e.g. 'en' or 'de'."),
             "tags": _TAGS,
+            "repo_name": _REPO_NAME,
+            "repo_branch": _REPO_BRANCH,
+            "git_base_sha": _GIT_SHA,
+            "git_head_sha": _GIT_SHA,
+            "github_url": _GITHUB_URL,
         },
         "required": ["title"],
         "read_only": False,
@@ -221,6 +230,11 @@ TOOLS = [
             "input_tokens": _IN_TOK,
             "output_tokens": _OUT_TOK,
             "cost_usd": _COST,
+            "repo_name": _REPO_NAME,
+            "repo_branch": _REPO_BRANCH,
+            "git_base_sha": _GIT_SHA,
+            "git_head_sha": _GIT_SHA,
+            "github_url": _GITHUB_URL,
         },
         "required": ["summary"],
         "read_only": False,
@@ -244,6 +258,11 @@ TOOLS = [
             "input_tokens": _IN_TOK,
             "output_tokens": _OUT_TOK,
             "cost_usd": _COST,
+            "repo_name": _REPO_NAME,
+            "repo_branch": _REPO_BRANCH,
+            "git_base_sha": _GIT_SHA,
+            "git_head_sha": _GIT_SHA,
+            "github_url": _GITHUB_URL,
         },
         "required": ["title", "summary"],
         "read_only": False,
@@ -771,9 +790,9 @@ class MCPServer:
             raise _ProtocolError(INTERNAL_ERROR, "AI Monitor storage is unavailable")
         try:
             if uri == "aimonitor://active":
-                payload = {"works": self.store.active()}
+                payload = {"works": [_public_read_work(w) for w in self.store.active()]}
             else:
-                payload = {"works": self.store.list(days=365, status="done", limit=RECENT_LIMIT)}
+                payload = {"works": [_public_read_work(w) for w in self.store.list(days=365, status="done", limit=RECENT_LIMIT)]}
         except Exception as exc:  # noqa: BLE001
             log_error("resources/read failed: %s: %s" % (type(exc).__name__, exc))
             raise _ProtocolError(INTERNAL_ERROR, "Could not read the work log") from None
@@ -831,12 +850,21 @@ class MCPServer:
 
     # ---- tools
 
+    @staticmethod
+    def _git_kwargs(a):
+        out = {}
+        for k in ("repo_name", "repo_branch", "git_base_sha", "git_head_sha", "github_url"):
+            if a.get(k) is not None:
+                out[k] = a.get(k)
+        return out
+
     def _tool_work_start(self, a):
         work = self.store.start(
             a["title"], topic=a.get("topic"), description=a.get("description"),
             agent=a.get("agent") or self.client_name, model=a.get("model"),
             client=self.client_label, language=a.get("language"), tags=a.get("tags"),
-            owner_pid=self.owner_pid, owner_starttime=self.owner_starttime)
+            owner_pid=self.owner_pid, owner_starttime=self.owner_starttime,
+            **self._git_kwargs(a))
         text = ("Started work %s: %s\nCall work_finish with work_id \"%s\" and a plain-language "
                 "summary when the task is done." % (work.get("id"), work.get("title"), work.get("id")))
         return _tool_ok(text, _own_work(work))
@@ -858,7 +886,8 @@ class MCPServer:
             outcome=a.get("outcome", "done"), duration_minutes=a.get("duration_minutes"),
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
             cost_usd=a.get("cost_usd"), owner_pid=self.owner_pid,
-            owner_starttime=self.owner_starttime)
+            owner_starttime=self.owner_starttime,
+            **self._git_kwargs(a))
         text = "Finished work %s: %s (%s, %s)." % (
             work.get("id"), work.get("title"), work.get("outcome"),
             _format_duration(work.get("active_seconds")))
@@ -878,7 +907,8 @@ class MCPServer:
             model=a.get("model"), client=self.client_label, started_at=started_at,
             duration_minutes=a.get("duration_minutes", 5), tags=a.get("tags"),
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
-            cost_usd=a.get("cost_usd"))
+            cost_usd=a.get("cost_usd"),
+            **self._git_kwargs(a))
         text = "Logged work %s: %s." % (work.get("id"), work.get("title"))
         return _tool_ok(text, _own_work(work))
 
@@ -903,9 +933,16 @@ class MCPServer:
     def _tool_work_list(self, a):
         days = a.get("days", 7)
         group = self._resolve_group_arg(a.get("group"))
-        works = self.store.list(
-            days=days, topic=a.get("topic"), agent=a.get("agent"), group=group,
-            status=a.get("status", "all"), query=a.get("query"), limit=a.get("limit", 20))
+        try:
+            raw_works = self.store.list(
+                days=days, topic=a.get("topic"), agent=a.get("agent"), group=group,
+                status=a.get("status", "all"), query=a.get("query"), limit=a.get("limit", 20),
+                include_repo=False)
+        except TypeError:
+            raw_works = self.store.list(
+                days=days, topic=a.get("topic"), agent=a.get("agent"), group=group,
+                status=a.get("status", "all"), query=a.get("query"), limit=a.get("limit", 20))
+        works = [_public_read_work(w) for w in raw_works]
         structured = _cap_structured({"works": works})
         return _tool_ok(_format_list(structured.get("works", []), days), structured)
 
@@ -933,6 +970,14 @@ NOT_RECORDED_TEXT = ("Not recorded: the user switched this topic off. Carry on w
 
 # Copied from the user's settings into each work; not echoed back to the agent.
 _PRIVATE_WORK_KEYS = ("billing", "billing_plan", "group")
+# Optional Git/GitHub fields: never disclosed in cross-assistant history reads.
+_GIT_WORK_KEYS = ("repo_name", "repo_branch", "git_base_sha", "git_head_sha", "github_url")
+
+
+def _public_read_work(work):
+    if not isinstance(work, dict):
+        return work
+    return {k: v for k, v in work.items() if k not in _GIT_WORK_KEYS}
 
 
 def _own_work(work):

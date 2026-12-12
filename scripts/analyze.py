@@ -1,0 +1,570 @@
+"""AI Journal read-only setup analyzer (Rules, Skills, MCP servers).
+
+Statically inspects the user's own AI assistant rules, skills (SKILL.md), and
+MCP server configurations to explain what each assistant loads on startup, what
+is inside each skill/rule/MCP, and its estimated token overhead.
+
+Security & privacy guarantees:
+- Python 3 standard library only. Zero network, zero subprocesses.
+- Never spawns third-party MCP servers or executes skill scripts.
+- Strictly bounded file sizes and entry counts.
+- Never reads or returns MCP env values, HTTP headers, or URL credentials/queries;
+  only env key names and remote hostnames are reported.
+- Every user-visible text snippet passes through store.redact_secrets() and
+  plain-text sanitization.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tomllib
+from urllib.parse import urlsplit
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import store as store_module  # noqa: E402
+
+__all__ = ["analyze_setup", "estimate_tokens"]
+
+MAX_RULE_BYTES = 256 * 1024
+MAX_SKILL_BYTES = 256 * 1024
+MAX_CONFIG_BYTES = 1024 * 1024
+MAX_CLAUDE_JSON_BYTES = 8 * 1024 * 1024
+
+MAX_RULES = 20
+MAX_SKILLS = 120
+MAX_MCPS = 60
+MAX_HEADINGS = 10
+MAX_TIPS = 12
+MAX_ENV_KEYS = 12
+MCP_EST_TOKENS_PER_SERVER = 1500
+
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,3}\s+(.+?)\s*#*\s*$")
+_FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
+_FM_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+
+
+def estimate_tokens(text: str | None) -> int:
+    """Rough ~4 chars/token estimate for plain-language context weight."""
+    if not isinstance(text, str) or not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _euid() -> int:
+    return os.geteuid()
+
+
+def _home_dir(home: str | None = None) -> str:
+    return os.path.realpath(home or os.path.expanduser("~"))
+
+
+def _xdg_config(home: str) -> str:
+    raw = os.environ.get("XDG_CONFIG_HOME")
+    if raw and os.path.isabs(raw):
+        return raw
+    return os.path.join(home, ".config")
+
+
+def _clean_plain(text, cap: int = 240) -> str:
+    return store_module.sanitize_text(text, cap, multiline=False)
+
+
+def _is_within(path: str, allowed_roots: tuple[str, ...]) -> bool:
+    rp = os.path.realpath(path)
+    for root in allowed_roots:
+        rr = os.path.realpath(root)
+        if rp == rr or rp.startswith(rr + os.sep):
+            return True
+    return False
+
+
+def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]) -> str | None:
+    """Read a regular UTF-8 file safely with full-path root, owner, symlink, and non-blocking FIFO checks."""
+    if not allowed_roots or not _is_within(path, allowed_roots):
+        return None
+    target = os.path.realpath(path)
+    try:
+        lst = os.lstat(target)
+    except OSError:
+        return None
+    if not stat.S_ISREG(lst.st_mode):
+        return None
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_uid not in (_euid(), 0):
+            return None
+        if st.st_size > max_bytes:
+            return None
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _extract_headings(body: str) -> list[str]:
+    out: list[str] = []
+    in_fence = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = _HEADING_RE.match(line)
+        if m:
+            cleaned = _clean_plain(m.group(1), 90)
+            if cleaned:
+                out.append(cleaned)
+                if len(out) >= MAX_HEADINGS:
+                    break
+    return out
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Minimal safe YAML-like frontmatter parser (no external yaml dependency)."""
+    m = _FRONTMATTER_RE.match(text)
+    if not m:
+        return {}, text
+    raw_fm = m.group(1)
+    body = text[m.end():]
+    meta: dict[str, str] = {}
+    current_key: str | None = None
+    buf: list[str] = []
+
+    def flush():
+        if current_key is not None:
+            meta[current_key] = " ".join(x.strip() for x in buf if x.strip()).strip()
+
+    for line in raw_fm.splitlines():
+        if current_key is not None and (line.startswith("  ") or line.startswith("\t")):
+            buf.append(line.strip())
+            continue
+        kv = _FM_KV_RE.match(line)
+        if kv:
+            flush()
+            current_key = kv.group(1).lower()
+            val = kv.group(2).strip()
+            if val in ("|", ">", "|-", ">-"):
+                buf = []
+            else:
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                buf = [val]
+        else:
+            flush()
+            current_key = None
+            buf = []
+    flush()
+    return meta, body
+
+
+def _display_path(path: str, home: str) -> str:
+    if path == home:
+        return "~"
+    if path.startswith(home + os.sep):
+        return "~/" + path[len(home) + 1:]
+    return path
+
+
+def _scan_rules(home: str, xdg: str) -> list[dict]:
+    candidates = [
+        ("Claude Code", ["Claude Code"], os.path.join(home, ".claude", "CLAUDE.md")),
+        ("Antigravity & Gemini", ["Antigravity", "Gemini CLI"], os.path.join(home, ".gemini", "GEMINI.md")),
+        ("OpenCode", ["OpenCode"], os.path.join(xdg, "opencode", "AGENTS.md")),
+        ("GitHub Copilot CLI", ["GitHub Copilot CLI"], os.path.join(home, ".copilot", "copilot-instructions.md")),
+        ("Codex", ["Codex"], os.path.join(home, ".codex", "AGENTS.md")),
+        ("Goose", ["Goose"], os.path.join(xdg, "goose", ".goosehints")),
+        ("Pi", ["Pi"], os.path.join(home, ".pi", "agent", "AGENTS.md")),
+    ]
+    rules: list[dict] = []
+    seen_real: set[str] = set()
+    allowed_roots = (home, xdg)
+    for label, agents, path in candidates:
+        if len(rules) >= MAX_RULES:
+            break
+        text = _read_safe_text(path, MAX_RULE_BYTES, allowed_roots=allowed_roots)
+        if text is None:
+            continue
+        rp = os.path.realpath(path)
+        if rp in seen_real:
+            continue
+        seen_real.add(rp)
+        lines = text.count("\n") + (1 if text else 0)
+        tokens = estimate_tokens(text)
+        headings = _extract_headings(text)
+        level = "heavy" if lines > 200 or tokens > 3000 else ("moderate" if lines > 80 or tokens > 1000 else "light")
+        rules.append({
+            "id": rp,
+            "name": _clean_plain(os.path.basename(path), 60),
+            "label": _clean_plain(label, 60),
+            "agents": agents,
+            "path": _clean_plain(_display_path(path, home), 200),
+            "lines": lines,
+            "always_tokens": tokens,
+            "level": level,
+            "headings": headings,
+        })
+    rules.sort(key=lambda r: (-r["always_tokens"], r["label"]))
+    return rules
+
+
+def _scan_skills(home: str) -> list[dict]:
+    roots = [
+        ("Shared", os.path.join(home, ".agents", "skills")),
+        ("Claude Code", os.path.join(home, ".claude", "skills")),
+        ("Antigravity", os.path.join(home, ".gemini", "antigravity-cli", "skills")),
+        ("Gemini CLI", os.path.join(home, ".gemini", "skills")),
+        ("Codex", os.path.join(home, ".codex", "skills")),
+        ("Pi", os.path.join(home, ".pi", "agent", "skills")),
+    ]
+    by_real: dict[str, dict] = {}
+    name_to_reals: dict[str, set[str]] = {}
+    allowed_roots = (home,)
+
+    for agent_label, root in roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            entries = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for entry in entries[: MAX_SKILLS * 2]:
+            if entry.startswith("."):
+                continue
+            skill_dir = os.path.join(root, entry)
+            try:
+                if not os.path.isdir(skill_dir):
+                    continue
+            except OSError:
+                continue
+            if not _is_within(skill_dir, allowed_roots):
+                continue
+            real_dir = os.path.realpath(skill_dir)
+            skill_md = os.path.join(real_dir, "SKILL.md")
+            if real_dir in by_real:
+                if agent_label not in by_real[real_dir]["agents"]:
+                    by_real[real_dir]["agents"].append(agent_label)
+                continue
+            if len(by_real) >= MAX_SKILLS:
+                continue
+            text = _read_safe_text(skill_md, MAX_SKILL_BYTES, allowed_roots=allowed_roots)
+            if text is None:
+                continue
+            meta, body = _parse_frontmatter(text)
+            raw_name = meta.get("name") or entry
+            raw_desc = meta.get("description") or ""
+            # Estimate always-on tokens BEFORE display truncation so oversized descriptions are caught.
+            always_tokens = estimate_tokens(raw_name + "\n" + raw_desc) + 12
+            ondemand_tokens = estimate_tokens(body)
+            name = _clean_plain(raw_name, 60) or _clean_plain(entry, 60)
+            desc = _clean_plain(raw_desc, 300)
+            extras = [
+                sub for sub in ("scripts", "references", "assets")
+                if os.path.isdir(os.path.join(real_dir, sub))
+            ]
+            headings = _extract_headings(body)
+            level = "heavy" if always_tokens > 140 else ("moderate" if always_tokens > 85 else "light")
+            item = {
+                "id": _clean_plain(name.lower() + ":" + os.path.basename(real_dir), 80),
+                "name": name,
+                "description": desc,
+                "agents": [agent_label],
+                "path": _clean_plain(_display_path(real_dir, home), 200),
+                "always_tokens": always_tokens,
+                "ondemand_tokens": ondemand_tokens,
+                "level": level,
+                "extras": extras,
+                "headings": headings,
+                "shadowed": False,
+            }
+            by_real[real_dir] = item
+            name_to_reals.setdefault(name.lower(), set()).add(real_dir)
+
+    for reals in name_to_reals.values():
+        if len(reals) > 1:
+            for rd in reals:
+                by_real[rd]["shadowed"] = True
+
+    skills = list(by_real.values())
+    skills.sort(key=lambda s: (-s["always_tokens"], s["name"].lower()))
+    return skills
+
+
+def _remote_host(url: str) -> str:
+    try:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return ""
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = parsed.hostname
+    if port:
+        return f"{parsed.scheme}://{host}:{port}"
+    return f"{parsed.scheme}://{host}"
+
+
+def _command_exists(cmd: str) -> bool | None:
+    if not cmd:
+        return None
+    if os.path.isabs(cmd) or os.sep in cmd:
+        expanded = os.path.expanduser(cmd)
+        return os.path.isfile(expanded) and os.access(expanded, os.X_OK)
+    return shutil.which(cmd) is not None
+
+
+def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict | None:
+    if not isinstance(name, str) or not name.strip() or not isinstance(cfg, dict):
+        return None
+    if cfg.get("enabled") is False or cfg.get("disabled") is True:
+        return None
+    clean_name = _clean_plain(name, 60)
+    if not clean_name:
+        return None
+    url = cfg.get("url") or cfg.get("serverUrl") or cfg.get("httpUrl")
+    cmd_raw = cfg.get("command")
+    if isinstance(cmd_raw, list) and cmd_raw:
+        cmd_str = str(cmd_raw[0])
+    elif isinstance(cmd_raw, str):
+        cmd_str = cmd_raw.strip()
+    else:
+        cmd_str = ""
+
+    if isinstance(url, str) and url.strip():
+        transport = "remote"
+        host = _clean_plain(_remote_host(url), 120)
+        cmd_display = ""
+        cmd_found = None
+    else:
+        transport = "local"
+        host = ""
+        cmd_found = _command_exists(cmd_str) if cmd_str else None
+        cmd_display = _clean_plain(_display_path(cmd_str, home), 120) if cmd_str else ""
+
+    env_obj = cfg.get("env")
+    env_keys: list[str] = []
+    if isinstance(env_obj, dict):
+        for k in sorted(env_obj.keys())[:MAX_ENV_KEYS]:
+            ck = _clean_plain(str(k), 60)
+            if ck:
+                env_keys.append(ck)
+
+    return {
+        "name": clean_name,
+        "agents": [agent_label],
+        "transport": transport,
+        "command": cmd_display,
+        "command_found": cmd_found,
+        "remote_host": host,
+        "env_keys": env_keys,
+        "est_tokens": MCP_EST_TOKENS_PER_SERVER,
+    }
+
+
+def _scan_mcps(home: str, xdg: str) -> list[dict]:
+    json_sources = [
+        ("Claude Code", os.path.join(home, ".claude.json"), "mcpServers", MAX_CLAUDE_JSON_BYTES),
+        ("Antigravity", os.path.join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ("Gemini CLI", os.path.join(home, ".gemini", "settings.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ("OpenCode", os.path.join(xdg, "opencode", "opencode.json"), "mcp", MAX_CONFIG_BYTES),
+        ("GitHub Copilot CLI", os.path.join(home, ".copilot", "mcp-config.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ("LM Studio", os.path.join(home, ".lmstudio", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+        ("Pi", os.path.join(home, ".pi", "agent", "mcp.json"), "mcpServers", MAX_CONFIG_BYTES),
+    ]
+    merged: dict[tuple[str, str, str, str], dict] = {}
+    allowed_roots = (home, xdg)
+
+    def record(entry: dict | None):
+        if entry is None:
+            return
+        # Merge only equivalent configurations (same name, transport, command/host).
+        key = (entry["name"].lower(), entry["transport"], entry["command"], entry["remote_host"])
+        if key in merged:
+            existing = merged[key]
+            for a in entry["agents"]:
+                if a not in existing["agents"]:
+                    existing["agents"].append(a)
+            for k in entry["env_keys"]:
+                if k not in existing["env_keys"] and len(existing["env_keys"]) < MAX_ENV_KEYS:
+                    existing["env_keys"].append(k)
+            if existing["command_found"] is None and entry["command_found"] is not None:
+                existing["command_found"] = entry["command_found"]
+        elif len(merged) < MAX_MCPS:
+            merged[key] = entry
+
+    for agent_label, path, section_key, cap in json_sources:
+        raw = _read_safe_text(path, cap, allowed_roots=allowed_roots)
+        if raw is None:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        section = data.get(section_key) if isinstance(data, dict) else None
+        if not isinstance(section, dict):
+            continue
+        for name, cfg in section.items():
+            record(_parse_mcp_entry(name, cfg, agent_label, home))
+
+    # Codex TOML (~/.codex/config.toml -> [mcp_servers.<name>])
+    codex_raw = _read_safe_text(os.path.join(home, ".codex", "config.toml"), MAX_CONFIG_BYTES, allowed_roots=allowed_roots)
+    if codex_raw is not None:
+        try:
+            codex_data = tomllib.loads(codex_raw)
+        except ValueError:
+            codex_data = {}
+        servers = codex_data.get("mcp_servers") if isinstance(codex_data, dict) else None
+        if isinstance(servers, dict):
+            for name, cfg in servers.items():
+                record(_parse_mcp_entry(name, cfg, "Codex", home))
+
+    mcps = list(merged.values())
+    mcps.sort(key=lambda m: (m["command_found"] is not False, -len(m["agents"]), m["name"].lower()))
+    return mcps
+
+
+def _build_assistants_summary(rules: list[dict], skills: list[dict], mcps: list[dict]) -> list[dict]:
+    names: set[str] = set()
+    for r in rules:
+        names.update(r["agents"])
+    for m in mcps:
+        names.update(m["agents"])
+    for s in skills:
+        for a in s["agents"]:
+            if a != "Shared":
+                names.add(a)
+    if not names and skills:
+        names.add("Shared")
+
+    shared_skills = [s for s in skills if "Shared" in s["agents"]]
+    out: list[dict] = []
+    for name in sorted(names):
+        r_tok = sum(r["always_tokens"] for r in rules if name in r["agents"])
+        s_seen = {s["id"]: s for s in shared_skills}
+        for s in skills:
+            if name in s["agents"]:
+                s_seen[s["id"]] = s
+        s_tok = sum(s["always_tokens"] for s in s_seen.values())
+        m_list = [m for m in mcps if name in m["agents"]]
+        m_tok = sum(m["est_tokens"] for m in m_list)
+        total = r_tok + s_tok + m_tok
+        level = "heavy" if total >= 12000 else ("moderate" if total >= 4000 else "light")
+        out.append({
+            "name": name,
+            "rules_tokens": r_tok,
+            "skills_count": len(s_seen),
+            "skills_always_tokens": s_tok,
+            "mcp_count": len(m_list),
+            "mcp_est_tokens": m_tok,
+            "total_always_tokens": total,
+            "level": level,
+        })
+    out.sort(key=lambda a: (-a["total_always_tokens"], a["name"].lower()))
+    return out
+
+
+def _build_tips(rules: list[dict], skills: list[dict], mcps: list[dict], assistants: list[dict]) -> list[dict]:
+    tips: list[dict] = []
+
+    missing_mcps = [m["name"] for m in mcps if m["command_found"] is False]
+    if missing_mcps:
+        tips.append({
+            "kind": "warn",
+            "code": "missing_mcp",
+            "count": len(missing_mcps),
+            "items": missing_mcps[:5],
+        })
+
+    big_rules = [r for r in rules if r["lines"] > 200]
+    if big_rules:
+        tips.append({
+            "kind": "tip",
+            "code": "large_rules",
+            "count": len(big_rules),
+            "items": [f'{r["label"]} ({r["lines"]} lines)' for r in big_rules[:3]],
+        })
+
+    long_skills = [s for s in skills if s["always_tokens"] > 140]
+    if long_skills:
+        tips.append({
+            "kind": "tip",
+            "code": "long_skill_desc",
+            "count": len(long_skills),
+            "items": [s["name"] for s in long_skills[:4]],
+        })
+
+    shadowed = sorted({s["name"] for s in skills if s.get("shadowed")})
+    if shadowed:
+        tips.append({
+            "kind": "warn",
+            "code": "duplicate_skills",
+            "count": len(shadowed),
+            "items": shadowed[:4],
+        })
+
+    heavy_assistants = [a for a in assistants if a["level"] == "heavy"]
+    if heavy_assistants:
+        tips.append({
+            "kind": "warn",
+            "code": "heavy_startup",
+            "count": len(heavy_assistants),
+            "items": [f'{a["name"]} (~{a["total_always_tokens"]} tok)' for a in heavy_assistants[:3]],
+        })
+
+    return tips[:MAX_TIPS]
+
+
+def analyze_setup(*, home: str | None = None, xdg_config: str | None = None) -> dict:
+    """Inspect rules, skills, and MCP servers read-only and return a clean summary."""
+    resolved_home = _home_dir(home)
+    resolved_xdg = os.path.realpath(xdg_config) if xdg_config else _xdg_config(resolved_home)
+
+    rules = _scan_rules(resolved_home, resolved_xdg)
+    skills = _scan_skills(resolved_home)
+    mcps = _scan_mcps(resolved_home, resolved_xdg)
+    assistants = _build_assistants_summary(rules, skills, mcps)
+    tips = _build_tips(rules, skills, mcps, assistants)
+
+    return {
+        "rules": rules,
+        "skills": skills,
+        "mcps": mcps,
+        "assistants": assistants,
+        "tips": tips,
+        "totals": {
+            "rules": len(rules),
+            "rules_tokens": sum(r["always_tokens"] for r in rules),
+            "skills": len(skills),
+            "skills_always_tokens": sum(s["always_tokens"] for s in skills),
+            "mcps": len(mcps),
+            "mcps_missing": sum(1 for m in mcps if m["command_found"] is False),
+        },
+    }

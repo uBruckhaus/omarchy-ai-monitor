@@ -226,23 +226,87 @@ class MigrationTest(StoreTestCase):
         d = os.path.join(self.tmp.name, "d")
         self.open(d).close()
         seen = []
+        next_ver = store.SCHEMA_VERSION + 1
 
-        def to_4(conn):
-            seen.append(4)
+        def to_next(conn):
+            seen.append(next_ver)
             conn.execute("ALTER TABLE works ADD COLUMN extra TEXT")
 
-        with mock.patch.dict(store.MIGRATIONS, {4: to_4}):
+        with mock.patch.dict(store.MIGRATIONS, {next_ver: to_next}):
             conn = sqlite3.connect(os.path.join(d, "ai-monitor.sqlite3"), isolation_level=None)
             try:
-                store._migrate(conn, target=4)
-                store._migrate(conn, target=4)  # second run is a no-op
-                self.assertEqual(seen, [4])
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+                store._migrate(conn, target=next_ver)
+                store._migrate(conn, target=next_ver)  # second run is a no-op
+                self.assertEqual(seen, [next_ver])
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], next_ver)
             finally:
                 conn.close()
-        # Code for version 2 keeps working on the newer, additive schema.
+        # Code for current version keeps working on the newer, additive schema.
         s = self.open(d)
         self.assertEqual(s.start("Still fine")["title"], "Still fine")
+
+    def test_git_fields_sanitized_and_hostile_urls_rejected(self):
+        d = os.path.join(self.tmp.name, "git_fields")
+        with self.open(d) as s:
+            w = s.log(
+                "Ship AI Journal",
+                "Renamed to AI Journal and added developer mode.",
+                repo_name="omarchy-ai-monitor",
+                repo_branch="main",
+                git_base_sha="ABCDEF1234",
+                git_head_sha="0123456789abcdef",
+                github_url="https://github.com/uBruckhaus/omarchy-ai-monitor/commit/01234567",
+            )
+            self.assertEqual(w["repo_name"], "omarchy-ai-monitor")
+            self.assertEqual(w["repo_branch"], "main")
+            self.assertEqual(w["git_base_sha"], "abcdef1234")
+            self.assertEqual(w["git_head_sha"], "0123456789abcdef")
+            self.assertEqual(
+                w["github_url"],
+                "https://github.com/uBruckhaus/omarchy-ai-monitor/commit/01234567",
+            )
+            # Hostile URLs & SHAs are dropped to None
+            bad = s.log(
+                "Hostile check",
+                "Check hostile inputs.",
+                git_base_sha="not-a-sha;rm -rf /",
+                git_head_sha="123",
+                github_url="javascript:alert(1)",
+            )
+            self.assertIsNone(bad["git_base_sha"])
+            self.assertIsNone(bad["git_head_sha"])
+            self.assertIsNone(bad["github_url"])
+            bad2 = s.log(
+                "Hostile host",
+                "Check untrusted host.",
+                github_url="https://evil.example/u/repo",
+            )
+            self.assertIsNone(bad2["github_url"])
+            bad3 = s.log(
+                "Traversal",
+                "Check traversal.",
+                github_url="https://github.com/u/repo/../other",
+            )
+            self.assertIsNone(bad3["github_url"])
+            # URL containing a secret token shape must be rejected
+            bad4 = s.log(
+                "Secret in URL",
+                "Check secret redaction on repo URL.",
+                github_url="https://github.com/u/ghp_123456789012345678901234567890123456",
+            )
+            self.assertIsNone(bad4["github_url"])
+            # Query search matches repo_name locally, but include_repo=False hides it for MCP reads
+            found = s.list(days=7, query="omarchy-ai-monitor")
+            self.assertEqual([x["id"] for x in found], [w["id"]])
+            hidden_from_mcp = s.list(days=7, query="omarchy-ai-monitor", include_repo=False)
+            self.assertEqual(hidden_from_mcp, [])
+            quoted = s.log(
+                "Quote search",
+                "Testing highlight search.",
+                highlights=['Checked "exact phrase" in notes'],
+            )
+            found_q = s.list(days=7, query='"exact phrase"')
+            self.assertEqual([x["id"] for x in found_q], [quoted["id"]])
 
 
 # --------------------------------------------------------------------------

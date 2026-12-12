@@ -956,3 +956,58 @@ function clusterTopicStats(rows, knownTopics, totals) {
   })
   return clusters
 }
+
+// Safe GitHub/GitLab/Codeberg https URL check (mirrors scripts/store.py).
+function safeRepoUrl(url) {
+  if (typeof url !== "string") return ""
+  var s = url.trim()
+  if (!s || s.length > 300 || s.indexOf("..") >= 0) return ""
+  return /^https:\/\/(?:github\.com|gitlab\.com|codeberg\.org)\/[A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]{1,220}$/.test(s) ? s : ""
+}
+
+// Short Git commit range label for Developer mode cards (e.g. "abc1234..def5678").
+function shortGitRange(work) {
+  if (!work) return ""
+  var base = typeof work.git_base_sha === "string" ? work.git_base_sha.trim() : ""
+  var head = typeof work.git_head_sha === "string" ? work.git_head_sha.trim() : ""
+  if (base && head) return base.slice(0, 7) + ".." + head.slice(0, 7)
+  if (head) return head.slice(0, 7)
+  if (base) return base.slice(0, 7)
+  return ""
+}
+
+// Plain-language handoff recap for "Copy for another AI".
+function formatHandoffText(work, isDeveloper) {
+  if (!work) return ""
+  var lines = []
+  var title = String(work.title || "").trim()
+  var topic = String(work.topic || "").trim()
+  var agent = String(work.agent || "").trim()
+  var header = "Previous task: " + (title || "(untitled)")
+  if (topic) header += " [" + topic + "]"
+  if (agent) header += " — via " + agent
+  lines.push(header)
+  if (work.summary && String(work.summary).trim()) {
+    lines.push("Summary: " + String(work.summary).trim())
+  }
+  var hi = Array.isArray(work.highlights) ? work.highlights : []
+  if (hi.length > 0) {
+    lines.push("Highlights:")
+    for (var i = 0; i < Math.min(hi.length, 5); i++) {
+      var item = String(hi[i] || "").trim()
+      if (item) lines.push("- " + item)
+    }
+  }
+  if (isDeveloper) {
+    var repoParts = []
+    if (work.repo_name) repoParts.push(String(work.repo_name).trim())
+    if (work.repo_branch) repoParts.push("@" + String(work.repo_branch).trim())
+    var range = shortGitRange(work)
+    if (range) repoParts.push("(" + range + ")")
+    if (repoParts.length > 0) lines.push("Repository: " + repoParts.join(" "))
+    var url = safeRepoUrl(work.github_url)
+    if (url) lines.push("Link: " + url)
+  }
+  lines.push("Please continue from here.")
+  return lines.join("\n")
+}

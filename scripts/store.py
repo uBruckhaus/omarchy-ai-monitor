@@ -62,13 +62,18 @@ __all__ = [
     "group_display",
     "group_of",
     "new_group_id",
+    "UI_MODES",
+    "DEFAULT_UI_MODE",
+    "ui_mode",
+    "clean_git_sha",
+    "clean_repo_url",
 ]
 
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 APP_DIR = "ai-monitor"
 DB_NAME = "ai-monitor.sqlite3"
 CONFIG_NAME = "config.json"
@@ -110,7 +115,13 @@ CAPS = {
     "client": 120,
     "language": 35,
     "query": 200,
+    "repo_name": 120,
+    "repo_branch": 120,
+    "git_sha": 40,
+    "github_url": 300,
 }
+UI_MODES = ("everyday", "developer")
+DEFAULT_UI_MODE = "everyday"
 MAX_HIGHLIGHTS = 12
 MAX_TAGS = 12
 
@@ -305,8 +316,13 @@ _PUBLIC_COLUMNS = (
     "agent", "model", "client", "language", "started_at", "updated_at",
     "ended_at", "active_seconds", "paused_at", "input_tokens",
     "output_tokens", "cost_usd", "billing", "billing_plan",
+    "repo_name", "repo_branch", "git_base_sha", "git_head_sha", "github_url",
 )
 _WORK_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_REPO_URL_RE = re.compile(
+    r"^https://(?:github\.com|gitlab\.com|codeberg\.org)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]{1,220}$"
+)
 
 
 class StoreError(Exception):
@@ -1224,6 +1240,43 @@ def agents_read_history(config=None) -> bool:
     return isinstance(config, dict) and config.get("agents_read_history") is True
 
 
+def ui_mode(config=None) -> str:
+    """config.json "ui_mode" ("everyday" or "developer", default "everyday")."""
+    if config is None:
+        config = _read_config()
+    raw = config.get("ui_mode") if isinstance(config, dict) else None
+    return "developer" if raw == "developer" else DEFAULT_UI_MODE
+
+
+def clean_git_sha(value) -> str | None:
+    """Return a validated lowercase git hex SHA (7-40 chars) or None."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not _GIT_SHA_RE.match(s):
+        return None
+    return s.lower()
+
+
+def clean_repo_url(value) -> str | None:
+    """Return a validated https:// GitHub/GitLab/Codeberg URL or None."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if len(s) > CAPS["github_url"] or ".." in s:
+        return None
+    if not _REPO_URL_RE.match(s):
+        return None
+    # Never store a URL containing a recognized access-token/secret pattern.
+    if redact_secrets(s) != s:
+        return None
+    return s
+
+
+def _highlights_search_text(raw) -> str:
+    return "\n".join(_load_list(raw))
+
+
 def billing_for(agent) -> tuple:
     """(type, plan) set for this agent in config.json "billing", or (None, None).
 
@@ -1499,8 +1552,16 @@ def _migrate_to_3(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE works SET agent = ? WHERE lower(agent) = ?", (label, client))
 
 
+def _migrate_to_4(conn: sqlite3.Connection) -> None:
+    """Optional Developer mode Git/GitHub context columns (additive, nullable)."""
+    have = {row[1] for row in conn.execute("PRAGMA table_info(works)")}
+    for col in ("repo_name", "repo_branch", "git_base_sha", "git_head_sha", "github_url"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE works ADD COLUMN {col} TEXT")
+
+
 # Additive-only migrations: version -> function bringing the schema to it.
-MIGRATIONS = {1: _migrate_to_1, 2: _migrate_to_2, 3: _migrate_to_3}
+MIGRATIONS = {1: _migrate_to_1, 2: _migrate_to_2, 3: _migrate_to_3, 4: _migrate_to_4}
 
 
 def _user_version(conn) -> int:
@@ -1751,7 +1812,8 @@ class Store:
     @_guard
     def start(self, title, *, topic=None, description=None, agent=None, model=None,
               client=None, language=None, tags=None, owner_pid=None,
-              owner_starttime=None) -> dict:
+              owner_starttime=None, repo_name=None, repo_branch=None,
+              git_base_sha=None, git_head_sha=None, github_url=None) -> dict:
         clean_topic = sanitize_text(topic, CAPS["topic"]) or DEFAULT_TOPIC
         if topic_key(clean_topic) in muted_topics():
             raise TopicMuted()
@@ -1775,6 +1837,11 @@ class Store:
             "active_seconds": 0,
             "owner_pid": _owner_pid(owner_pid),
             "owner_starttime": _owner_starttime(owner_starttime),
+            "repo_name": sanitize_text(repo_name, CAPS["repo_name"]) or None,
+            "repo_branch": sanitize_text(repo_branch, CAPS["repo_branch"]) or None,
+            "git_base_sha": clean_git_sha(git_base_sha),
+            "git_head_sha": clean_git_sha(git_head_sha),
+            "github_url": clean_repo_url(github_url),
         }
         values["billing"], values["billing_plan"] = billing_for(values["agent"])
         with self._tx() as conn:
@@ -1850,7 +1917,8 @@ class Store:
     @_guard
     def finish(self, work_id=None, *, summary, highlights=None, outcome="done",
                duration_minutes=None, input_tokens=None, output_tokens=None, cost_usd=None,
-               owner_pid=None, owner_starttime=None) -> dict:
+               owner_pid=None, owner_starttime=None, repo_name=None, repo_branch=None,
+               git_base_sha=None, git_head_sha=None, github_url=None) -> dict:
         clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
         if not clean_summary:
             raise StoreError("A summary is required: one to three plain sentences about "
@@ -1891,6 +1959,26 @@ class Store:
                 sets["output_tokens"] = out_tok
             if cost is not None:
                 sets["cost_usd"] = cost
+            if repo_name is not None:
+                clean_rn = sanitize_text(repo_name, CAPS["repo_name"])
+                if clean_rn:
+                    sets["repo_name"] = clean_rn
+            if repo_branch is not None:
+                clean_rb = sanitize_text(repo_branch, CAPS["repo_branch"])
+                if clean_rb:
+                    sets["repo_branch"] = clean_rb
+            if git_base_sha is not None:
+                clean_bs = clean_git_sha(git_base_sha)
+                if clean_bs:
+                    sets["git_base_sha"] = clean_bs
+            if git_head_sha is not None:
+                clean_hs = clean_git_sha(git_head_sha)
+                if clean_hs:
+                    sets["git_head_sha"] = clean_hs
+            if github_url is not None:
+                clean_gu = clean_repo_url(github_url)
+                if clean_gu:
+                    sets["github_url"] = clean_gu
             assignments = ", ".join(f"{key} = ?" for key in sets)
             conn.execute(f"UPDATE works SET {assignments} WHERE id = ?",
                          (*sets.values(), row["id"]))
@@ -1901,7 +1989,9 @@ class Store:
     @_guard
     def log(self, title, summary, *, topic=None, highlights=None, outcome="done", agent=None,
             model=None, client=None, started_at=None, duration_minutes=5, tags=None,
-            input_tokens=None, output_tokens=None, cost_usd=None) -> dict:
+            input_tokens=None, output_tokens=None, cost_usd=None,
+            repo_name=None, repo_branch=None, git_base_sha=None,
+            git_head_sha=None, github_url=None) -> dict:
         clean_title = sanitize_text(title, CAPS["title"])
         if not clean_title:
             raise StoreError("A title is required: say in plain words what the work was about.")
@@ -1951,6 +2041,11 @@ class Store:
             "cost_usd": _cost(cost_usd),
             "owner_pid": None,
             "owner_starttime": None,
+            "repo_name": sanitize_text(repo_name, CAPS["repo_name"]) or None,
+            "repo_branch": sanitize_text(repo_branch, CAPS["repo_branch"]) or None,
+            "git_base_sha": clean_git_sha(git_base_sha),
+            "git_head_sha": clean_git_sha(git_head_sha),
+            "github_url": clean_repo_url(github_url),
         }
         values["billing"], values["billing_plan"] = billing_for(values["agent"])
         with self._tx() as conn:
@@ -2011,9 +2106,27 @@ class Store:
         groups_cfg, _matcher = _cached_topic_groups_and_matcher()
         return {g["id"] for g in groups_cfg} | {UNCATEGORISED_ID}
 
+    @staticmethod
+    def _apply_query_filter(where: list, params: dict, query, *, include_repo: bool = True) -> None:
+        clean_query = sanitize_text(query, CAPS["query"]) if query is not None else ""
+        if clean_query:
+            escaped = (clean_query.replace("\\", "\\\\").replace("%", "\\%")
+                       .replace("_", "\\_"))
+            params["q"] = f"%{escaped}%"
+            cols = [
+                "COALESCE(title,'') LIKE :q ESCAPE '\\'",
+                "COALESCE(topic,'') LIKE :q ESCAPE '\\'",
+                "COALESCE(summary,'') LIKE :q ESCAPE '\\'",
+                "aim_highlights_text(highlights_json) LIKE :q ESCAPE '\\'",
+                "COALESCE(agent,'') LIKE :q ESCAPE '\\'",
+            ]
+            if include_repo:
+                cols.append("COALESCE(repo_name,'') LIKE :q ESCAPE '\\'")
+            where.append("(" + " OR ".join(cols) + ")")
+
     @_guard
     def list(self, *, days=7, topic=None, agent=None, group=None, status="all", query=None,
-             limit=20) -> list:
+             limit=20, include_repo: bool = True) -> list:
         status_map = {"all": None, "active": ("active",), "paused": ("paused",),
                       "done": ("done",), "completed": ("done",), "open": ("active", "paused")}
         key = "all" if status is None else status
@@ -2028,14 +2141,7 @@ class Store:
             marks = ", ".join(f":st{i}" for i in range(len(status_map[key])))
             where.append(f"status IN ({marks})")
             params.update({f"st{i}": s for i, s in enumerate(status_map[key])})
-        clean_query = sanitize_text(query, CAPS["query"]) if query is not None else ""
-        if clean_query:
-            escaped = (clean_query.replace("\\", "\\\\").replace("%", "\\%")
-                       .replace("_", "\\_"))
-            params["q"] = f"%{escaped}%"
-            where.append("(" + " OR ".join(
-                f"COALESCE({col},'') LIKE :q ESCAPE '\\'"
-                for col in ("title", "topic", "summary", "highlights_json")) + ")")
+        self._apply_query_filter(where, params, query, include_repo=include_repo)
         if clean_group is None:
             params["limit"] = limit
             sql = ("SELECT * FROM works WHERE " + " AND ".join(where)
@@ -2056,8 +2162,8 @@ class Store:
         return matched
 
     @_guard
-    def export_works(self, *, days=30, topic=None, agent=None, group=None,
-                     limit=EXPORT_LIMIT) -> list:
+    def export_works(self, *, days=30, topic=None, agent=None, group=None, query=None,
+                     limit=EXPORT_LIMIT, include_repo: bool = True) -> list:
         """All works matching the filters in oldest-first order (started_at, id ASC),
         capped at EXPORT_LIMIT (50,000), for CSV export (§8.12)."""
         limit = _clamp_int(limit, 1, EXPORT_LIMIT, EXPORT_LIMIT)
@@ -2065,6 +2171,7 @@ class Store:
         _groups, matcher = _cached_topic_groups_and_matcher()
         now = self._now()
         _days, _cutoff, where, params = self._window(days, topic, agent, now, allow_all=True)
+        self._apply_query_filter(where, params, query, include_repo=include_repo)
         if clean_group is None:
             params["limit"] = limit
             sql = ("SELECT * FROM works WHERE " + " AND ".join(where)
@@ -2975,6 +3082,7 @@ def open_store(data_dir: str | None = None, *, clock=None, proc_root: str = "/pr
         conn.row_factory = sqlite3.Row
         conn.create_function("aim_topic_key", 1, topic_key, deterministic=True)
         conn.create_function("aim_topic_loose", 1, topic_loose, deterministic=True)
+        conn.create_function("aim_highlights_text", 1, _highlights_search_text, deterministic=True)
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         if str(mode).lower() != "wal":

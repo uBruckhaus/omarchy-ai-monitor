@@ -208,7 +208,7 @@ Panel {
       id: shot
       anchors.fill: parent
       pluginId: "ubruckhaus.ai-monitor"
-      folderName: "AI Monitor"
+      folderName: "AI Journal"
       active: root.screenshotKey
       panelOpen: root.opened
       returnFocus: root.view
