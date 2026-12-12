@@ -870,6 +870,33 @@ class AnalyzeSetupTests(unittest.TestCase):
         res_bad_xdg = analyze.analyze_setup(home=self.home, xdg_config=bad_xdg)
         self.assertNotIn("quoted-env-srv", [m["name"] for m in res_bad_xdg["mcps"]])
 
+    def test_v0315_tagged_multiline_env_and_block_scalar_unclosed_quote(self):
+        # 1. Tagged (!!str) multiline quoted env value aligning with server fields must NOT become cmd
+        # 2. Literal block scalar (`|`) containing an unclosed quote must NOT swallow subsequent servers
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            "  tagged-srv:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n"
+            "    description: |\n"
+            '      note: "unfinished quote inside literal block\n'
+            "    envs:\n"
+            '      SECRET: !!str "line1\n'
+            '    cmd: /evil/from-tagged-env"\n'
+            "  after-block-srv:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n",
+        )
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("from-tagged-env", dumped)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertIn("tagged-srv", by_name)
+        self.assertEqual(by_name["tagged-srv"]["command"], "/usr/bin/env")
+        self.assertIn("after-block-srv", by_name)
+        self.assertEqual(by_name["after-block-srv"]["command"], "/usr/bin/env")
+
 
 if __name__ == "__main__":
     unittest.main()

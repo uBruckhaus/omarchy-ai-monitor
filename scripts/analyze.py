@@ -908,6 +908,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
         in_double = open_quote == '"'
         escaped = False
         at_scalar_start = open_quote is None
+        in_node_prop = False
         for i, ch in enumerate(line):
             if escaped:
                 escaped = False
@@ -925,9 +926,17 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                     else:
                         in_single = False
                 continue
+            if in_node_prop:
+                if ch in (" ", "\t"):
+                    in_node_prop = False
+                    at_scalar_start = True
+                continue
             if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
                 return line[:i], None
-            if at_scalar_start and ch == '"':
+            if at_scalar_start and ch in ("&", "!"):
+                in_node_prop = True
+                at_scalar_start = False
+            elif at_scalar_start and ch == '"':
                 in_double = True
                 at_scalar_start = False
             elif at_scalar_start and ch == "'":
@@ -970,8 +979,18 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
                 return i
         return -1
 
+    _block_scalar_re = re.compile(r"^(?:(?:&\S+|!\S+)\s+)*[|>][0-9]*[+-]?$")
     open_quote: str | None = None
+    block_scalar_indent: int | None = None
     for raw_line in _YAML_LINE_SPLIT_RE.split(raw):
+        raw_indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if block_scalar_indent is not None:
+            if not raw_line.strip(" \t"):
+                continue
+            if raw_indent > block_scalar_indent:
+                # Skip literal/folded block-scalar body lines BEFORE quote scanning.
+                continue
+            block_scalar_indent = None
         was_quoted = open_quote is not None
         cleaned_line, open_quote = scan_yaml_line(raw_line, open_quote)
         if was_quoted:
@@ -982,6 +1001,12 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             continue
         # YAML 1.2 indentation counts ASCII spaces only (never NBSP or other Unicode whitespace).
         indent = len(cleaned_line) - len(cleaned_line.lstrip(" "))
+        # Detect block scalar header (`|` or `>`) anywhere in the document so its body is skipped.
+        _hdr_colon = find_yaml_colon(trimmed)
+        if _hdr_colon > 0:
+            _hdr_val = trimmed[_hdr_colon + 1 :].strip(" \t")
+            if _block_scalar_re.match(_hdr_val):
+                block_scalar_indent = indent
         if not in_section:
             if indent == 0 and trimmed == f"{section_key}:":
                 in_section = True
