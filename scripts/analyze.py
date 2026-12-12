@@ -42,7 +42,8 @@ MAX_CLAUDE_JSON_BYTES = 8 * 1024 * 1024
 
 MAX_RULES = 20
 MAX_SKILLS = 120
-MAX_SKILL_DIR_VISITS = MAX_SKILLS * 4
+MAX_SKILL_VISITS_PER_ROOT = MAX_SKILLS * 2
+MAX_SYMLINK_HOPS = 16
 MAX_MCPS = 60
 MAX_HEADINGS = 10
 MAX_TIPS = 12
@@ -53,6 +54,7 @@ _HEADING_RE = re.compile(r"^\s{0,3}#{1,3}\s+(.+?)\s*#*\s*$")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
 _FM_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
+_YAML_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -114,100 +116,176 @@ def _is_within(path: str, allowed_roots: tuple[str, ...]) -> bool:
     return False
 
 
-def _open_pinned_dir(real_dir: str, *, allow_root_owner: bool = True) -> int | None:
-    """Walk [real_dir] from `/` with O_DIRECTORY|O_NOFOLLOW, rejecting components other accounts can replace."""
-    if not real_dir or not os.path.isabs(real_dir) or "\x00" in real_dir:
+def _is_trusted_dir_stat(st: os.stat_result, uid: int) -> bool:
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid not in (uid, 0):
+        return False
+    if (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not (st.st_mode & stat.S_ISVTX):
+        return False
+    return True
+
+
+def _open_trusted_path(
+    path: str,
+    *,
+    expect_dir: bool,
+    allowed_roots: tuple[str, ...],
+) -> tuple[int, str] | None:
+    """Walk [path] from `/` validating every directory and symlink hop with dir_fd + O_NOFOLLOW.
+
+    Returns `(opened_fd, canonical_path)` on success, or `None` if any ancestor is
+    writable by another account, any symlink is owned by an untrusted UID, or the
+    resolved target fails home/external-ownership/system-root policy.
+    """
+    if not path or not os.path.isabs(path) or "\x00" in path or not allowed_roots:
         return None
     uid = _euid()
-    allowed_uids = (uid, 0) if allow_root_owner else (uid,)
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
-    parts = [p for p in real_dir.split(os.sep) if p and p != "."]
-    if any(p == ".." for p in parts):
-        return None
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_CLOEXEC
+
+    pending = [p for p in path.split(os.sep) if p and p != "."]
+    resolved_parts: list[str] = []
+    hops = 0
+
     try:
         cur_fd = os.open(os.sep, dir_flags)
     except OSError:
         return None
+    fd_stack: list[int] = [cur_fd]
+
+    def close_stack():
+        while fd_stack:
+            os.close(fd_stack.pop())
+
     try:
-        for idx, part in enumerate(parts):
-            is_last = idx == len(parts) - 1
+        while pending:
+            part = pending.pop(0)
+            if part == "..":
+                if len(fd_stack) > 1:
+                    os.close(fd_stack.pop())
+                    resolved_parts.pop()
+                continue
+
+            is_last = not pending
+            parent_fd = fd_stack[-1]
+
             try:
-                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                lst = os.lstat(part, dir_fd=parent_fd)
             except OSError:
+                close_stack()
                 return None
-            os.close(cur_fd)
-            cur_fd = nxt_fd
-            try:
-                st = os.fstat(cur_fd)
-            except OSError:
-                return None
-            if not stat.S_ISDIR(st.st_mode):
-                return None
-            if st.st_uid not in (uid, 0):
-                return None
-            if is_last and st.st_uid not in allowed_uids:
-                return None
-            # Reject directories writable by other local accounts unless sticky-bit protected (e.g. /tmp).
-            if (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not (st.st_mode & stat.S_ISVTX):
-                return None
-        res_fd = cur_fd
-        cur_fd = -1
-        return res_fd
-    finally:
-        if cur_fd >= 0:
-            os.close(cur_fd)
 
+            if stat.S_ISLNK(lst.st_mode):
+                if lst.st_uid not in (uid, 0):
+                    close_stack()
+                    return None
+                hops += 1
+                if hops > MAX_SYMLINK_HOPS:
+                    close_stack()
+                    return None
+                try:
+                    link_target = os.readlink(part, dir_fd=parent_fd)
+                except OSError:
+                    close_stack()
+                    return None
+                if not link_target or "\x00" in link_target:
+                    close_stack()
+                    return None
+                link_parts = [p for p in link_target.split(os.sep) if p and p != "."]
+                if os.path.isabs(link_target):
+                    # Reset walk to `/`
+                    while len(fd_stack) > 1:
+                        os.close(fd_stack.pop())
+                    resolved_parts.clear()
+                pending = link_parts + pending
+                continue
 
-def _is_allowed_dir(real_dir: str, allowed_roots: tuple[str, ...]) -> bool:
-    within_home = _is_within(real_dir, allowed_roots)
-    if not within_home:
-        if _is_disallowed_system_path(real_dir) or _euid() <= 0:
-            return False
-    fd = _open_pinned_dir(real_dir, allow_root_owner=within_home)
-    if fd is None:
-        return False
-    os.close(fd)
-    return True
+            if not is_last or expect_dir:
+                try:
+                    nxt_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+                except OSError:
+                    close_stack()
+                    return None
+                try:
+                    st = os.fstat(nxt_fd)
+                except OSError:
+                    os.close(nxt_fd)
+                    close_stack()
+                    return None
+                if not _is_trusted_dir_stat(st, uid):
+                    os.close(nxt_fd)
+                    close_stack()
+                    return None
+                fd_stack.append(nxt_fd)
+                resolved_parts.append(part)
+                if is_last:
+                    canonical = os.sep + os.sep.join(resolved_parts)
+                    within_home = _is_within(canonical, allowed_roots)
+                    if not within_home:
+                        if _is_disallowed_system_path(canonical) or uid <= 0 or st.st_uid != uid:
+                            close_stack()
+                            return None
+                    res_fd = fd_stack.pop()
+                    close_stack()
+                    return res_fd, canonical
+            else:
+                try:
+                    file_fd = os.open(part, file_flags, dir_fd=parent_fd)
+                except OSError:
+                    close_stack()
+                    return None
+                try:
+                    st = os.fstat(file_fd)
+                except OSError:
+                    os.close(file_fd)
+                    close_stack()
+                    return None
+                canonical = os.sep + os.sep.join(resolved_parts + [part])
+                within_home = _is_within(canonical, allowed_roots)
+                ok = (
+                    stat.S_ISREG(st.st_mode)
+                    and not (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                    and (
+                        (within_home and st.st_uid in (uid, 0))
+                        or (
+                            not within_home
+                            and not _is_disallowed_system_path(canonical)
+                            and uid > 0
+                            and st.st_uid == uid
+                        )
+                    )
+                )
+                close_stack()
+                if not ok:
+                    os.close(file_fd)
+                    return None
+                return file_fd, canonical
 
-
-def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]) -> str | None:
-    """Read a regular UTF-8 file safely with pinned directory chain, owner, non-writable, and FIFO checks."""
-    if not allowed_roots:
-        return None
-    target = os.path.realpath(path)
-    within_home = _is_within(target, allowed_roots)
-    if not within_home:
-        if _is_disallowed_system_path(target) or _euid() <= 0:
+        # Path resolved to `/` itself
+        if expect_dir:
+            close_stack()
             return None
-
-    parent_dir = os.path.dirname(target)
-    leaf = os.path.basename(target)
-    if not leaf or leaf in (".", ".."):
+        close_stack()
         return None
+    except Exception:
+        close_stack()
+        raise
 
-    parent_fd = _open_pinned_dir(parent_dir, allow_root_owner=True)
-    if parent_fd is None:
+
+def _read_safe_text_with_path(
+    path: str,
+    max_bytes: int,
+    *,
+    allowed_roots: tuple[str, ...],
+) -> tuple[str, str] | None:
+    """Read a regular UTF-8 file safely, returning `(text, canonical_path)`."""
+    opened = _open_trusted_path(path, expect_dir=False, allowed_roots=allowed_roots)
+    if opened is None:
         return None
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    try:
-        try:
-            fd = os.open(leaf, flags, dir_fd=parent_fd)
-        except OSError:
-            return None
-    finally:
-        os.close(parent_fd)
-
+    fd, canonical = opened
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            return None
-        if within_home:
-            if st.st_uid not in (_euid(), 0):
-                return None
-        elif st.st_uid != _euid():
-            return None
         if st.st_size > max_bytes:
             return None
         chunks = []
@@ -224,7 +302,13 @@ def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]
         return None
     finally:
         os.close(fd)
-    return b"".join(chunks).decode("utf-8", errors="replace")
+    return b"".join(chunks).decode("utf-8", errors="replace"), canonical
+
+
+def _read_safe_text(path: str, max_bytes: int, *, allowed_roots: tuple[str, ...]) -> str | None:
+    """Read a regular UTF-8 file safely with hop-by-hop trusted path validation."""
+    res = _read_safe_text_with_path(path, max_bytes, allowed_roots=allowed_roots)
+    return res[0] if res is not None else None
 
 
 def _extract_headings(body: str) -> list[str]:
@@ -314,17 +398,17 @@ def _scan_rules(home: str, xdg: str, discovered_agents: list[dict]) -> list[dict
     by_real: dict[str, dict] = {}
     allowed_roots = (home, xdg)
     for label, agents, path in candidates:
-        if len(by_real) >= MAX_RULES:
-            break
-        text = _read_safe_text(path, MAX_RULE_BYTES, allowed_roots=allowed_roots)
-        if text is None:
+        read_res = _read_safe_text_with_path(path, MAX_RULE_BYTES, allowed_roots=allowed_roots)
+        if read_res is None:
             continue
-        rp = os.path.realpath(path)
+        text, rp = read_res
         if rp in by_real:
             existing = by_real[rp]
             for a in agents:
                 if a not in existing["agents"]:
                     existing["agents"].append(a)
+            continue
+        if len(by_real) >= MAX_RULES:
             continue
         lines = text.count("\n") + (1 if text else 0)
         tokens = estimate_tokens(text)
@@ -371,34 +455,33 @@ def _scan_skills(home: str, xdg: str, discovered_agents: list[dict]) -> list[dic
     name_to_reals: dict[str, set[str]] = {}
     allowed_roots = (home, xdg)
 
-    visits = 0
     for agent_label, root in roots:
-        if visits >= MAX_SKILL_DIR_VISITS:
-            break
-        if not os.path.isdir(root):
+        opened_root = _open_trusted_path(root, expect_dir=True, allowed_roots=allowed_roots)
+        if opened_root is None:
             continue
+        root_fd, canonical_root = opened_root
         entries: list[str] = []
+        visits = 0
         try:
-            with os.scandir(root) as it:
+            with os.scandir(root_fd) as it:
                 for de in it:
-                    if visits >= MAX_SKILL_DIR_VISITS:
+                    if visits >= MAX_SKILL_VISITS_PER_ROOT:
                         break
                     visits += 1
                     if not de.name.startswith("."):
                         entries.append(de.name)
         except OSError:
             continue
+        finally:
+            os.close(root_fd)
         entries.sort()
         for entry in entries[: MAX_SKILLS * 2]:
-            skill_dir = os.path.join(root, entry)
-            try:
-                if not os.path.isdir(skill_dir):
-                    continue
-            except OSError:
+            skill_dir = os.path.join(canonical_root, entry)
+            opened_skill = _open_trusted_path(skill_dir, expect_dir=True, allowed_roots=allowed_roots)
+            if opened_skill is None:
                 continue
-            real_dir = os.path.realpath(skill_dir)
-            if not _is_allowed_dir(real_dir, allowed_roots):
-                continue
+            skill_fd, real_dir = opened_skill
+            os.close(skill_fd)
             skill_md = os.path.join(real_dir, "SKILL.md")
             if real_dir in by_real:
                 if agent_label not in by_real[real_dir]["agents"]:
@@ -503,22 +586,21 @@ def _parse_mcp_entry(name: str, cfg: dict, agent_label: str, home: str) -> dict 
     env_obj = cfg.get("env")
     env_keys: list[str] = []
     if isinstance(env_obj, dict):
-        for k in sorted(env_obj.keys()):
+        str_keys = sorted(k.strip() for k in env_obj.keys() if isinstance(k, str))
+        for ks in str_keys:
             if len(env_keys) >= MAX_ENV_KEYS:
                 break
-            ks = str(k).strip()
-            if _ENV_KEY_RE.match(ks):
+            if _ENV_KEY_RE.match(ks) and store_module.redact_secrets(ks) == ks:
                 env_keys.append(ks)
     elif isinstance(env_obj, (list, tuple, set)):
-        seen_keys: set[str] = set()
-        for x in sorted(str(item) for item in env_obj):
-            if len(env_keys) >= MAX_ENV_KEYS:
-                break
-            # If an entry is "KEY=VALUE", extract only the variable name and drop any value.
-            ks = x.split("=", 1)[0].strip()
-            if _ENV_KEY_RE.match(ks) and ks not in seen_keys:
-                seen_keys.add(ks)
-                env_keys.append(ks)
+        valid_keys: set[str] = set()
+        for item in env_obj:
+            if not isinstance(item, str):
+                continue
+            ks = item.split("=", 1)[0].strip()
+            if _ENV_KEY_RE.match(ks) and store_module.redact_secrets(ks) == ks:
+                valid_keys.add(ks)
+        env_keys = sorted(valid_keys)[:MAX_ENV_KEYS]
 
     return {
         "name": clean_name,
@@ -550,7 +632,7 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             return t[1:-1]
         return t
 
-    for raw_line in raw.splitlines():
+    for raw_line in _YAML_LINE_SPLIT_RE.split(raw):
         trimmed = raw_line.strip()
         if not trimmed or trimmed.startswith("#"):
             continue

@@ -349,6 +349,72 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertNotIn(self.home, rule["id"])
         self.assertRegex(rule["id"], r"^[0-9a-f]{16}$")
 
+    def test_writable_symlink_source_dir_u2028_yaml_and_secret_env_keys(self):
+        # 1. Symlink placed inside a group-writable ~/.claude dir must NOT be followed
+        #    even if its external target is cleanly 0600 inside a 0700 dir.
+        clean_ext_dir = tempfile.mkdtemp()
+        try:
+            os.chmod(clean_ext_dir, 0o700)
+            clean_target = os.path.join(clean_ext_dir, "private.md")
+            with open(clean_target, "w", encoding="utf-8") as fh:
+                fh.write("# Private Drive Note\n")
+            os.chmod(clean_target, 0o600)
+
+            writable_claude = os.path.join(self.home, ".claude")
+            os.makedirs(writable_claude, exist_ok=True)
+            os.chmod(writable_claude, 0o775)
+            os.symlink(clean_target, os.path.join(writable_claude, "CLAUDE.md"))
+
+            # 2. YAML env value containing U+2028 line separator must NOT break out into a field
+            self._write(
+                ".config/goose/config.yaml",
+                "extensions:\n"
+                "  u2028-srv:\n"
+                "    type: stdio\n"
+                "    cmd: /usr/bin/env\n"
+                "    envs:\n"
+                '      SECRET_ENV: "before\u2028    command: /evil/u2028-secret"\n',
+            )
+
+            # 3. Secret-shaped env key (ghp_...) must be dropped; huge int in env list must not crash
+            self._write(
+                ".pi/agent/mcp.json",
+                json.dumps({
+                    "mcpServers": {
+                        "secret-key-srv": {
+                            "command": "/usr/bin/env",
+                            "env": {
+                                "ghp_123456789012345678901234567890123456": "x",
+                                "SAFE_KEY": "y",
+                            },
+                        },
+                    }
+                }),
+            )
+            huge_hex = "0x" + ("f" * 5000)
+            self._write(
+                ".codex/config.toml",
+                '[mcp_servers.int-list-srv]\n'
+                'command = "/usr/bin/env"\n'
+                f'env = [{huge_hex}, "OK_VAR=hidden-val"]\n',
+            )
+
+            res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+            dumped = json.dumps(res)
+            self.assertEqual(res["rules"], [])
+            self.assertNotIn("Private Drive Note", dumped)
+            self.assertNotIn("u2028-secret", dumped)
+            self.assertNotIn("ghp_1234567890", dumped)
+            self.assertNotIn("hidden-val", dumped)
+
+            by_name = {m["name"]: m for m in res["mcps"]}
+            self.assertEqual(by_name["u2028-srv"]["command"], "/usr/bin/env")
+            self.assertEqual(by_name["secret-key-srv"]["env_keys"], ["SAFE_KEY"])
+            self.assertEqual(by_name["int-list-srv"]["env_keys"], ["OK_VAR"])
+        finally:
+            os.unlink(os.path.join(clean_ext_dir, "private.md"))
+            os.rmdir(clean_ext_dir)
+
 
 if __name__ == "__main__":
     unittest.main()
