@@ -678,6 +678,57 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertIsInstance(capped.get("analysis"), dict)
         self.assertTrue(capped["analysis"]["truncated"])
 
+    def test_v039_flow_extension_node_indented_frontmatter_dashes_and_unnormalized_rel_link(self):
+        # 1. First Goose extension using flow-style mapping must not mistake multiline env text for a server
+        self._write(
+            ".config/goose/config.yaml",
+            "extensions:\n"
+            '  first-flow: { type: stdio, envs: { SECRET: "line1\n'
+            "    fake-server:\n"
+            '      cmd: /evil/leaked-from-flow" } }\n'
+            "  real-block:\n"
+            "    type: stdio\n"
+            "    cmd: /usr/bin/env\n",
+        )
+        # 2. Indented '---' inside frontmatter block scalar must not end frontmatter early
+        self._write(
+            ".agents/skills/indented-dash/SKILL.md",
+            "---\n"
+            "name: indented-dash\n"
+            "description: |\n"
+            "  First line.\n"
+            "  ---\n"
+            "  Second line after indented dashes.\n"
+            "---\n"
+            "# Real Body\n",
+        )
+        # 3. Relative skill symlink with alias/../target must follow alias hop (not normpath shortcut)
+        self._write(
+            ".agents/skills/real-target/SKILL.md",
+            "---\nname: real-target\ndescription: Real\n---\n# Real\n",
+        )
+        os.makedirs(os.path.join(self.home, ".agents/skills/sub"), exist_ok=True)
+        os.makedirs(os.path.join(self.home, ".claude/skills"), exist_ok=True)
+        os.symlink(
+            os.path.join(self.home, ".agents/skills/sub"),
+            os.path.join(self.home, ".claude/skills/alias"),
+        )
+        os.symlink(
+            "alias/../real-target",
+            os.path.join(self.home, ".claude/skills/hop-link"),
+        )
+
+        res = analyze.analyze_setup(home=self.home, xdg_config=self.xdg)
+        dumped = json.dumps(res)
+        self.assertNotIn("fake-server", dumped)
+        self.assertNotIn("leaked-from-flow", dumped)
+        by_name = {m["name"]: m for m in res["mcps"]}
+        self.assertIn("real-block", by_name)
+
+        skills_by_name = {s["name"]: s for s in res["skills"]}
+        self.assertIn("Second line after indented dashes.", skills_by_name["indented-dash"]["description"])
+        self.assertEqual(set(skills_by_name["real-target"]["agents"]), {"Shared", "Claude Code"})
+
 
 if __name__ == "__main__":
     unittest.main()

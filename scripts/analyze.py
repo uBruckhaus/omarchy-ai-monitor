@@ -507,11 +507,11 @@ def _extract_headings(body: str) -> list[str]:
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Minimal linear-time YAML-like frontmatter parser (no regex backtracking or external deps)."""
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip("\r\n") != "---":
         return {}, text
     end_idx = -1
     for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
+        if lines[i].rstrip("\r\n") == "---":
             end_idx = i
             break
     if end_idx < 0:
@@ -682,7 +682,7 @@ def _scan_skills(
                     resolved_target = (
                         link_target
                         if os.path.isabs(link_target)
-                        else os.path.normpath(os.path.join(canonical_root, link_target))
+                        else os.path.join(canonical_root, link_target)
                     )
                     opened_skill = _open_trusted_path(
                         resolved_target,
@@ -963,10 +963,14 @@ def _parse_yaml_mcps(raw: str, *, section_key: str = "extensions") -> dict[str, 
             skip_envs = False
             env_key_indent = -1
         if server_indent < 0 or indent <= server_indent:
+            if server_indent < 0:
+                if trimmed[0] in ("{", "[", "-"):
+                    # Flow-style or sequence section value: skip the entire section safely.
+                    break
+                server_indent = indent
             colon = find_yaml_colon(trimmed)
             if colon > 0 and colon == len(trimmed) - 1:
                 candidate = unquote(trimmed[:colon])
-                server_indent = indent
                 field_indent = -1
                 in_envs = False
                 skip_envs = False
