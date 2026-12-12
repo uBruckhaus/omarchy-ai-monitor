@@ -159,7 +159,12 @@ def _resolve_trusted_anchor(path: str) -> str | None:
     if not path or not os.path.isabs(path) or "\x00" in path:
         return None
     uid = _euid()
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    dir_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | os.O_CLOEXEC
+    )
     pending = [p for p in path.split(os.sep) if p and p != "."]
     resolved_parts: list[str] = []
     hops = 0
@@ -250,6 +255,7 @@ def _open_trusted_path(
     allowed_roots: tuple[str, ...],
     start_fd: int | None = None,
     start_canonical: str | None = None,
+    readable_dir: bool = False,
 ) -> tuple[int, str] | None:
     """Walk [path] from `/` (or pinned [start_fd]) validating every directory and symlink hop.
 
@@ -262,7 +268,13 @@ def _open_trusted_path(
     if start_fd is None and not os.path.isabs(path):
         return None
     uid = _euid()
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    trav_dir_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | os.O_CLOEXEC
+    )
+    read_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_CLOEXEC
 
     pending = [p for p in path.split(os.sep) if p and p != "."]
@@ -279,7 +291,7 @@ def _open_trusted_path(
         anchor_depth = len(resolved_parts)
     else:
         try:
-            cur_fd = os.open(os.sep, dir_flags)
+            cur_fd = os.open(os.sep, trav_dir_flags)
         except OSError:
             return None
         resolved_parts = []
@@ -296,7 +308,7 @@ def _open_trusted_path(
         resolved_parts.clear()
         anchor_depth = 0
         try:
-            fd_stack.append(os.open(os.sep, dir_flags))
+            fd_stack.append(os.open(os.sep, trav_dir_flags))
             return True
         except OSError:
             return False
@@ -360,8 +372,9 @@ def _open_trusted_path(
                 if _is_disallowed_system_path(next_canonical):
                     close_stack()
                     return None
+                open_flags = read_dir_flags if (is_last and expect_dir and readable_dir) else trav_dir_flags
                 try:
-                    nxt_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+                    nxt_fd = os.open(part, open_flags, dir_fd=parent_fd)
                 except OSError:
                     close_stack()
                     return None
@@ -435,7 +448,14 @@ def _open_trusted_path(
                     return None
                 within_home = _is_within_canonical(canonical, allowed_roots)
                 if _is_trusted_dir_stat(st, uid) and (within_home or (uid > 0 and st.st_uid == uid)):
-                    res_fd = fd_stack.pop()
+                    if readable_dir:
+                        try:
+                            res_fd = os.open(".", read_dir_flags, dir_fd=top_fd)
+                        except OSError:
+                            close_stack()
+                            return None
+                    else:
+                        res_fd = fd_stack.pop()
                     close_stack()
                     return res_fd, canonical
         close_stack()
@@ -687,7 +707,12 @@ def _scan_skills(
     truncated = False
 
     for agent_id, agent_label, root in roots:
-        opened_root = _open_trusted_path(root, expect_dir=True, allowed_roots=allowed_roots)
+        opened_root = _open_trusted_path(
+            root,
+            expect_dir=True,
+            allowed_roots=allowed_roots,
+            readable_dir=True,
+        )
         if opened_root is None:
             continue
         root_fd, canonical_root = opened_root

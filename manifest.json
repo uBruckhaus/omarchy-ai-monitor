@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ubruckhaus.ai-monitor",
   "name": "AI Journal",
-  "version": "0.3.26",
+  "version": "0.3.27",
   "author": "uBruckhaus",
   "description": "A private, plain-language journal of what your AI assistants do for you — plus a read-only Analyze tab that explains your Rules, Skills, and MCP tools and their startup token impact. Connect assistants by dragging on a map, log quick notes from browser AIs, search history, copy recaps for another AI, and switch between Everyday mode and Developer mode (tokens, CSV export, Git/GitHub links). Opens from the bar or as a window.",
   "kinds": [

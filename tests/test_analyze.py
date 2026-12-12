@@ -600,6 +600,21 @@ class AnalyzeSetupTests(unittest.TestCase):
         self.assertIn("Cursor", names)
         self.assertIn("Cursor Addon", names)
 
+        # 3. Execute-only (0711) ancestor directory above HOME still allows Analyze traversal via O_PATH
+        exec_only = tempfile.mkdtemp()
+        try:
+            sub_home = os.path.join(exec_only, "u")
+            os.makedirs(os.path.join(sub_home, ".claude"), exist_ok=True)
+            with open(os.path.join(sub_home, ".claude", "CLAUDE.md"), "w", encoding="utf-8") as fh:
+                fh.write("# Under 0711 Ancestor\n")
+            os.chmod(exec_only, 0o711)
+            res_0711 = analyze.analyze_setup(home=sub_home, xdg_config=os.path.join(sub_home, ".config"))
+            self.assertEqual([r["label"] for r in res_0711["rules"]], ["Claude Code"])
+        finally:
+            os.chmod(exec_only, 0o700)
+            import shutil as _shutil
+            _shutil.rmtree(exec_only, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
