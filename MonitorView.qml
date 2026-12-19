@@ -587,16 +587,26 @@ PanelKeyCatcher {
     }
     if (cmd === "impact_preview") {
       if (!meta || res.id !== root.impactReq) return
+      var previewSubmitted = root.impactSubmittedJson
       root.impactReq = ""
+      root.impactSubmittedJson = ""
       root.impactBusy = false
       impactTimeoutTimer.stop()
+      if (root.impactPasteJson !== previewSubmitted) {
+        root.impactPreviewDiffs = []
+        if (res.ok) return
+      }
       root.impactDialogUrgent = !res.ok
       root.impactDialogMsg = res.message || ""
       root.impactPreviewDiffs = (res.ok && Array.isArray(res.diffs)) ? res.diffs : []
       return
     }
     if (cmd === "impact_apply" || cmd === "impact_rollback" || cmd === "impact_reset") {
-      if (!meta || res.id !== root.impactReq) return
+      if (!meta) return
+      if (res.id !== root.impactReq) {
+        if (res.ok && res.impact) root.impactStatusData = res.impact
+        return
+      }
       var submitted = root.impactSubmittedJson
       root.impactReq = ""
       root.impactSubmittedJson = ""
@@ -1076,7 +1086,7 @@ PanelKeyCatcher {
       return
     }
     root.impactReq = reqId
-    root.impactSubmittedJson = (cmd === "impact_apply" && payload.json !== undefined) ? String(payload.json) : ""
+    root.impactSubmittedJson = ((cmd === "impact_apply" || cmd === "impact_preview") && payload.json !== undefined) ? String(payload.json) : ""
     root.impactBusy = true
     impactTimeoutTimer.restart()
   }
@@ -1872,7 +1882,6 @@ PanelKeyCatcher {
     property string placeholder: ""
     property int maximumLength: 80
     property var pasteHandler: null
-    property bool enabled: true
     opacity: enabled ? 1.0 : 0.6
     signal edited(string value)
     signal accepted()
@@ -6422,7 +6431,7 @@ PanelKeyCatcher {
                 placeholder: root.t("impactPastePh")
                 maximumLength: 24576
                 pasteHandler: function(field) { root.pasteBoundedInto(field, 24576) }
-                onEdited: function(v) { root.impactPasteJson = v }
+                onEdited: function(v) { root.impactPasteJson = v; root.impactPreviewDiffs = [] }
               }
               Row {
                 spacing: Style.space(6)

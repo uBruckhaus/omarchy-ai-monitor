@@ -4,7 +4,7 @@
 
 An Omarchy bar widget and pop-out window that keeps a clean, searchable diary of the work your AI assistants finish: writing and editing texts, research, planning, learning, translating, emails, spreadsheets, smart home, images, websites, and coding.
 
-![AI Journal v0.3.31: Live Journal & Map with receiving indicators, Exact-day History with Task Spans & Edit/Delete, Time/Tokens/Cost Stats with opt-in Energy & Water estimates, and Everyday / Developer Mode](preview.png)
+![AI Journal v0.3.32: Live Journal & Map with receiving indicators, Exact-day History with Task Spans & Edit/Delete, Time/Tokens/Cost Stats with opt-in Energy & Water estimates, and Everyday / Developer Mode](preview.png)
 
 **Starts simple for everyone — grows with you when you want Developer power:**
 

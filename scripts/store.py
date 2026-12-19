@@ -1376,19 +1376,27 @@ def token_collection_for(agent, *, config=None, read_disk: bool = True) -> bool:
         config = _read_config()
     if not isinstance(config, dict):
         return False
-    key = agent_key(agent)
-    if key is None and isinstance(agent, str) and "/" in agent:
+    candidates: list[str] = []
+    if isinstance(agent, str) and "/" in agent:
         base = agent.split("/", 1)[0].strip()
-        key = agent_key(base) or _normalize_agent_slug(base)
-    if key is None:
-        key = _normalize_agent_slug(agent)
-    if key is None:
+        base_key = agent_key(base)
+        if base_key:
+            candidates.append(base_key)
+    full_key = agent_key(agent)
+    if full_key and full_key not in candidates:
+        candidates.append(full_key)
+    full_slug = _normalize_agent_slug(agent)
+    if full_slug and full_slug not in candidates:
+        candidates.append(full_slug)
+    if not candidates:
         return True
     raw = config.get("token_collection")
     if not isinstance(raw, dict):
         return True
-    val = raw.get(key)
-    return val if isinstance(val, bool) else True
+    for k in candidates:
+        if raw.get(k) is False:
+            return False
+    return True
 
 
 def read_token_collection(*, config=None) -> dict[str, bool]:

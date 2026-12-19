@@ -2183,6 +2183,41 @@ class SchemaV5AndParityTest(StoreTestCase):
         self.assertIsNone(w_fin["input_tokens"])
         self.assertIsNone(w_fin["cost_usd"])
 
+    def test_token_collection_opt_out_preserves_slash_label_slug(self):
+        self.write_config({"token_collection": {"research-assistant": False}})
+        self.assertFalse(store.token_collection_for("Research/Assistant"))
+        s = self.open()
+        w_log = s.log(
+            "Slash label", "Should drop usage.",
+            agent="Research/Assistant",
+            input_tokens=600, output_tokens=150, cost_usd=0.06,
+        )
+        self.assertIsNone(w_log["input_tokens"])
+        self.assertIsNone(w_log["output_tokens"])
+        self.assertIsNone(w_log["cost_usd"])
+
+        w_open = s.start("Open slash", agent="Research/Assistant")
+        w_fin = s.finish(w_open["id"], summary="Done.", input_tokens=200, output_tokens=50, cost_usd=0.02)
+        self.assertIsNone(w_fin["input_tokens"])
+        self.assertIsNone(w_fin["cost_usd"])
+
+    def test_token_collection_opt_out_checks_base_client_before_version_suffix_alias(self):
+        self.write_config({"token_collection": {"pi": False}})
+        self.assertFalse(store.token_collection_for("pi-coding-agent/1.2.3-claude"))
+        s = self.open()
+        w_log = s.log(
+            "Pi version suffix", "Should drop usage.",
+            agent="Research assistant", client="pi-coding-agent/1.2.3-claude",
+            input_tokens=700, output_tokens=100, cost_usd=0.07,
+        )
+        self.assertIsNone(w_log["input_tokens"])
+        self.assertIsNone(w_log["cost_usd"])
+
+        w_open = s.start("Open Pi suffix", agent="Research assistant", client="pi-coding-agent/1.2.3-claude")
+        w_fin = s.finish(w_open["id"], summary="Done.", input_tokens=250, output_tokens=50, cost_usd=0.03)
+        self.assertIsNone(w_fin["input_tokens"])
+        self.assertIsNone(w_fin["cost_usd"])
+
     def test_external_same_second_update_triggers_revision_bump(self):
         s = self.open()
         w = s.log("Orig title", "Compared A & B < C.", duration_minutes=5)
