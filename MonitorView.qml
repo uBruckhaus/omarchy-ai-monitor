@@ -216,6 +216,8 @@ PanelKeyCatcher {
   property string handoffCopiedId: ""
   // Finished work Edit / Delete inline state
   property string editingWorkId: ""
+  property string editingWorkReq: ""
+  property bool editingWorkLoading: false
   property string editingWorkUpdatedAt: ""
   property int editingWorkRevision: -1
   property string editingWorkOrigTitle: ""
@@ -237,12 +239,16 @@ PanelKeyCatcher {
   property string impactDialogMsg: ""
   property bool impactDialogUrgent: false
   property bool impactBusy: false
+  property string impactReq: ""
+  property string impactSubmittedJson: ""
   property string impactPromptCopied: ""
   Timer {
     id: impactTimeoutTimer
     interval: 6000
     onTriggered: {
       if (!root.impactBusy) return
+      root.impactReq = ""
+      root.impactSubmittedJson = ""
       root.impactBusy = false
       root.impactDialogUrgent = true
       root.impactDialogMsg = root.t("impactTimeout")
@@ -286,7 +292,10 @@ PanelKeyCatcher {
     root.cardGroupPickerId = ""
     root.sortNowOpen = false
     root.editingWorkId = ""
+    root.editingWorkReq = ""
+    root.editingWorkLoading = false
     root.deletingWorkId = ""
+    root.workActionMessage = ""
     root.refreshPageData()
   }
   // Help and Settings never show at the same time.
@@ -389,7 +398,12 @@ PanelKeyCatcher {
       root.quickLogBusy = false
       root.historyLoading = false
       root.statsLoading = false
+      root.editingWorkId = ""
+      root.editingWorkReq = ""
+      root.editingWorkLoading = false
       root.impactBusy = false
+      root.impactReq = ""
+      root.impactSubmittedJson = ""
       impactTimeoutTimer.stop()
       root.topicBusyKey = ""
       root.topicConfirmKey = ""
@@ -524,7 +538,15 @@ PanelKeyCatcher {
       return
     }
     if (cmd === "work_get_edit") {
-      if (!meta || !res.ok || !res.work) return
+      if (!meta || res.id !== root.editingWorkReq) return
+      root.editingWorkReq = ""
+      root.editingWorkLoading = false
+      if (!res.ok || !res.work) {
+        root.editingWorkId = ""
+        root.workActionUrgent = true
+        root.workActionMessage = res.message || root.t("editLoadFailed")
+        return
+      }
       if (root.editingWorkId !== res.work.id) return
       root.editingWorkUpdatedAt = res.work.updated_at || root.editingWorkUpdatedAt
       root.editingWorkRevision = (res.work.revision !== undefined && res.work.revision !== null) ? Number(res.work.revision) : root.editingWorkRevision
@@ -564,7 +586,8 @@ PanelKeyCatcher {
       return
     }
     if (cmd === "impact_preview") {
-      if (!meta) return
+      if (!meta || res.id !== root.impactReq) return
+      root.impactReq = ""
       root.impactBusy = false
       impactTimeoutTimer.stop()
       root.impactDialogUrgent = !res.ok
@@ -573,7 +596,10 @@ PanelKeyCatcher {
       return
     }
     if (cmd === "impact_apply" || cmd === "impact_rollback" || cmd === "impact_reset") {
-      if (!meta) return
+      if (!meta || res.id !== root.impactReq) return
+      var submitted = root.impactSubmittedJson
+      root.impactReq = ""
+      root.impactSubmittedJson = ""
       root.impactBusy = false
       impactTimeoutTimer.stop()
       root.impactDialogUrgent = !res.ok
@@ -581,7 +607,7 @@ PanelKeyCatcher {
       if (res.ok && res.impact) {
         root.impactStatusData = res.impact
         root.impactPreviewDiffs = []
-        if (cmd === "impact_apply") root.impactPasteJson = ""
+        if (cmd === "impact_apply" && root.impactPasteJson === submitted) root.impactPasteJson = ""
       }
       return
     }
@@ -1022,6 +1048,38 @@ PanelKeyCatcher {
     root.historyGroup = root.statsGroup
     root.setPage("history")
   }
+  function utf8ByteLength(str) {
+    var s = String(str || "")
+    var bytes = 0
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i)
+      if (c < 0x80) bytes += 1
+      else if (c < 0x800) bytes += 2
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) { bytes += 4; i++ }
+      else bytes += 3
+    }
+    return bytes
+  }
+  function sendImpactAction(cmd, extra) {
+    if (root.impactBusy) return
+    var payload = Object.assign({ cmd: cmd }, extra || {})
+    var encoded = JSON.stringify(payload)
+    if (root.utf8ByteLength(encoded) > 60000) {
+      root.impactDialogUrgent = true
+      root.impactDialogMsg = root.t("impactTimeout")
+      return
+    }
+    var reqId = root.send(payload, { cmd: cmd })
+    if (reqId === "") {
+      root.impactDialogUrgent = true
+      root.impactDialogMsg = root.t("impactTimeout")
+      return
+    }
+    root.impactReq = reqId
+    root.impactSubmittedJson = (cmd === "impact_apply" && payload.json !== undefined) ? String(payload.json) : ""
+    root.impactBusy = true
+    impactTimeoutTimer.restart()
+  }
   function startEditWork(w) {
     if (!w || w.status !== "done") return
     root.deletingWorkId = ""
@@ -1032,13 +1090,21 @@ PanelKeyCatcher {
     root.editingWorkOrigSummary = w.summary || ""
     root.editingWorkTitle = w.title || ""
     root.editingWorkSummary = w.summary || ""
+    root.editingWorkLoading = true
     root.workActionMessage = ""
-    if (root.editingWorkId !== "") {
-      root.send({ cmd: "work_get_edit", work_id: root.editingWorkId }, { cmd: "work_get_edit", workId: root.editingWorkId })
+    var reqId = root.send({ cmd: "work_get_edit", work_id: root.editingWorkId }, { cmd: "work_get_edit", workId: root.editingWorkId })
+    if (reqId === "") {
+      root.editingWorkId = ""
+      root.editingWorkReq = ""
+      root.editingWorkLoading = false
+      root.workActionUrgent = true
+      root.workActionMessage = root.t("editLoadFailed")
+      return
     }
+    root.editingWorkReq = reqId
   }
   function submitEditWork() {
-    if (!root.editingWorkId) return
+    if (!root.editingWorkId || root.editingWorkLoading) return
     var t = root.editingWorkTitle.trim()
     var s = root.editingWorkSummary.trim()
     if (!t || !s) { root.workActionUrgent = true; root.workActionMessage = root.t("editRequired"); return }
@@ -1806,6 +1872,8 @@ PanelKeyCatcher {
     property string placeholder: ""
     property int maximumLength: 80
     property var pasteHandler: null
+    property bool enabled: true
+    opacity: enabled ? 1.0 : 0.6
     signal edited(string value)
     signal accepted()
     implicitHeight: Style.font.caption + Style.space(12)
@@ -2156,8 +2224,14 @@ PanelKeyCatcher {
             y: Style.space(6)
             width: parent.width - Style.space(16)
             spacing: Style.space(5)
+            Caption {
+              visible: root.editingWorkLoading
+              width: parent.width
+              text: root.t("loading")
+            }
             PlainTextField {
               width: parent.width
+              enabled: !root.editingWorkLoading
               text: root.editingWorkTitle
               placeholder: root.t("quickLogTitlePh")
               maximumLength: 160
@@ -2165,6 +2239,7 @@ PanelKeyCatcher {
             }
             PlainTextField {
               width: parent.width
+              enabled: !root.editingWorkLoading
               text: root.editingWorkSummary
               placeholder: root.t("quickLogSummaryPh")
               maximumLength: 2000
@@ -2174,6 +2249,7 @@ PanelKeyCatcher {
               spacing: Style.space(6)
               Button {
                 text: root.t("saveChanges")
+                enabled: !root.editingWorkLoading
                 bordered: true
                 radius: root.corners.control
                 fontSize: Style.font.caption
@@ -5296,6 +5372,12 @@ PanelKeyCatcher {
                   }
 
                   PanelSectionHeader { text: root.t("finishedToday").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+          Caption {
+            visible: root.workActionMessage !== ""
+            width: parent.width
+            text: root.workActionMessage
+            color: root.workActionUrgent ? Commons.Color.urgent : root.green
+          }
                   Caption {
                     width: parent.width
                     text: root.doneToday.length === 0 ? root.t("nothingFinished")
@@ -5621,6 +5703,12 @@ PanelKeyCatcher {
           }
 
           PanelSectionHeader { text: root.t("finishedToday").toUpperCase(); foreground: root.fg; fontFamily: root.font }
+          Caption {
+            visible: root.workActionMessage !== ""
+            width: parent.width
+            text: root.workActionMessage
+            color: root.workActionUrgent ? Commons.Color.urgent : root.green
+          }
           Caption {
             visible: root.doneToday.length === 0
             width: parent.width
@@ -6312,10 +6400,8 @@ PanelKeyCatcher {
                   fontSize: Style.font.caption
                   foreground: root.fg
                   fontFamily: root.font
-                  onClicked: {
-                    root.impactBusy = true
-                    root.send({ cmd: "impact_rollback" }, { cmd: "impact_rollback" })
-                  }
+                  enabled: !root.impactBusy
+                  onClicked: root.sendImpactAction("impact_rollback")
                 }
                 Button {
                   visible: root.impactCustom || (root.impactStatusData && root.impactStatusData.is_custom)
@@ -6325,10 +6411,8 @@ PanelKeyCatcher {
                   fontSize: Style.font.caption
                   foreground: root.dim
                   fontFamily: root.font
-                  onClicked: {
-                    root.impactBusy = true
-                    root.send({ cmd: "impact_reset" }, { cmd: "impact_reset" })
-                  }
+                  enabled: !root.impactBusy
+                  onClicked: root.sendImpactAction("impact_reset")
                 }
               }
               PlainTextField {
@@ -6350,12 +6434,7 @@ PanelKeyCatcher {
                   foreground: root.fg
                   fontFamily: root.font
                   enabled: !root.impactBusy && root.impactPasteJson.trim() !== ""
-                  onClicked: {
-                    if (root.send({ cmd: "impact_preview", json: root.impactPasteJson }, { cmd: "impact_preview" }) !== "") {
-                      root.impactBusy = true
-                      impactTimeoutTimer.restart()
-                    }
-                  }
+                  onClicked: root.sendImpactAction("impact_preview", { json: root.impactPasteJson })
                 }
                 Button {
                   text: root.t("impactApply")
@@ -6365,12 +6444,7 @@ PanelKeyCatcher {
                   foreground: Commons.Color.accent
                   fontFamily: root.font
                   enabled: !root.impactBusy && root.impactPasteJson.trim() !== ""
-                  onClicked: {
-                    if (root.send({ cmd: "impact_apply", json: root.impactPasteJson }, { cmd: "impact_apply" }) !== "") {
-                      root.impactBusy = true
-                      impactTimeoutTimer.restart()
-                    }
-                  }
+                  onClicked: root.sendImpactAction("impact_apply", { json: root.impactPasteJson })
                 }
               }
               Caption {

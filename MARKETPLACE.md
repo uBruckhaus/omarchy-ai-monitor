@@ -50,7 +50,7 @@ https://github.com/uBruckhaus/omarchy-ai-monitor
 ubruckhaus.ai-monitor
 
 ### Version
-0.3.30
+0.3.31
 
 ### Category
 Tools

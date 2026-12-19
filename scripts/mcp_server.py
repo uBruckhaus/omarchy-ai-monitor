@@ -158,10 +158,10 @@ def _l(max_items, item_max, desc):
 
 _TOKENS = 10 ** 12
 _WORK_ID = _s(64, "Id returned by work_start. Optional when exactly one work of yours is open.")
-_IN_TOK = _i(0, _TOKENS, "Uncached input tokens used so far (disjoint from cache_read_tokens), if known.")
+_IN_TOK = _i(0, _TOKENS, "Uncached input tokens used so far (disjoint from cache_read_tokens and cache_write_tokens), if known.")
 _OUT_TOK = _i(0, _TOKENS, "Output tokens used so far, if known.")
 _CACHE_READ_TOK = _i(0, _TOKENS, "Cache-read input tokens (disjoint from input_tokens), if known.")
-_CACHE_WRITE_TOK = _i(0, _TOKENS, "Cache-write input tokens, if known.")
+_CACHE_WRITE_TOK = _i(0, _TOKENS, "Cache-write input tokens (disjoint from input_tokens), if known.")
 _REASONING_TOK = _i(0, _TOKENS, "Reasoning or thinking tokens, if known.")
 _COST = _n(0, 1_000_000, "Estimated cost in US dollars, if known.")
 _OUTCOME = _e(["done", "partial", "cancelled"], "How it ended (default done).")

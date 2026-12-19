@@ -281,8 +281,19 @@ Item {
                 direct_water_ml_per_1k_tokens: { low: 0.05, mid: 0.6, high: 3.5 },
                 indirect_water_ml_per_1k_tokens: { low: 0.5, mid: 2.8, high: 9.0 }
             })
-            check(imp !== null && imp.activeTokens === 3000 && Math.abs(imp.energyWh.mid - 3.0) < 1e-6 && Math.abs(imp.totalWaterMl.mid - 10.2) < 1e-6,
+            check(imp !== null && imp.activeTokens === 3000 && Math.abs(imp.energyWh.mid - 3.0) < 1e-6 && Math.abs(imp.totalWaterMl.mid - 10.2) < 1e-6 && imp.cacheOverlapUncertain === true,
                   "estimateImpact weights cache_read and does not double-count reasoning")
+            const impCw = M.estimateImpact({
+                works: 1, works_with_tokens: 1,
+                input_tokens: 1000, output_tokens: 0,
+                cache_read_tokens: 0, cache_write_tokens: 500, reasoning_tokens: 0
+            }, {
+                version: "2026.12-default", updated_at: "2026-12-19", cache_read_weight: 0.1,
+                energy_wh_per_1k_tokens: { low: 0.3, mid: 1.0, high: 2.5 },
+                direct_water_ml_per_1k_tokens: { low: 0.05, mid: 0.6, high: 3.5 },
+                indirect_water_ml_per_1k_tokens: { low: 0.5, mid: 2.8, high: 9.0 }
+            })
+            check(impCw !== null && impCw.cacheOverlapUncertain === true, "estimateImpact flags cache_write overlap uncertainty")
             check(M.estimateImpact({ works: 1, works_with_tokens: 0 }, {}) === null, "estimateImpact returns null without token coverage")
 
             // I18n check across all 8 languages for new Phase B keys.

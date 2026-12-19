@@ -2164,6 +2164,25 @@ class SchemaV5AndParityTest(StoreTestCase):
         self.assertIsNone(w_fin["input_tokens"])
         self.assertIsNone(w_fin["cost_usd"])
 
+    def test_token_collection_opt_out_matches_versioned_pi_client_with_custom_label(self):
+        self.write_config({"token_collection": {"pi": False}})
+        s = self.open()
+        w_log = s.log(
+            "Pi custom", "Should drop usage.",
+            agent="Research assistant", client="pi-coding-agent/1.2.3",
+            input_tokens=800, output_tokens=200, cache_write_tokens=100, cost_usd=0.08,
+        )
+        self.assertIsNone(w_log["input_tokens"])
+        self.assertIsNone(w_log["cache_write_tokens"])
+        self.assertIsNone(w_log["cost_usd"])
+
+        w_open = s.start("Open Pi", agent="Research assistant", client="pi-coding-agent/1.2.3")
+        w_upd = s.update(w_open["id"], input_tokens=300, cache_write_tokens=50, cost_usd=0.02)
+        self.assertIsNone(w_upd["input_tokens"])
+        w_fin = s.finish(w_open["id"], summary="Done.", input_tokens=300, cache_write_tokens=50, cost_usd=0.02)
+        self.assertIsNone(w_fin["input_tokens"])
+        self.assertIsNone(w_fin["cost_usd"])
+
     def test_external_same_second_update_triggers_revision_bump(self):
         s = self.open()
         w = s.log("Orig title", "Compared A & B < C.", duration_minutes=5)
@@ -2190,8 +2209,11 @@ class SchemaV5AndParityTest(StoreTestCase):
         try:
             reader.execute("BEGIN")
             reader.execute("SELECT COUNT(*) FROM works").fetchone()
+            t0 = time.monotonic()
             self.assertTrue(s.delete_finished_work(w["id"], confirm=True))
+            elapsed = time.monotonic() - t0
             self.assertFalse(s.last_delete_wal_truncated)
+            self.assertLess(elapsed, 1.0)
         finally:
             reader.execute("ROLLBACK")
             reader.close()

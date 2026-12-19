@@ -210,6 +210,11 @@ class TestImpactFactors(unittest.TestCase):
             impact_factors.default_factor_table(),
         )
         self.assertTrue(est["cache_overlap_uncertain"])
+        est_cw = impact_factors.estimate_impact(
+            {"works": 1, "works_with_tokens": 1, "input_tokens": 500, "cache_write_tokens": 300},
+            impact_factors.default_factor_table(),
+        )
+        self.assertTrue(est_cw["cache_overlap_uncertain"])
 
 
 if __name__ == "__main__":

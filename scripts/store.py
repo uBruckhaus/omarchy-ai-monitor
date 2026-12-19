@@ -1376,7 +1376,12 @@ def token_collection_for(agent, *, config=None, read_disk: bool = True) -> bool:
         config = _read_config()
     if not isinstance(config, dict):
         return False
-    key = agent_key(agent) or _normalize_agent_slug(agent)
+    key = agent_key(agent)
+    if key is None and isinstance(agent, str) and "/" in agent:
+        base = agent.split("/", 1)[0].strip()
+        key = agent_key(base) or _normalize_agent_slug(base)
+    if key is None:
+        key = _normalize_agent_slug(agent)
     if key is None:
         return True
     raw = config.get("token_collection")
@@ -2432,16 +2437,29 @@ class Store:
                 self._conn.execute("PRAGMA secure_delete = OFF")
             if deleted > 0:
                 wal_truncated = False
-                for attempt in range(4):
-                    try:
-                        res = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                        if res is not None and int(res[0]) == 0:
-                            wal_truncated = True
+                deadline = time.monotonic() + 0.25
+                try:
+                    self._conn.execute("PRAGMA busy_timeout = 50")
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    for attempt in range(3):
+                        try:
+                            res = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                            if res is not None and int(res[0]) == 0:
+                                wal_truncated = True
+                                break
+                        except sqlite3.OperationalError:
+                            pass
+                        if attempt < 2 and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        else:
                             break
+                finally:
+                    try:
+                        self._conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
                     except sqlite3.OperationalError:
                         pass
-                    if attempt < 3:
-                        time.sleep(0.02)
                 self.last_delete_wal_truncated = wal_truncated
             else:
                 self.last_delete_wal_truncated = True

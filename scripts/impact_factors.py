@@ -361,7 +361,7 @@ def estimate_impact(totals: dict, factors: dict) -> dict:
         "indirect_water_ml": scale(factors["indirect_water_ml_per_1k_tokens"]),
         "factor_version": factors["version"],
         "factor_updated_at": factors["updated_at"],
-        "cache_overlap_uncertain": cr_tok > 0,
+        "cache_overlap_uncertain": (cr_tok > 0 or cw_tok > 0),
         "has_estimate": covered > 0 and active_tokens > 0,
     }
 

@@ -2286,7 +2286,7 @@ class Monitor:
         msg = (
             "Deleted entry."
             if wal_truncated
-            else "Entry deleted; WAL cleanup pending until other readers close."
+            else "Entry deleted; WAL truncation was skipped because another reader is open."
         )
         return self._result(req_id, "work_delete", True, msg, deleted=True, wal_truncated=wal_truncated)
 
