@@ -861,10 +861,22 @@ function _dominantGroup(groupTotals) {
   return ids[0]
 }
 
+function _toArray(val) {
+  if (!val || typeof val === "string") return []
+  if (Array.isArray(val)) return val
+  if (typeof val.length === "number" && val.length >= 0) {
+    var out = []
+    for (var i = 0; i < val.length; i++) out.push(val[i])
+    return out
+  }
+  return []
+}
+
 // Groups finished works into deterministic collapsible topic clusters.
 // Pass preserveOrder=true (e.g. Today's finished list) to keep input completion order.
 function groupWorksByTopicCluster(works, knownTopics, preserveOrder) {
-  if (!Array.isArray(works) || works.length === 0) return []
+  works = _toArray(works)
+  if (works.length === 0) return []
   var standaloneKnown = _standaloneKnownMap(knownTopics)
 
   var topicDisplays = Object.create(null)
@@ -956,7 +968,8 @@ function groupWorksByTopicCluster(works, knownTopics, preserveOrder) {
 // Groups Stats by_topic rows into deterministic collapsible topic clusters.
 // Optional totals ({ active_seconds, works }) prevents truncated lists from overstating shares.
 function clusterTopicStats(rows, knownTopics, totals) {
-  if (!Array.isArray(rows) || rows.length === 0) return []
+  rows = _toArray(rows)
+  if (rows.length === 0) return []
   var standaloneKnown = _standaloneKnownMap(knownTopics)
 
   var rowSeconds = 0

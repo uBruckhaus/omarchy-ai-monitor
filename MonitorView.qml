@@ -1803,7 +1803,8 @@ PanelKeyCatcher {
     readonly property string workGroup: card.work.group || "uncategorised"
     readonly property color workGroupColor: root.groupColor(card.workGroup)
     width: parent ? parent.width : 300
-    height: cardColumn.implicitHeight + Style.space(12)
+    implicitHeight: cardColumn.implicitHeight + Style.space(12)
+    height: implicitHeight
     radius: root.corners.radius
     color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, cardMouse.containsMouse ? 0.07 : 0.035)
     border.width: 1
@@ -2019,6 +2020,7 @@ PanelKeyCatcher {
         width: parent.width
         textFormat: Text.PlainText
         text: card.extra
+        wrapMode: Text.WordWrap
         color: root.dim
         font.family: root.font
         font.pixelSize: Style.font.caption
@@ -2258,7 +2260,7 @@ PanelKeyCatcher {
 
     implicitHeight: groupCol.implicitHeight
     height: implicitHeight
-    radius: root.corners.medium
+    radius: root.corners.radius
     color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, headerMouse.containsMouse ? 0.08 : 0.05)
     border.width: 1
     border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
@@ -2270,7 +2272,8 @@ PanelKeyCatcher {
       Item {
         id: headerBox
         width: parent.width
-        height: headerInner.implicitHeight + Style.space(18)
+        implicitHeight: headerInner.implicitHeight + Style.space(18)
+        height: implicitHeight
 
         Column {
           id: headerInner

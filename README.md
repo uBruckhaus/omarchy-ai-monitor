@@ -4,13 +4,15 @@
 
 An Omarchy bar widget and pop-out window that keeps a clean, searchable diary of the work your AI assistants finish: writing and editing texts, research, planning, learning, translating, emails, spreadsheets, smart home, images, websites, and coding.
 
-![AI Journal: Today with Quick Note & Welcome, Searchable History, Drag-to-Connect Map, and Everyday / Developer Mode](preview.png)
+![AI Journal v0.3.29: Live Journal & Map with receiving indicators, Exact-day History with Task Spans & Edit/Delete, Time/Tokens/Cost Stats with opt-in Energy & Water estimates, and Everyday / Developer Mode](preview.png)
 
 **Starts simple for everyone — grows with you when you want Developer power:**
 
 - **Analyze (Rules · Skills · MCPs · Token Impact):** Look inside your AI setup without opening a terminal. See what each assistant loads before your first message, what is inside every Skill (`SKILL.md`), Rule file, and MCP tool, and catch heavy rules or missing MCP commands — 100% read-only, never spawns third-party MCP servers, and never reads secret env values.
 - **Everyday Mode (default):** Plain words, zero jargon. See what your AI assistants finished today, log quick notes from browser AIs (ChatGPT, Claude, Gemini web), search past notes in an instant, and copy a clean recap to continue in another AI chat. No tokens, regexes, or Git noise in your way.
-- **Developer Mode (1-click switch in Settings):** Unlock token & cost breakdowns, Group × Agent matrices, CSV exports, custom regex topic rules, and optional Git/GitHub repository, branch, commit range (`base..head`), and clickable GitHub links.
+- **Developer Mode (1-click switch in Settings):** Unlock per-agent token collection toggles, normalized cache read/write & reasoning token breakdowns with coverage counts, unified **Time / Tokens / Cost** daily charts with exact-day drill-down, Group × Agent matrices, CSV exports, custom regex topic rules, optional Git/GitHub links, and opt-in **Energy & Water scenario estimates** (with transparent sources and manual pasted-JSON updates).
+- **Live data-reception indicators:** A green indicator in the bar icon and on the Map shows when an assistant is actively sending data, expiring automatically once the cooldown window ends.
+- **Edit & delete finished entries:** Fix a title or summary inline or securely delete a finished entry from Today or History (optimistic revision-checked; never exposed to connected assistants over MCP).
 - **Connect by dragging (or 1 click):** Click **Connect detected assistants** on the Welcome card, or drag an agent onto **AI Journal** in the middle of the Map. AI Journal updates the config safely, saves a backup, and **Undo** puts it back.
 - **Copy for another AI:** Never re-explain your work when switching assistants. One click on any task card copies a clean handoff recap ready to paste into any chat.
 - **Private topics stay private:** Switch any topic off in Settings → Topics and AI Journal stores nothing about it from then on. Everything stays 100% local on your machine.
@@ -37,23 +39,41 @@ ChatGPT, Claude, or Gemini web. A click on the bar icon shows these notes:
   highlights, and **Copy for another AI** (plus Git repository / branch /
   commit range and GitHub link in Developer mode).
 - **History**: earlier days with instant **plain-text search** (across titles,
-  summaries, highlights, topics, assistants, and repository names) plus time
-  span, group, topic and agent filters. A bar under each day shows when the work
-  happened, one colour per agent. Each card's topic chip shows its group colour
-  and opens **Put into group…** to pin the topic; uncategorised topics appear in
-  a **Sort now** banner. *Copy as text* puts the list shown on the clipboard;
-  *Save* (Markdown, with a *By group* summary) and (in Developer mode)
-  *Export CSV* (all rows of the range up to 50,000, oldest first) both follow
-  the active view filters and write into `~/Documents/AI Monitor`.
+  summaries, highlights, topics, assistants, and repository names) plus exact
+  day filtering (click any Stats day bar to drill in), cursor pagination (**Load
+  more**, up to 2,000 rows in Markdown export), and time span, group, topic and
+  agent filters. A DST-accurate multi-lane **Task Spans** bar under each day
+  shows when the work happened (carrying midnight-crossing spans cleanly into
+  the next day's timeline, with an overlap chooser when blocks stack). Click any
+  finished card to edit its title/summary, delete it securely, or copy a handoff
+  recap. Each card's topic chip shows its group colour and opens **Put into
+  group…** to pin the topic; uncategorised topics appear in a **Sort now**
+  banner. *Copy as text* puts the list shown on the clipboard; *Save* (Markdown,
+  hiding token/cost lines in Everyday mode) and (in Developer mode) *Export CSV*
+  (up to 50,000 rows, oldest first, including cache & reasoning token columns)
+  write into `~/Documents/AI Monitor`.
 - **Map**: AI Journal in the middle, your AI assistants around it. A line means
-  the assistant is connected. An assistant that is working right now glows green;
-  point at it to see its task.
+  the assistant is connected. An assistant that is working or sending data glows
+  green with a live receiving badge; point at it to see its task. In Developer
+  mode, each agent card also includes a per-agent **Collect token usage** toggle.
 - **Stats**: how many tasks and how much time, per agent, per topic, per group
   and per payment type (subscriptions with their plan, e.g. “covered by your
   subscription (Claude Max)”), for 7 days, 30 days or everything kept, with an
-  optional group filter. Includes a daily stacked chart (coloured by agent or by
-  group), expandable *By group* totals, *Groups by week*, *This period vs last*
-  and (in Developer mode) a *Group × agent* table.
+  optional group filter. In Developer mode, includes a unified **Time / Tokens /
+  Cost** daily stacked chart (coloured by agent or by group; click any bar to
+  drill into that day in History), normalized cache read/write and reasoning
+  token totals with entry coverage, topic token counts, expandable *By group*
+  totals, *Groups by week*, *This period vs last*, a *Group × agent* table, and
+  an opt-in **Energy & Water (Scenario Range)** card (low/mid/high energy plus
+  direct and indirect water from a versioned factor table).
+- **Opt-in Energy & Water sources & bounded paste (`scripts/impact_factors.py`,
+  `scripts/clip_paste.py`)**: Zero network access. Enable the card in **Settings
+  → Energy & water estimates** (Developer mode only). **Sources & Update** shows
+  the primary references, lets you copy a static research prompt, paste a JSON
+  factor table via explicit bounded clipboard paste (`Ctrl+V` / `Shift+Insert`
+  calls `scripts/clip_paste.py` — argv-only `wl-paste`, 2 s deadline, 64 KiB
+  cap, no shell), preview the exact diff, apply atomically (`0600`, `O_NOFOLLOW`
+  + `fstat` + `flock`), roll back, or reset to defaults.
 - **Analyze**: a 100% read-only inspector of your **Rules** (`CLAUDE.md`,
   `GEMINI.md`, `AGENTS.md`, etc.), **Skills** (`SKILL.md` across `~/.agents`,
   `~/.claude`, `~/.gemini`, `~/.codex`, `~/.pi`), and **MCP tools**. Explains

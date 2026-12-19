@@ -296,6 +296,11 @@ Item {
                 }
             }
 
+            // _toArray handles array-like QML lists and rejects strings.
+            const arrLike = { 0: { id: "al1", topic: "Docs", active_seconds: 60, started_at: "2026-12-19T10:00:00Z" }, length: 1 }
+            check(M.groupWorksByTopicCluster(arrLike, [], false).length === 1, "groupWorksByTopicCluster handles array-like QML list")
+            check(M.groupWorksByTopicCluster("not-an-array", [], false).length === 0, "groupWorksByTopicCluster ignores string")
+
             if (failures === 0) {
                 console.log("Model.js (QML): all checks passed (" + fixture.regex_syntax.length + " regex_syntax cases)")
             }
