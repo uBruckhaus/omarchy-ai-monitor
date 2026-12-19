@@ -160,6 +160,9 @@ _TOKENS = 10 ** 12
 _WORK_ID = _s(64, "Id returned by work_start. Optional when exactly one work of yours is open.")
 _IN_TOK = _i(0, _TOKENS, "Input tokens used so far, if known.")
 _OUT_TOK = _i(0, _TOKENS, "Output tokens used so far, if known.")
+_CACHE_READ_TOK = _i(0, _TOKENS, "Cache-read input tokens, if known.")
+_CACHE_WRITE_TOK = _i(0, _TOKENS, "Cache-write input tokens, if known.")
+_REASONING_TOK = _i(0, _TOKENS, "Reasoning or thinking tokens, if known.")
 _COST = _n(0, 1_000_000, "Estimated cost in US dollars, if known.")
 _OUTCOME = _e(["done", "partial", "cancelled"], "How it ended (default done).")
 _TOPIC = _s(60, "Short project or category name, e.g. 'Website' or 'Taxes 2026'.")
@@ -211,6 +214,9 @@ TOOLS = [
             "add_tags": _TAGS,
             "input_tokens": _IN_TOK,
             "output_tokens": _OUT_TOK,
+            "cache_read_tokens": _CACHE_READ_TOK,
+            "cache_write_tokens": _CACHE_WRITE_TOK,
+            "reasoning_tokens": _REASONING_TOK,
             "cost_usd": _COST,
         },
         "required": [],
@@ -229,6 +235,9 @@ TOOLS = [
             "duration_minutes": _i(0, 10080, "Override the measured duration (minutes)."),
             "input_tokens": _IN_TOK,
             "output_tokens": _OUT_TOK,
+            "cache_read_tokens": _CACHE_READ_TOK,
+            "cache_write_tokens": _CACHE_WRITE_TOK,
+            "reasoning_tokens": _REASONING_TOK,
             "cost_usd": _COST,
             "repo_name": _REPO_NAME,
             "repo_branch": _REPO_BRANCH,
@@ -257,6 +266,9 @@ TOOLS = [
             "tags": _TAGS,
             "input_tokens": _IN_TOK,
             "output_tokens": _OUT_TOK,
+            "cache_read_tokens": _CACHE_READ_TOK,
+            "cache_write_tokens": _CACHE_WRITE_TOK,
+            "reasoning_tokens": _REASONING_TOK,
             "cost_usd": _COST,
             "repo_name": _REPO_NAME,
             "repo_branch": _REPO_BRANCH,
@@ -875,6 +887,9 @@ class MCPServer:
             status=a.get("status"), note=a.get("note"),
             add_highlights=a.get("add_highlights"), add_tags=a.get("add_tags"),
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
+            cache_read_tokens=a.get("cache_read_tokens"),
+            cache_write_tokens=a.get("cache_write_tokens"),
+            reasoning_tokens=a.get("reasoning_tokens"),
             cost_usd=a.get("cost_usd"), owner_pid=self.owner_pid,
             owner_starttime=self.owner_starttime)
         text = "Updated work %s: %s (%s)." % (work.get("id"), work.get("title"), work.get("status"))
@@ -885,6 +900,9 @@ class MCPServer:
             a.get("work_id"), summary=a["summary"], highlights=a.get("highlights"),
             outcome=a.get("outcome", "done"), duration_minutes=a.get("duration_minutes"),
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
+            cache_read_tokens=a.get("cache_read_tokens"),
+            cache_write_tokens=a.get("cache_write_tokens"),
+            reasoning_tokens=a.get("reasoning_tokens"),
             cost_usd=a.get("cost_usd"), owner_pid=self.owner_pid,
             owner_starttime=self.owner_starttime,
             **self._git_kwargs(a))
@@ -907,6 +925,9 @@ class MCPServer:
             model=a.get("model"), client=self.client_label, started_at=started_at,
             duration_minutes=a.get("duration_minutes", 5), tags=a.get("tags"),
             input_tokens=a.get("input_tokens"), output_tokens=a.get("output_tokens"),
+            cache_read_tokens=a.get("cache_read_tokens"),
+            cache_write_tokens=a.get("cache_write_tokens"),
+            reasoning_tokens=a.get("reasoning_tokens"),
             cost_usd=a.get("cost_usd"),
             **self._git_kwargs(a))
         text = "Logged work %s: %s." % (work.get("id"), work.get("title"))

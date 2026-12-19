@@ -2023,5 +2023,187 @@ class TopicGroupsTest(StoreTestCase):
                 self.assertLess(elapsed_ms, 50.0, f"{pat!r} took {elapsed_ms:.2f} ms")
 
 
+class SchemaV5AndParityTest(StoreTestCase):
+    def test_schema_v5_session_links_and_cache_reasoning_tokens(self):
+        s = self.open()
+        tables = {
+            r["name"]
+            for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        self.assertIn("session_links", tables)
+        w = s.log(
+            "Token test",
+            "Recorded normalized usage.",
+            agent="Claude Code",
+            duration_minutes=15,
+            input_tokens=1000,
+            output_tokens=400,
+            cache_read_tokens=2500,
+            cache_write_tokens=300,
+            reasoning_tokens=150,
+            cost_usd=0.05,
+        )
+        self.assertEqual(w["cache_read_tokens"], 2500)
+        self.assertEqual(w["cache_write_tokens"], 300)
+        self.assertEqual(w["reasoning_tokens"], 150)
+
+        # ON DELETE CASCADE removes session_links rows when a work is deleted.
+        s._conn.execute(
+            "INSERT INTO session_links (session_key, agent, work_id, updated_at) VALUES (?, ?, ?, ?)",
+            ("a" * 64, "claude", w["id"], store._iso(T0)),
+        )
+        s._conn.commit()
+        self.assertTrue(s.delete_finished_work(w["id"], confirm=True))
+        left = s._conn.execute("SELECT COUNT(*) FROM session_links WHERE work_id = ?", (w["id"],)).fetchone()[0]
+        self.assertEqual(left, 0)
+
+    def test_token_collection_gating_and_corrupt_config_fails_closed(self):
+        self.write_config({"token_collection": {"claude": False, "codex": True}})
+        s = self.open()
+        w_off = s.log(
+            "Opted out",
+            "Should drop usage.",
+            agent="Claude Code",
+            input_tokens=500,
+            output_tokens=200,
+            cache_read_tokens=100,
+            cost_usd=0.02,
+        )
+        self.assertIsNone(w_off["input_tokens"])
+        self.assertIsNone(w_off["output_tokens"])
+        self.assertIsNone(w_off["cache_read_tokens"])
+        self.assertIsNone(w_off["cost_usd"])
+
+        w_on = s.log(
+            "Opted in",
+            "Should keep usage.",
+            agent="Codex",
+            input_tokens=500,
+            output_tokens=200,
+            cache_read_tokens=100,
+            cost_usd=0.02,
+        )
+        self.assertEqual(w_on["input_tokens"], 500)
+        self.assertEqual(w_on["cache_read_tokens"], 100)
+
+        # Corrupt config fails closed (False).
+        cfg = store.config_path()
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write("{not valid json")
+        os.chmod(cfg, 0o600)
+        self.assertFalse(store.token_collection_for("codex"))
+
+    def test_edit_and_delete_finished_work_guards(self):
+        s = self.open()
+        open_w = s.start("Open task")
+        with self.assertRaises(StoreError):
+            s.edit_finished_work(open_w["id"], title="X", summary="Y")
+        with self.assertRaises(StoreError):
+            s.delete_finished_work(open_w["id"], confirm=True)
+
+        done_w = s.log("Done task", "Original summary.", duration_minutes=10)
+        with self.assertRaises(StoreError):
+            s.edit_finished_work(done_w["id"], title="New", summary="New sum", expected_updated_at="stale")
+        edited = s.edit_finished_work(
+            done_w["id"], title="Edited title", summary="Edited summary.",
+            expected_updated_at=done_w["updated_at"],
+        )
+        self.assertEqual(edited["title"], "Edited title")
+        self.assertEqual(edited["summary"], "Edited summary.")
+        with self.assertRaises(StoreError):
+            s.delete_finished_work(done_w["id"], confirm=False)
+        with self.assertRaises(StoreError):
+            s.delete_finished_work(done_w["id"], confirm=True, expected_updated_at="stale")
+        self.assertTrue(s.delete_finished_work(done_w["id"], confirm=True, expected_updated_at=edited["updated_at"]))
+        self.assertIsNone(s.get(done_w["id"]))
+
+    def test_same_second_edit_increments_revision_and_blocks_stale_write(self):
+        s = self.open()
+        w = s.log("Initial", "Summary.", duration_minutes=5)
+        self.assertEqual(w["revision"], 0)
+        edited = s.edit_finished_work(
+            w["id"], title="Rev1", summary="New.", expected_revision=w["revision"],
+        )
+        self.assertEqual(edited["revision"], 1)
+        self.assertEqual(edited["updated_at"], w["updated_at"])
+        with self.assertRaises(StoreError):
+            s.edit_finished_work(w["id"], title="Stale", summary="Old.", expected_revision=0)
+        with self.assertRaises(StoreError):
+            s.delete_finished_work(w["id"], confirm=True, expected_revision=0)
+        self.assertTrue(s.delete_finished_work(w["id"], confirm=True, expected_revision=1))
+
+    def test_exact_day_bounds_use_historical_dst_offset(self):
+        import subprocess
+        script = (
+            "import sys; sys.path.insert(0, '/mnt/Data/Projects/omarchy-ai-monitor/scripts'); "
+            "import store; "
+            "print(store._parse_local_day_bounds('2026-01-15'))"
+        )
+        env = dict(os.environ, TZ="America/New_York")
+        out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True).strip()
+        # In January, New York is EST (UTC-5): midnight local = 05:00:00Z (not 04:00:00Z EDT).
+        self.assertIn("2026-01-15T05:00:00Z", out)
+        self.assertIn("2026-01-16T05:00:00Z", out)
+
+    def test_exact_day_overlap_cursor_pagination_and_agent_activity(self):
+        s = self.open()
+        # Local timezone day bounds around T0
+        local_dt = store._dt.datetime.fromtimestamp(T0, tz=store._dt.timezone.utc).astimezone()
+        d_today = local_dt.date()
+        d_prev = d_today - store._dt.timedelta(days=1)
+        tz = local_dt.tzinfo
+        start_prev_late = int(store._dt.datetime(d_prev.year, d_prev.month, d_prev.day, 23, 30, tzinfo=tz).timestamp())
+        # Spans 23:30 prev day -> 00:30 today
+        s.log("Midnight span", "Crossed midnight.", agent="Claude Code",
+              started_at=store._iso(start_prev_late), duration_minutes=60)
+        # Ends at exact 00:00 today -> should NOT overlap today
+        start_before_mid = int(store._dt.datetime(d_prev.year, d_prev.month, d_prev.day, 23, 0, tzinfo=tz).timestamp())
+        s.log("Ends at midnight", "Stops cleanly.", agent="Codex",
+              started_at=store._iso(start_before_mid), duration_minutes=60)
+        # Manual note should be excluded from agent_activity_summary
+        s.log("Browser note", "Manual.", agent="Claude Code", client=store.MANUAL_ENTRY_CLIENT, duration_minutes=5)
+
+        today_rows = s.list(day=d_today.isoformat(), limit=20)
+        titles = [r["title"] for r in today_rows]
+        self.assertIn("Midnight span", titles)
+        self.assertNotIn("Ends at midnight", titles)
+        self.assertEqual(s.count_works(day=d_today.isoformat()), len(today_rows))
+
+        # Cursor pagination returns disjoint pages covering all items.
+        all_rows = s.list(days=7, limit=20)
+        p1 = s.list(days=7, limit=2)
+        self.assertEqual(len(p1), 2)
+        p2 = s.list(days=7, limit=2, before_started_at=p1[-1]["started_at"], before_id=p1[-1]["id"])
+        self.assertTrue(p2)
+        self.assertEqual({r["id"] for r in p1} & {r["id"] for r in p2}, set())
+        self.assertEqual(len(all_rows), 3)
+
+        act = s.agent_activity_summary()
+        self.assertIn("claude", act)
+        self.assertEqual(act["claude"]["last_title"], "Midnight span")
+        self.assertEqual(act["claude"]["works"], 1)
+
+    def test_stats_data_includes_coverage_topic_tokens_and_daily_usage(self):
+        s = self.open()
+        s.log("With usage", "A", topic="Docs", agent="Claude Code", duration_minutes=10,
+              input_tokens=100, output_tokens=50, cache_read_tokens=200,
+              cache_write_tokens=40, reasoning_tokens=20, cost_usd=0.03)
+        s.log("Without usage", "B", topic="Docs", agent="Codex", duration_minutes=10)
+        st = s.stats_data(period="7d")
+        self.assertEqual(st["totals"]["works"], 2)
+        self.assertEqual(st["totals"]["works_with_tokens"], 1)
+        self.assertEqual(st["totals"]["cache_read_tokens"], 200)
+        self.assertEqual(st["totals"]["cache_write_tokens"], 40)
+        self.assertEqual(st["totals"]["reasoning_tokens"], 20)
+        docs = next(t for t in st["by_topic"] if t["topic_key"] == "docs")
+        self.assertEqual(docs["input_tokens"], 100)
+        self.assertEqual(docs["output_tokens"], 50)
+        today_bucket = st["daily"][-1]
+        self.assertEqual(today_bucket["tokens"], 150)
+        self.assertAlmostEqual(today_bucket["cost_usd"], 0.03, places=6)
+        self.assertIn("Claude Code", today_bucket["tokens_by_agent"])
+        self.assertIn("Claude Code", today_bucket["cost_by_agent"])
+
+
 if __name__ == "__main__":
     unittest.main()

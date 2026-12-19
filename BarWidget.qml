@@ -38,6 +38,8 @@ Ui.BarWidget {
   readonly property var liveWorks: (root.snapshot.today && root.snapshot.today.live) || []
   readonly property var activeWorks: root.liveWorks.filter(function(w) { return w.status === "active" })
   readonly property bool working: root.activeWorks.length > 0
+  readonly property int receivingCount: Math.max(0, Number(root.snapshot.receiving || 0))
+  readonly property bool receiving: root.receivingCount > 0
 
   // Interface language: the system's unless one is picked in the panel's
   // settings (stored in this widget's own shell.json entry).
@@ -74,6 +76,24 @@ Ui.BarWidget {
   // Stats daily stacked chart colouring ("agent" or "group"), remembered in shell.json.
   readonly property string statsChartBySetting: String(root.setting("statsChartBy", "agent")) === "group" ? "group" : "agent"
   function setStatsChartBy(mode) { saveSetting("statsChartBy", mode === "group" ? "group" : "agent", "agent") }
+
+  // Stats daily chart metric ("time", "tokens", "cost") and last opened tab.
+  readonly property string statsMetricSetting: {
+    var m = String(root.setting("statsMetric", "time"))
+    return (m === "tokens" || m === "cost") ? m : "time"
+  }
+  function setStatsMetric(metric) {
+    var clean = (metric === "tokens" || metric === "cost") ? metric : "time"
+    saveSetting("statsMetric", clean, "time")
+  }
+  readonly property string lastPageSetting: {
+    var p = String(root.setting("lastPage", "map"))
+    return (p === "today" || p === "history" || p === "stats" || p === "analyze") ? p : "map"
+  }
+  function setLastPage(page) {
+    var clean = (page === "today" || page === "history" || page === "stats" || page === "analyze") ? page : "map"
+    saveSetting("lastPage", clean, "map")
+  }
 
   // Saved panel size, in this widget's shell.json entry like the language (the
   // default as no key): panelWidth 380..900 (default 450), panelHeight 0 = auto
@@ -198,12 +218,15 @@ Ui.BarWidget {
   readonly property string summary: {
     if (!root.working) {
       var done = ((root.snapshot.today && root.snapshot.today.done) || []).length
+      if (root.receiving)
+        return root.t("tipReceiving", [root.receivingCount]) + "\n" + root.tn("tipToday", done)
       return root.t("tipIdle") + "\n" + root.tn("tipToday", done)
     }
     var lines = root.activeWorks.slice(0, 3).map(function(w) {
       return root.t("tipWork", [w.title || root.t("untitled"), w.agent || root.t("unknownAgent")])
     })
     if (root.activeWorks.length > 3) lines.push(root.tn("tipMore", root.activeWorks.length - 3))
+    if (root.receiving) lines.unshift(root.t("tipReceiving", [root.receivingCount]))
     return "AI Journal\n" + lines.join("\n")
   }
 
@@ -320,10 +343,24 @@ Ui.BarWidget {
     bar: root.bar
     text: "\u{F18F9}"
     readonly property color base: root.bar ? root.bar.barForeground : Commons.Color.foreground
-    foreground: root.working ? root.green : base
+    foreground: (root.working || root.receiving) ? root.green : base
     tooltipText: root.opened ? "" : root.summary
     onPressed: function(code) {
       if (code === Qt.LeftButton) root.toggle()
+    }
+
+    Rectangle {
+      visible: root.receiving
+      width: Math.max(5, Style.space(5))
+      height: width
+      radius: width / 2
+      color: root.green
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.rightMargin: Math.max(2, Style.space(2))
+      anchors.topMargin: Math.max(3, Style.space(3))
+      border.width: 1
+      border.color: root.bar ? root.bar.barBackground : Commons.Color.background
     }
   }
 }

@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, REGEX_TOO_COMPLEX, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dailyBars, weeklyBars, collect, topicGroupsSignature, signature, topicKey, groupWorksByTopicCluster, clusterTopicStats, safeRepoUrl, shortGitRange, formatHandoffText})")(M)
+new Function("M", src + "\nObject.assign(M, {AGENTS, GROUP_ICONS, GROUP_PALETTE, UNCATEGORISED_COLOR, REGEX_TOO_COMPLEX, groupIconGlyph, codePointLength, cleanRuleText, validateRegex, matchAgent, initials, agentColor, worksOf, ring, mapGeometry, dropAction, liveSeconds, clock, hm, localDay, dayBlocks, dayTickFractions, dailyBars, estimateImpact, weeklyBars, collect, topicGroupsSignature, signature, topicKey, groupWorksByTopicCluster, clusterTopicStats, safeRepoUrl, shortGitRange, formatHandoffText})")(M)
 
 // Agent names as MCP clients report them.
 const names = {
@@ -121,7 +121,7 @@ assert.strictEqual(blocks[1].from, 0)  // cut at midnight
 assert.ok(blocks[2].to > blocks[2].from)  // minimum width
 assert.deepStrictEqual(M.dayBlocks([], "bad", 0), [])
 // A running work (no end) reaches "now".
-const running = M.dayBlocks([{ started_at: at(10, 0), ended_at: null, agent: "claude" }], day, new Date(2026, 11, 5, 16, 0).getTime())
+const running = M.dayBlocks([{ status: "active", started_at: at(10, 0), ended_at: null, agent: "claude" }], day, new Date(2026, 11, 5, 16, 0).getTime())
 assert.ok(Math.abs(running[0].to - 16 / 24) < 1e-9)
 
 // Lanes: without splitLanes all in lane 0; with it, overlapping works split in two.
@@ -363,3 +363,65 @@ assert.ok(!everydayHandoff.includes("https://github.com"))
 const devHandoff = M.formatHandoffText(sampleWork, true)
 assert.ok(devHandoff.includes("Repository: trip-notes @main (1111111..2222222)"))
 assert.ok(devHandoff.includes("Link: https://github.com/uBruckhaus/trip-notes"))
+
+// Phase B: paused cutoff, true-timestamp lanes, overflowed, DST ticks, metrics, impact.
+{
+  const d = "2026-12-19"
+  const mk = (h, m, s = 0) => new Date(2026, 11, 19, h, m, s).toISOString()
+  // Two consecutive 1-minute tasks should NOT falsely overlap on visual min width.
+  const bSeq = M.dayBlocks([
+    { id: "a", status: "done", started_at: mk(10, 0), ended_at: mk(10, 1), agent: "claude" },
+    { id: "b", status: "done", started_at: mk(10, 1), ended_at: mk(10, 2), agent: "codex" },
+  ], d, new Date(2026, 11, 19, 12, 0).getTime(), true)
+  assert.strictEqual(bSeq[0].lanes, 1)
+  assert.strictEqual(bSeq[0].overflowed, false)
+
+  // Paused work cuts off at paused_at, not nowMs.
+  const bPaused = M.dayBlocks([
+    { id: "p", status: "paused", started_at: mk(9, 0), paused_at: mk(9, 30), agent: "claude" },
+  ], d, new Date(2026, 11, 19, 18, 0).getTime(), true)
+  assert.ok(bPaused[0].rawTo < 0.41, `paused block should stop at 09:30, got ${bPaused[0].rawTo}`)
+
+  // 3 concurrent tasks mark overflowed on the 3rd.
+  const bOv = M.dayBlocks([
+    { id: "1", status: "done", started_at: mk(10, 0), ended_at: mk(11, 0), agent: "claude" },
+    { id: "2", status: "done", started_at: mk(10, 10), ended_at: mk(11, 0), agent: "codex" },
+    { id: "3", status: "done", started_at: mk(10, 20), ended_at: mk(11, 0), agent: "gemini" },
+  ], d, new Date(2026, 11, 19, 12, 0).getTime(), true)
+  assert.strictEqual(bOv[2].overflowed, true)
+
+  const ticks = M.dayTickFractions(d)
+  assert.strictEqual(ticks.length, 5)
+  assert.strictEqual(ticks[0].fraction, 0)
+  assert.strictEqual(ticks[4].fraction, 1)
+
+  const db = M.dailyBars([{
+    day: d, active_seconds: 600, by_agent: { claude: 600 },
+    tokens: 1500, tokens_by_agent: { claude: 1500 },
+    cost_usd: 0.25, cost_by_agent: { claude: 0.25 },
+  }], 7, "agent", null, "tokens")
+  assert.strictEqual(db.max, 1500)
+  assert.strictEqual(db.bars[0].parts[0].value, 1500)
+
+  const dbCost = M.dailyBars([{
+    day: d, active_seconds: 600, by_agent: { claude: 600 },
+    tokens: 1500, tokens_by_agent: { claude: 1500 },
+    cost_usd: 0.25, cost_by_agent: { claude: 0.25 },
+  }], 7, "agent", null, "cost")
+  assert.strictEqual(dbCost.max, 0.25)
+
+  const imp = M.estimateImpact({
+    works: 4, works_with_tokens: 2,
+    input_tokens: 1000, output_tokens: 500, cache_read_tokens: 10000, cache_write_tokens: 500,
+    reasoning_tokens: 5000,
+  }, {
+    version: "2026.12-default", updated_at: "2026-12-19", cache_read_weight: 0.1,
+    energy_wh_per_1k_tokens: { low: 0.3, mid: 1.0, high: 2.5 },
+    direct_water_ml_per_1k_tokens: { low: 0.05, mid: 0.6, high: 3.5 },
+    indirect_water_ml_per_1k_tokens: { low: 0.5, mid: 2.8, high: 9.0 },
+  })
+  assert.strictEqual(imp.activeTokens, 3000)
+  assert.ok(Math.abs(imp.energyWh.mid - 3.0) < 1e-6)
+  assert.ok(Math.abs(imp.totalWaterMl.mid - 10.2) < 1e-6)
+  assert.strictEqual(M.estimateImpact({ works: 1, works_with_tokens: 0 }, {}), null)
+}

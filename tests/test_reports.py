@@ -96,6 +96,10 @@ class TestEmptyDatabase(ReportsTestBase):
                     "active_seconds": 0,
                     "input_tokens": None,
                     "output_tokens": None,
+                    "cache_read_tokens": None,
+                    "cache_write_tokens": None,
+                    "reasoning_tokens": None,
+                    "works_with_tokens": 0,
                     "cost_usd": None,
                 },
             )
@@ -601,7 +605,8 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
         self.assertEqual(
             list(rows[0].keys()),
             ["started_at", "ended_at", "title", "topic", "group", "agent", "model",
-             "active_seconds", "input_tokens", "output_tokens", "cost_usd", "outcome"],
+             "active_seconds", "input_tokens", "output_tokens", "cost_usd", "outcome",
+             "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"],
         )
         self.assertEqual(len(rows), 2)
         # Oldest first (§8.12): '=HYPERLINK(...)' then '+sum, "quoted" title'
@@ -850,6 +855,59 @@ class TestTopicGroupReportsAndCsv(ReportsTestBase):
             csv_text = fh.read()
         self.assertIn("Italian train trip", csv_text)
         self.assertNotIn("Private tax note", csv_text)
+
+    def test_everyday_markdown_hides_usage_and_exact_day_export(self):
+        self.st.log(
+            "Usage work", "Did work.", topic="Dev", agent="Claude Code",
+            duration_minutes=20, input_tokens=1000, output_tokens=500, cost_usd=0.25,
+        )
+        export_dir = os.path.join(self.tmp.name, "usage_export")
+        day_str = _local_day(T0)
+        md_everyday = reports.export(
+            self.st, day=day_str, fmt="markdown", target_dir=export_dir, include_usage=False,
+        )
+        self.assertTrue(md_everyday.endswith(f"ai-monitor-{day_str}.md"))
+        with open(md_everyday, encoding="utf-8") as fh:
+            text_ev = fh.read()
+        self.assertIn(f"Day: {day_str}", text_ev)
+        self.assertNotIn("Tokens:", text_ev)
+        self.assertNotIn("Cost:", text_ev)
+
+        md_dev = reports.export(
+            self.st, day=day_str, fmt="markdown", target_dir=export_dir, include_usage=True,
+        )
+        with open(md_dev, encoding="utf-8") as fh:
+            text_dev = fh.read()
+        self.assertIn("Tokens: 1,000 in, 500 out", text_dev)
+        self.assertIn("Cost: $0.25", text_dev)
+
+    def test_markdown_export_paginates_over_100_works(self):
+        for i in range(115):
+            self.st.log(f"Paged item {i:03d}", "ok", started_at=_iso(T0 - (115 - i) * 60), duration_minutes=1)
+        export_dir = os.path.join(self.tmp.name, "paged_export")
+        md_path = reports.export(self.st, days=7, fmt="markdown", target_dir=export_dir)
+        with open(md_path, encoding="utf-8") as fh:
+            md_text = fh.read()
+        self.assertIn("Paged item 000", md_text)
+        self.assertIn("Paged item 114", md_text)
+
+    def test_group_history_carries_midnight_span_into_timeline_without_duplicating_cards(self):
+        local_dt = _dt.datetime.fromtimestamp(T0, tz=_dt.timezone.utc).astimezone()
+        d_today = local_dt.date()
+        d_prev = d_today - _dt.timedelta(days=1)
+        tz = local_dt.tzinfo
+        start_prev = int(_dt.datetime(d_prev.year, d_prev.month, d_prev.day, 23, 30, tzinfo=tz).timestamp())
+        end_today = int(_dt.datetime(d_today.year, d_today.month, d_today.day, 1, 0, tzinfo=tz).timestamp())
+        start_today = int(_dt.datetime(d_today.year, d_today.month, d_today.day, 2, 0, tzinfo=tz).timestamp())
+        works = [
+            {"id": "w-span", "title": "Span", "started_at": _iso(start_prev), "ended_at": _iso(end_today), "status": "done"},
+            {"id": "w-today", "title": "Today", "started_at": _iso(start_today), "ended_at": _iso(start_today + 600), "status": "done"},
+        ]
+        grouped = reports.group_history_works_by_day(works, now_ts=T0)
+        by_day = {g["day"]: g for g in grouped}
+        self.assertEqual([w["id"] for w in by_day[d_today.isoformat()]["works"]], ["w-today"])
+        self.assertEqual({w["id"] for w in by_day[d_today.isoformat()]["timeline_works"]}, {"w-today", "w-span"})
+        self.assertEqual([w["id"] for w in by_day[d_prev.isoformat()]["works"]], ["w-span"])
 
 
 if __name__ == "__main__":

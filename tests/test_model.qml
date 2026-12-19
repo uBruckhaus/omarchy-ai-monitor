@@ -232,6 +232,70 @@ Item {
             ])
             check(ps.length === 2, "prototype-safe stats clustering")
 
+            // 7. Phase B helpers: paused cutoff, true-timestamp lanes, overflowed, DST ticks, daily metrics, impact, I18n.
+            const dayStr = "2026-12-19"
+            const mk = function(h, m, s) { return new Date(2026, 11, 19, h, m, s || 0).toISOString() }
+            const bSeq = M.dayBlocks([
+                { id: "a", status: "done", started_at: mk(10, 0), ended_at: mk(10, 1), agent: "claude" },
+                { id: "b", status: "done", started_at: mk(10, 1), ended_at: mk(10, 2), agent: "codex" }
+            ], dayStr, new Date(2026, 11, 19, 12, 0).getTime(), true)
+            check(bSeq.length === 2 && bSeq[0].lanes === 1 && bSeq[0].overflowed === false, "sequential short blocks do not falsely overlap")
+
+            const bPaused = M.dayBlocks([
+                { id: "p", status: "paused", started_at: mk(9, 0), paused_at: mk(9, 30), agent: "claude" }
+            ], dayStr, new Date(2026, 11, 19, 18, 0).getTime(), true)
+            check(bPaused.length === 1 && bPaused[0].rawTo < 0.41, "paused block stops at paused_at")
+
+            const bOv = M.dayBlocks([
+                { id: "1", status: "done", started_at: mk(10, 0), ended_at: mk(11, 0), agent: "claude" },
+                { id: "2", status: "done", started_at: mk(10, 10), ended_at: mk(11, 0), agent: "codex" },
+                { id: "3", status: "done", started_at: mk(10, 20), ended_at: mk(11, 0), agent: "gemini" }
+            ], dayStr, new Date(2026, 11, 19, 12, 0).getTime(), true)
+            check(bOv.length === 3 && bOv[2].overflowed === true, "3rd concurrent block marked overflowed")
+
+            const ticks = M.dayTickFractions(dayStr)
+            check(ticks.length === 5 && ticks[0].fraction === 0 && ticks[4].fraction === 1, "dayTickFractions returns 5 ticks spanning 0..1")
+
+            const dbTok = M.dailyBars([{
+                day: dayStr, active_seconds: 600, by_agent: { claude: 600 },
+                tokens: 1500, tokens_by_agent: { claude: 1500 },
+                cost_usd: 0.25, cost_by_agent: { claude: 0.25 }
+            }], 7, "agent", null, "tokens")
+            check(dbTok.max === 1500 && dbTok.bars[0].parts[0].value === 1500, "dailyBars tokens metric")
+
+            const dbCost = M.dailyBars([{
+                day: dayStr, active_seconds: 600, by_agent: { claude: 600 },
+                tokens: 1500, tokens_by_agent: { claude: 1500 },
+                cost_usd: 0.25, cost_by_agent: { claude: 0.25 }
+            }], 7, "agent", null, "cost")
+            check(Math.abs(dbCost.max - 0.25) < 1e-6, "dailyBars cost metric")
+
+            const imp = M.estimateImpact({
+                works: 4, works_with_tokens: 2,
+                input_tokens: 1000, output_tokens: 500,
+                cache_read_tokens: 10000, cache_write_tokens: 500,
+                reasoning_tokens: 5000
+            }, {
+                version: "2026.12-default", updated_at: "2026-12-19", cache_read_weight: 0.1,
+                energy_wh_per_1k_tokens: { low: 0.3, mid: 1.0, high: 2.5 },
+                direct_water_ml_per_1k_tokens: { low: 0.05, mid: 0.6, high: 3.5 },
+                indirect_water_ml_per_1k_tokens: { low: 0.5, mid: 2.8, high: 9.0 }
+            })
+            check(imp !== null && imp.activeTokens === 3000 && Math.abs(imp.energyWh.mid - 3.0) < 1e-6 && Math.abs(imp.totalWaterMl.mid - 10.2) < 1e-6,
+                  "estimateImpact weights cache_read and does not double-count reasoning")
+            check(M.estimateImpact({ works: 1, works_with_tokens: 0 }, {}) === null, "estimateImpact returns null without token coverage")
+
+            // I18n check across all 8 languages for new Phase B keys.
+            const phaseBLangs = ["en", "de", "fr", "es", "it", "pt", "nl", "pl"]
+            const phaseBKeys = ["tipReceiving", "receivingData", "tokenColLabel", "impactCardTitle", "helpTokensImpactTitle", "loadMore"]
+            for (let li = 0; li < phaseBLangs.length; li++) {
+                for (let ki = 0; ki < phaseBKeys.length; ki++) {
+                    const val = I18n.tr(phaseBLangs[li], phaseBKeys[ki], [1])
+                    check(typeof val === "string" && val.length > 0 && val !== phaseBKeys[ki],
+                          "I18n missing " + phaseBLangs[li] + "." + phaseBKeys[ki])
+                }
+            }
+
             if (failures === 0) {
                 console.log("Model.js (QML): all checks passed (" + fixture.regex_syntax.length + " regex_syntax cases)")
             }

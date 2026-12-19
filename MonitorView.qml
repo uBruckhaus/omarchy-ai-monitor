@@ -169,6 +169,22 @@ PanelKeyCatcher {
   readonly property var stats7: root.snapshot.stats7 || ({ totals: {}, by_agent: [], by_topic: [], daily: [] })
   readonly property int connectedCount: root.agents.filter(function(a) { return a.connected }).length
   readonly property int foundCount: root.agents.filter(function(a) { return a.installed }).length
+  readonly property var agentActivity: (root.snapshot && root.snapshot.agent_activity && typeof root.snapshot.agent_activity === "object") ? root.snapshot.agent_activity : ({})
+  readonly property var tokenCollection: (root.snapshot && root.snapshot.token_collection && typeof root.snapshot.token_collection === "object") ? root.snapshot.token_collection : ({})
+  readonly property bool impactEnabled: root.snapshot && root.snapshot.impact_estimates_enabled === true
+  readonly property var impactFactors: (root.snapshot && root.snapshot.impact_factors && typeof root.snapshot.impact_factors === "object") ? root.snapshot.impact_factors : null
+  readonly property bool impactCustom: root.snapshot && root.snapshot.impact_factors_custom === true
+  readonly property bool impactCanRollback: root.snapshot && root.snapshot.impact_factors_can_rollback === true
+  readonly property string impactProblem: (root.snapshot && typeof root.snapshot.impact_factors_problem === "string") ? root.snapshot.impact_factors_problem : ""
+  function tokenCollectionEnabled(agentId) {
+    if (!agentId) return true
+    var v = root.tokenCollection[agentId]
+    return v === undefined ? true : v === true
+  }
+  function agentReceiving(agentId) {
+    var info = agentId ? root.agentActivity[agentId] : null
+    return !!(info && info.receiving === true)
+  }
   property real nowMs: Date.now()
   // The time on minute steps: timelines follow it, so the 1 s clock tick does not
   // rebuild their blocks every second.
@@ -177,7 +193,7 @@ PanelKeyCatcher {
   readonly property string todayDay: (root.snapshot.today && root.snapshot.today.day) || Model.localDay(new Date(root.minuteMs))
 
   // ------------------------------------------------------------------ pages
-  property string page: "today"
+  property string page: (root.hostWidget && root.hostWidget.lastPageSetting) ? root.hostWidget.lastPageSetting : "today"
   property bool settingsOpen: false
   property bool helpOpen: false
   property bool confirmClear: false
@@ -191,12 +207,35 @@ PanelKeyCatcher {
   property string quickLogTopic: ""
   property string quickLogAgent: ""
   property string quickLogMinutes: "5"
+  property string quickLogEndedAt: ""
   property string quickLogRepo: ""
   property string quickLogGithubUrl: ""
   property string quickLogMessage: ""
   property bool quickLogUrgent: false
   property bool quickLogBusy: false
   property string handoffCopiedId: ""
+  // Finished work Edit / Delete inline state
+  property string editingWorkId: ""
+  property string editingWorkUpdatedAt: ""
+  property int editingWorkRevision: -1
+  property string editingWorkTitle: ""
+  property string editingWorkSummary: ""
+  property string deletingWorkId: ""
+  property string deletingWorkUpdatedAt: ""
+  property int deletingWorkRevision: -1
+  property string workActionMessage: ""
+  property bool workActionUrgent: false
+  // Topics search filter in Settings
+  property string topicSearch: ""
+  // Opt-in Energy & Water Sources/Update dialog state (Developer mode)
+  property bool impactDialogOpen: false
+  property var impactStatusData: null
+  property string impactPasteJson: ""
+  property var impactPreviewDiffs: []
+  property string impactDialogMsg: ""
+  property bool impactDialogUrgent: false
+  property bool impactBusy: false
+  property string impactPromptCopied: ""
   property var bulkConnectResults: []
   property bool bulkConnectUrgent: false
 
@@ -223,13 +262,19 @@ PanelKeyCatcher {
     root.sortNowOpen = false
     root.cardGroupPickerId = ""
     root.quickLogOpen = false
+    root.editingWorkId = ""
+    root.deletingWorkId = ""
+    root.impactDialogOpen = false
     root.closeTopicGroupEditors()
   }
   function setPage(name) {
     root.page = name
+    if (root.hostWidget && typeof root.hostWidget.setLastPage === "function") root.hostWidget.setLastPage(name)
     root.confirmClear = false
     root.cardGroupPickerId = ""
     root.sortNowOpen = false
+    root.editingWorkId = ""
+    root.deletingWorkId = ""
     root.refreshPageData()
   }
   // Help and Settings never show at the same time.
@@ -250,6 +295,9 @@ PanelKeyCatcher {
   // an open agent card, then (Esc only) dismissRequested: the panel closes, the window stays.
   function goBack(closeAtEnd) {
     if (root.textInputActive) { root.forceActiveFocus(); return }
+    if (root.impactDialogOpen) { root.impactDialogOpen = false; return }
+    if (root.editingWorkId !== "") { root.editingWorkId = ""; return }
+    if (root.deletingWorkId !== "") { root.deletingWorkId = ""; return }
     if (root.helpOpen) { root.helpOpen = false; return }
     if (root.settingsOpen) {
       if (root.confirmResetGroups) { root.confirmResetGroups = false; return }
@@ -401,11 +449,106 @@ PanelKeyCatcher {
       if (!res.ok) { root.historyError = res.message || ""; return }
       root.historyError = ""
       root.historyStale = false
-      root.historyData = res.days || []
+      var incomingDays = res.days || []
+      if (meta && meta.append) {
+        var merged = root.historyData.slice()
+        var byDayIdx = {}
+        for (var mi = 0; mi < merged.length; mi++) byDayIdx[merged[mi].day] = mi
+        for (var di = 0; di < incomingDays.length; di++) {
+          var dEntry = incomingDays[di]
+          if (byDayIdx[dEntry.day] !== undefined) {
+            var target = Object.assign({}, merged[byDayIdx[dEntry.day]])
+            var seenW = {}
+            var combined = (target.works || []).slice()
+            for (var wi = 0; wi < combined.length; wi++) if (combined[wi].id) seenW[combined[wi].id] = true
+            var addW = dEntry.works || []
+            for (var ai = 0; ai < addW.length; ai++) {
+              if (!addW[ai].id || !seenW[addW[ai].id]) {
+                if (addW[ai].id) seenW[addW[ai].id] = true
+                combined.push(addW[ai])
+              }
+            }
+            target.works = combined
+            var seenT = {}
+            var combinedT = (target.timeline_works || target.works || []).slice()
+            for (var ti = 0; ti < combinedT.length; ti++) if (combinedT[ti].id) seenT[combinedT[ti].id] = true
+            var addT = dEntry.timeline_works || dEntry.works || []
+            for (var ati = 0; ati < addT.length; ati++) {
+              if (!addT[ati].id || !seenT[addT[ati].id]) {
+                if (addT[ati].id) seenT[addT[ati].id] = true
+                combinedT.push(addT[ati])
+              }
+            }
+            target.timeline_works = combinedT
+            merged[byDayIdx[dEntry.day]] = target
+          } else {
+            byDayIdx[dEntry.day] = merged.length
+            merged.push(dEntry)
+          }
+        }
+        root.historyData = merged
+      } else {
+        root.historyData = incomingDays
+      }
+      root.historyTotalCount = Number(res.total_count || 0)
+      var totalShown = 0
+      for (var si = 0; si < root.historyData.length; si++) totalShown += ((root.historyData[si].works || []).length)
+      root.historyShownCount = totalShown
+      root.historyHasMore = (res.has_more === true) && totalShown < 2000
+      root.historyNextCursor = (root.historyHasMore && res.next_cursor) ? res.next_cursor : null
       root.historyTruncated = res.truncated === true
       if (Array.isArray(res.uncategorised_topics)) root.uncategorisedTopics = res.uncategorised_topics
       root.knownTopics = Model.collect(root.historyData, "topic", root.knownTopics)
       root.knownAgents = Model.collect(root.historyData, "agent", root.knownAgents)
+      return
+    }
+    if (cmd === "work_edit" || cmd === "work_delete") {
+      if (!meta) return
+      root.workActionUrgent = !res.ok
+      root.workActionMessage = res.message || ""
+      if (res.ok) {
+        root.editingWorkId = ""
+        root.deletingWorkId = ""
+        root.statsData = null
+        if (root.page === "history") root.requestHistory()
+      }
+      return
+    }
+    if (cmd === "token_collection") {
+      if (!meta) return
+      root.billingUrgent = !res.ok
+      root.billingMessage = res.ok ? root.t("tokenColSaved") : (res.message || "")
+      billingTimer.restart()
+      return
+    }
+    if (cmd === "impact_status") {
+      if (res.ok && res.impact) root.impactStatusData = res.impact
+      return
+    }
+    if (cmd === "impact_toggle") {
+      if (!meta) return
+      root.settingsUrgent = !res.ok
+      root.settingsMessage = res.message || ""
+      return
+    }
+    if (cmd === "impact_preview") {
+      if (!meta) return
+      root.impactBusy = false
+      root.impactDialogUrgent = !res.ok
+      root.impactDialogMsg = res.message || ""
+      root.impactPreviewDiffs = (res.ok && Array.isArray(res.diffs)) ? res.diffs : []
+      return
+    }
+    if (cmd === "impact_apply" || cmd === "impact_rollback" || cmd === "impact_reset") {
+      if (!meta) return
+      root.impactBusy = false
+      root.impactDialogUrgent = !res.ok
+      root.impactDialogMsg = res.message || ""
+      if (res.ok && res.impact) {
+        root.impactStatusData = res.impact
+        root.impactPreviewDiffs = []
+        if (cmd === "impact_apply") root.impactPasteJson = ""
+      }
       return
     }
     if (cmd === "analyze") {
@@ -445,6 +588,8 @@ PanelKeyCatcher {
         root.quickLogTitle = ""
         root.quickLogSummary = ""
         root.quickLogTopic = ""
+        root.quickLogMinutes = "5"
+        root.quickLogEndedAt = ""
         root.quickLogRepo = ""
         root.quickLogGithubUrl = ""
         root.quickLogOpen = false
@@ -693,12 +838,36 @@ PanelKeyCatcher {
     return ""
   }
   function tokensText(work) {
-    if (!root.isDeveloper) return ""
+    if (!root.isDeveloper || !work) return ""
     var parts = []
     if (work.input_tokens !== null && work.input_tokens !== undefined) parts.push(root.t("tokensIn", [work.input_tokens]))
     if (work.output_tokens !== null && work.output_tokens !== undefined) parts.push(root.t("tokensOut", [work.output_tokens]))
+    if (work.cache_read_tokens !== null && work.cache_read_tokens !== undefined && work.cache_read_tokens > 0)
+      parts.push(root.t("tokensCacheRead", [work.cache_read_tokens]))
+    if (work.cache_write_tokens !== null && work.cache_write_tokens !== undefined && work.cache_write_tokens > 0)
+      parts.push(root.t("tokensCacheWrite", [work.cache_write_tokens]))
+    if (work.reasoning_tokens !== null && work.reasoning_tokens !== undefined && work.reasoning_tokens > 0)
+      parts.push(root.t("tokensReasoning", [work.reasoning_tokens]))
     if (work.cost_usd !== null && work.cost_usd !== undefined) parts.push(root.t("costUsd", [Number(work.cost_usd).toFixed(2)]))
+    if (work.works_with_tokens !== undefined && work.works !== undefined && work.works > 0)
+      parts.push(root.t("tokenCoverage", [work.works_with_tokens, work.works]))
     return parts.join(" · ")
+  }
+  function fmtWh(wh) {
+    var v = Number(wh) || 0
+    return v >= 1000 ? (v / 1000).toFixed(2) + " kWh" : (v >= 10 ? v.toFixed(1) : v.toFixed(2)) + " Wh"
+  }
+  function fmtMl(ml) {
+    var v = Number(ml) || 0
+    return v >= 1000 ? (v / 1000).toFixed(2) + " L" : (v >= 10 ? v.toFixed(1) : v.toFixed(2)) + " mL"
+  }
+  function fmtMetricValue(val, metric) {
+    if (metric === "tokens") {
+      var n = Math.round(Number(val) || 0)
+      return n >= 1000000 ? (n / 1000000).toFixed(2) + "M" : (n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n))
+    }
+    if (metric === "cost") return "$" + (Number(val) || 0).toFixed(2)
+    return root.durationText(val)
   }
   // ------------------------------------------------------------------ payment type
   // How the user pays for an agent (config.json "billing", written by monitor.py);
@@ -763,10 +932,15 @@ PanelKeyCatcher {
 
   // ------------------------------------------------------------------ history
   property int historyDays: 30
+  property string historyDay: ""
   property string historyTopic: ""
   property string historyAgent: ""
   property string historyGroup: ""
   property var historyData: []
+  property int historyTotalCount: 0
+  property int historyShownCount: 0
+  property bool historyHasMore: false
+  property var historyNextCursor: null
   property bool historyLoading: false
   property bool historyTruncated: false
   property string historyError: ""
@@ -780,17 +954,89 @@ PanelKeyCatcher {
   property bool historyCopied: false
   property bool sortNowOpen: false
   property string cardGroupPickerId: ""
-  Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.copiedKey = ""; root.handoffCopiedId = "" } }
+  Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.copiedKey = ""; root.handoffCopiedId = ""; root.impactPromptCopied = "" } }
   Timer { id: searchDebounce; interval: 260; onTriggered: root.requestHistory() }
 
-  function requestHistory() {
-    root.historyStale = true
-    root.historyReq = root.send({ cmd: "history", days: root.historyDays,
-                                  topic: root.historyTopic === "" ? null : root.historyTopic,
-                                  agent: root.historyAgent === "" ? null : root.historyAgent,
-                                  group: root.historyGroup === "" ? null : root.historyGroup,
-                                  query: root.historyQuery.trim() === "" ? null : root.historyQuery.trim() })
+  function requestHistory(append) {
+    var useAppend = append === true && root.historyHasMore && root.historyNextCursor !== null
+    if (!useAppend) {
+      root.historyStale = true
+      root.historyNextCursor = null
+    }
+    var payload = {
+      cmd: "history",
+      days: root.historyDays,
+      day: root.historyDay === "" ? null : root.historyDay,
+      topic: root.historyTopic === "" ? null : root.historyTopic,
+      agent: root.historyAgent === "" ? null : root.historyAgent,
+      group: root.historyGroup === "" ? null : root.historyGroup,
+      query: root.historyQuery.trim() === "" ? null : root.historyQuery.trim()
+    }
+    if (useAppend) {
+      payload.before_started_at = root.historyNextCursor.before_started_at
+      payload.before_id = root.historyNextCursor.before_id
+    }
+    root.historyReq = root.send(payload, { cmd: "history", append: useAppend })
     root.historyLoading = root.historyReq !== ""
+  }
+  function drillIntoDay(dayIso) {
+    if (!dayIso) return
+    root.historyDay = String(dayIso)
+    root.historyQuery = ""
+    root.historyTopic = ""
+    root.historyAgent = ""
+    root.historyGroup = root.statsGroup
+    root.setPage("history")
+  }
+  function startEditWork(w) {
+    if (!w || w.status !== "done") return
+    root.deletingWorkId = ""
+    root.editingWorkId = w.id || ""
+    root.editingWorkUpdatedAt = w.updated_at || ""
+    root.editingWorkRevision = (w.revision !== undefined && w.revision !== null) ? Number(w.revision) : -1
+    root.editingWorkTitle = w.title || ""
+    root.editingWorkSummary = w.summary || ""
+    root.workActionMessage = ""
+  }
+  function submitEditWork() {
+    if (!root.editingWorkId) return
+    var t = root.editingWorkTitle.trim()
+    var s = root.editingWorkSummary.trim()
+    if (!t || !s) { root.workActionUrgent = true; root.workActionMessage = root.t("editRequired"); return }
+    var payload = {
+      cmd: "work_edit",
+      work_id: root.editingWorkId,
+      title: t,
+      summary: s,
+      expected_updated_at: root.editingWorkUpdatedAt || null
+    }
+    if (root.editingWorkRevision >= 0) payload.expected_revision = root.editingWorkRevision
+    root.send(payload, { cmd: "work_edit" })
+  }
+  function confirmDeleteWork(w) {
+    if (!w || w.status !== "done") return
+    root.editingWorkId = ""
+    root.deletingWorkId = w.id || ""
+    root.deletingWorkUpdatedAt = w.updated_at || ""
+    root.deletingWorkRevision = (w.revision !== undefined && w.revision !== null) ? Number(w.revision) : -1
+    root.workActionMessage = ""
+  }
+  function submitDeleteWork() {
+    if (!root.deletingWorkId) return
+    var payload = {
+      cmd: "work_delete",
+      work_id: root.deletingWorkId,
+      confirm: true,
+      expected_updated_at: root.deletingWorkUpdatedAt || null
+    }
+    if (root.deletingWorkRevision >= 0) payload.expected_revision = root.deletingWorkRevision
+    root.send(payload, { cmd: "work_delete" })
+  }
+  function openImpactDialog() {
+    root.impactDialogOpen = true
+    root.impactDialogMsg = ""
+    root.impactPreviewDiffs = []
+    root.send({ cmd: "impact_status" }, { cmd: "impact_status" })
   }
   function copyForAi(work) {
     var txt = Model.formatHandoffText(work, root.isDeveloper)
@@ -799,20 +1045,54 @@ PanelKeyCatcher {
       copiedTimer.restart()
     }
   }
+  function parseLocalEndedAt(raw) {
+    var txt = String(raw || "").trim()
+    if (txt === "") return { ok: true, iso: null }
+    var m = txt.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/)
+    if (!m) return { ok: false, iso: null }
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), hh = Number(m[4]), mm = Number(m[5])
+    var dt = new Date(y, mo - 1, d, hh, mm, 0)
+    if (isNaN(dt.getTime())
+        || dt.getFullYear() !== y
+        || dt.getMonth() !== mo - 1
+        || dt.getDate() !== d
+        || dt.getHours() !== hh
+        || dt.getMinutes() !== mm) {
+      return { ok: false, iso: null }
+    }
+    return { ok: true, iso: dt.toISOString() }
+  }
   function submitQuickLog() {
     if (root.quickLogBusy) return
     var title = root.quickLogTitle.trim()
     if (!title) return
-    var mins = parseInt(root.quickLogMinutes, 10)
-    if (isNaN(mins) || mins < 0) mins = 5
+    var minStr = root.quickLogMinutes.trim()
+    if (!/^\d+$/.test(minStr)) {
+      root.quickLogUrgent = true
+      root.quickLogMessage = root.t("quickLogInvalidMins")
+      return
+    }
+    var mins = parseInt(minStr, 10)
+    if (isNaN(mins) || mins < 0 || mins > 1440) {
+      root.quickLogUrgent = true
+      root.quickLogMessage = root.t("quickLogInvalidMins")
+      return
+    }
+    var endParsed = root.parseLocalEndedAt(root.quickLogEndedAt)
+    if (!endParsed.ok) {
+      root.quickLogUrgent = true
+      root.quickLogMessage = root.t("quickLogInvalidEnd")
+      return
+    }
     var payload = {
       cmd: "quick_log",
       title: title,
       summary: root.quickLogSummary.trim(),
       topic: root.quickLogTopic.trim() || null,
       agent: root.quickLogAgent.trim() || "ChatGPT Web",
-      duration_minutes: Math.min(1440, mins)
+      duration_minutes: mins
     }
+    if (endParsed.iso !== null) payload.ended_at = endParsed.iso
     if (root.isDeveloper) {
       if (root.quickLogRepo.trim() !== "") payload.repo_name = root.quickLogRepo.trim()
       if (root.quickLogGithubUrl.trim() !== "") payload.github_url = root.quickLogGithubUrl.trim()
@@ -860,7 +1140,9 @@ PanelKeyCatcher {
     }
     root.exportMessage = root.t("saving")
     root.exportUrgent = false
-    if (root.send({ cmd: "export", days: root.historyDays, fmt: chosen,
+    if (root.send({ cmd: "export", days: root.historyDays,
+                    day: root.historyDay === "" ? null : root.historyDay,
+                    fmt: chosen,
                     topic: root.historyTopic === "" ? null : root.historyTopic,
                     agent: root.historyAgent === "" ? null : root.historyAgent,
                     group: root.historyGroup === "" ? null : root.historyGroup,
@@ -918,6 +1200,10 @@ PanelKeyCatcher {
   property var expandedStatsGroup: ({})
   readonly property string statsChartBy: root.hostWidget ? root.hostWidget.statsChartBySetting : "agent"
   function setStatsChartBy(mode) { if (root.hostWidget && typeof root.hostWidget.setStatsChartBy === "function") root.hostWidget.setStatsChartBy(mode) }
+  readonly property string statsMetric: root.isDeveloper
+    ? (root.hostWidget ? root.hostWidget.statsMetricSetting : "time")
+    : "time"
+  function setStatsMetric(metric) { if (root.hostWidget && typeof root.hostWidget.setStatsMetric === "function") root.hostWidget.setStatsMetric(metric) }
   readonly property var statsView: (root.statsPeriod === "7d" && root.statsGroup === "")
     ? root.stats7
     : (root.statsData || ({ totals: {}, by_agent: [], by_topic: [], by_group: [], by_billing: [], daily: [], group_weekly: [], group_agent: [], group_trend: [] }))
@@ -1166,6 +1452,37 @@ PanelKeyCatcher {
     var base = Quickshell.env("XDG_DATA_HOME") || (home + "/.local/share")
     var path = base + "/ai-monitor"
     return home !== "" && path.indexOf(home + "/") === 0 ? "~" + path.slice(home.length) : path
+  }
+
+  // Bounded explicit clipboard reader for opt-in paste fields (Ctrl+V / Shift+Insert).
+  // Never watches the clipboard ambiently; reads at most 64 KiB via `head -c` on user action.
+  property var pasteTargetField: null
+  property int pasteMaxBytes: 65536
+  property string pasteBuffer: ""
+  readonly property string clipPasteScript: (root.hostWidget && root.hostWidget.scriptDir
+    ? root.hostWidget.scriptDir
+    : decodeURIComponent(Qt.resolvedUrl("scripts").toString().replace(/^file:\/\//, ""))) + "/clip_paste.py"
+  Process {
+    id: clipboardReader
+    command: ["python3", root.clipPasteScript, String(root.pasteMaxBytes)]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var target = root.pasteTargetField
+        root.pasteTargetField = null
+        var raw = String(this.text || "").slice(0, root.pasteMaxBytes)
+        if (target && raw !== "" && typeof target.insert === "function") {
+          target.insert(raw)
+        }
+      }
+    }
+    onExited: { root.pasteTargetField = null }
+  }
+  function pasteBoundedInto(field, maxBytes) {
+    if (!field || clipboardReader.running) return
+    root.pasteTargetField = field
+    root.pasteMaxBytes = Math.max(1, Math.min(65536, Number(maxBytes) || 65536))
+    clipboardReader.running = true
   }
 
   // ------------------------------------------------------------------ clipboard
@@ -1443,6 +1760,7 @@ PanelKeyCatcher {
     property string text: ""
     property string placeholder: ""
     property int maximumLength: 80
+    property var pasteHandler: null
     signal edited(string value)
     signal accepted()
     implicitHeight: Style.font.caption + Style.space(12)
@@ -1453,6 +1771,7 @@ PanelKeyCatcher {
       text: tf.text
       placeholderText: tf.placeholder
       maximumLength: tf.maximumLength
+      pasteHandler: tf.pasteHandler
       foreground: root.fg
       accent: Commons.Color.accent
       radius: root.corners.control
@@ -1734,21 +2053,126 @@ PanelKeyCatcher {
           onClicked: Qt.openUrlExternally(safeUrl)
         }
       }
-      // Expanded card actions: "Copy for another AI" handoff recap
-      Row {
+      // Expanded card actions: "Copy for another AI" handoff recap + finished Edit/Delete
+      Column {
         visible: card.open
+        width: parent.width
         spacing: Style.space(6)
-        Button {
-          text: root.handoffCopiedId === card.work.id ? root.t("copiedForAi") : root.t("copyForAi")
-          iconText: root.glyph(root.handoffCopiedId === card.work.id ? 0xF012C : 0xF018F)
-          bordered: true
-          radius: root.corners.control
-          fontSize: Style.font.caption * 0.92
-          iconSize: Style.font.caption * 0.92
-          foreground: root.fg
-          fontFamily: root.font
-          tooltipText: root.t("copyForAiTip")
-          onClicked: root.copyForAi(card.work)
+        Row {
+          spacing: Style.space(6)
+          Button {
+            text: root.handoffCopiedId === card.work.id ? root.t("copiedForAi") : root.t("copyForAi")
+            iconText: root.glyph(root.handoffCopiedId === card.work.id ? 0xF012C : 0xF018F)
+            bordered: true
+            radius: root.corners.control
+            fontSize: Style.font.caption * 0.92
+            iconSize: Style.font.caption * 0.92
+            foreground: root.fg
+            fontFamily: root.font
+            tooltipText: root.t("copyForAiTip")
+            onClicked: root.copyForAi(card.work)
+          }
+          Button {
+            visible: card.work.status === "done"
+            text: root.t("editEntry")
+            bordered: true
+            radius: root.corners.control
+            fontSize: Style.font.caption * 0.92
+            foreground: root.fg
+            fontFamily: root.font
+            onClicked: root.startEditWork(card.work)
+          }
+          Button {
+            visible: card.work.status === "done"
+            text: root.t("deleteEntry")
+            bordered: true
+            radius: root.corners.control
+            fontSize: Style.font.caption * 0.92
+            foreground: Commons.Color.urgent
+            fontFamily: root.font
+            onClicked: root.confirmDeleteWork(card.work)
+          }
+        }
+        // Inline edit form for finished work
+        Rectangle {
+          visible: root.editingWorkId === card.work.id
+          width: parent.width
+          height: editWorkCol.implicitHeight + Style.space(12)
+          radius: root.corners.small
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+          border.width: 1
+          border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
+          MouseArea { anchors.fill: parent; onClicked: function(m) { m.accepted = true } }
+          Column {
+            id: editWorkCol
+            x: Style.space(8)
+            y: Style.space(6)
+            width: parent.width - Style.space(16)
+            spacing: Style.space(5)
+            PlainTextField {
+              width: parent.width
+              text: root.editingWorkTitle
+              placeholder: root.t("quickLogTitlePh")
+              maximumLength: 160
+              onEdited: function(v) { root.editingWorkTitle = v }
+            }
+            PlainTextField {
+              width: parent.width
+              text: root.editingWorkSummary
+              placeholder: root.t("quickLogSummaryPh")
+              maximumLength: 2000
+              onEdited: function(v) { root.editingWorkSummary = v }
+            }
+            Row {
+              spacing: Style.space(6)
+              Button {
+                text: root.t("saveChanges")
+                bordered: true
+                radius: root.corners.control
+                fontSize: Style.font.caption
+                foreground: Commons.Color.accent
+                fontFamily: root.font
+                onClicked: root.submitEditWork()
+              }
+              Button {
+                text: root.tx("Cancel")
+                bordered: true
+                radius: root.corners.control
+                fontSize: Style.font.caption
+                foreground: root.dim
+                fontFamily: root.font
+                onClicked: root.editingWorkId = ""
+              }
+            }
+          }
+        }
+        // Inline delete confirm for finished work
+        Row {
+          visible: root.deletingWorkId === card.work.id
+          spacing: Style.space(6)
+          Caption {
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.t("deleteEntryConfirm")
+            color: Commons.Color.urgent
+          }
+          Button {
+            text: root.t("deleteEntryYes")
+            bordered: true
+            radius: root.corners.control
+            fontSize: Style.font.caption
+            foreground: Commons.Color.urgent
+            fontFamily: root.font
+            onClicked: root.submitDeleteWork()
+          }
+          Button {
+            text: root.tx("Cancel")
+            bordered: true
+            radius: root.corners.control
+            fontSize: Style.font.caption
+            foreground: root.dim
+            fontFamily: root.font
+            onClicked: root.deletingWorkId = ""
+          }
         }
       }
       Text {
@@ -2093,9 +2517,11 @@ PanelKeyCatcher {
     property string expandScope: ""
     // Hidden pages build no blocks (a live resize would rebuild them all).
     readonly property var blocks: timeline.visible ? Model.dayBlocks(timeline.works, timeline.day, timeline.nowMs, timeline.wideMode) : []
+    readonly property var ticks: timeline.visible ? Model.dayTickFractions(timeline.day) : []
+    property var overlapList: []
     readonly property int lanes: timeline.blocks.length > 0 ? timeline.blocks[0].lanes : 1
     readonly property real barHeight: !timeline.wideMode ? Style.space(10) : (timeline.lanes > 1 ? Style.space(28) : Style.space(22))
-    implicitHeight: track.height + tickRow.height + Style.space(2)
+    implicitHeight: track.height + tickRow.height + (overlapChooser.visible ? overlapChooser.height + Style.space(4) : 0) + Style.space(2)
     height: implicitHeight
     Rectangle {
       id: track
@@ -2104,10 +2530,10 @@ PanelKeyCatcher {
       radius: Math.min(root.corners.small, height / 2)
       color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
       Repeater {
-        model: timeline.wideMode ? [3, 6, 9, 12, 15, 18, 21] : []
+        model: timeline.wideMode ? timeline.ticks.slice(1, -1) : []
         Rectangle {
           required property var modelData
-          x: track ? Math.round(track.width * modelData / 24) : 0
+          x: track ? Math.round(track.width * modelData.fraction) : 0
           width: 1
           height: track ? track.height : 0
           color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
@@ -2126,6 +2552,8 @@ PanelKeyCatcher {
           height: block.laneHeight
           radius: Math.min(root.corners.small, height / 2)
           color: block.modelData.color
+          border.width: block.modelData.overflowed ? 1 : 0
+          border.color: root.fg
           opacity: blockMouse.containsMouse ? 1 : 0.85
           clip: true
           Text {
@@ -2134,7 +2562,7 @@ PanelKeyCatcher {
             x: Style.space(4)
             width: block.width - Style.space(8)
             textFormat: Text.PlainText
-            text: block.modelData.work.title || block.modelData.work.topic || root.t("untitled")
+            text: (block.modelData.overflowed ? "+ " : "") + (block.modelData.work.title || block.modelData.work.topic || root.t("untitled"))
             elide: Text.ElideRight
             color: Qt.rgba(0, 0, 0, 0.85)
             font.family: root.font
@@ -2145,13 +2573,24 @@ PanelKeyCatcher {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: timeline.wideMode ? Qt.PointingHandCursor : Qt.ArrowCursor
-            onClicked: if (timeline.wideMode && block.modelData.work.id)
-              root.expandWorkInScope(timeline.expandScope, timeline.clusterWorks, block.modelData.work.id)
+            onClicked: {
+              if (!timeline.wideMode) return
+              var hits = timeline.blocks.filter(function(other) {
+                return other.rawFrom < block.modelData.rawTo && other.rawTo > block.modelData.rawFrom
+              })
+              if (hits.length > 1) {
+                timeline.overlapList = hits.map(function(h) { return h.work })
+              } else if (block.modelData.work.id) {
+                timeline.overlapList = []
+                root.expandWorkInScope(timeline.expandScope, timeline.clusterWorks, block.modelData.work.id)
+              }
+            }
           }
           PanelToolTip {
             visible: blockMouse.containsMouse
             text: root.spanText(block.modelData.work) + "  " + (block.modelData.work.title || root.t("untitled"))
               + "\n" + (block.modelData.work.agent || root.t("unknownAgent")) + " · " + root.durationText(block.modelData.work.active_seconds)
+              + (block.modelData.work.started_at && Model.localDay(new Date(block.modelData.work.started_at)) !== timeline.day ? ("\n" + root.t("continuedFromPrevDay")) : "")
             fontFamily: root.font
           }
         }
@@ -2164,16 +2603,52 @@ PanelKeyCatcher {
       width: timeline.width
       height: Math.round(Style.font.caption * 0.85) + Style.space(4)
       Repeater {
-        model: timeline.wideMode ? [0, 3, 6, 9, 12, 15, 18, 21, 24] : [0, 6, 12, 18, 24]
+        model: timeline.ticks
         Text {
           required property var modelData
-          x: tickRow ? Math.max(0, Math.min(tickRow.width - implicitWidth, tickRow.width * modelData / 24 - implicitWidth / 2)) : 0
+          x: tickRow ? Math.max(0, Math.min(tickRow.width - implicitWidth, tickRow.width * modelData.fraction - implicitWidth / 2)) : 0
           textFormat: Text.PlainText
-          text: String(modelData)
+          text: String(modelData.hour)
           color: root.dim
           font.family: root.font
           font.pixelSize: Style.font.caption * 0.85
         }
+      }
+    }
+    Flow {
+      id: overlapChooser
+      visible: timeline.overlapList.length > 1
+      anchors.top: tickRow.bottom
+      anchors.topMargin: Style.space(2)
+      width: timeline.width
+      spacing: Style.space(4)
+      Repeater {
+        model: timeline.overlapList
+        Button {
+          required property var modelData
+          text: (modelData.title || root.t("untitled")) + " (" + root.spanText(modelData) + ")"
+          bordered: true
+          radius: root.corners.control
+          fontSize: Style.font.caption * 0.85
+          foreground: root.fg
+          fontFamily: root.font
+          onClicked: {
+            var targetId = modelData.id
+            timeline.overlapList = []
+            var startDay = modelData.started_at ? Model.localDay(new Date(modelData.started_at)) : ""
+            if (startDay && startDay !== timeline.day) root.drillIntoDay(startDay)
+            else if (targetId) root.expandWorkInScope(timeline.expandScope, timeline.clusterWorks, targetId)
+          }
+        }
+      }
+      Button {
+        text: "✕"
+        bordered: true
+        radius: root.corners.control
+        fontSize: Style.font.caption * 0.85
+        foreground: root.dim
+        fontFamily: root.font
+        onClicked: timeline.overlapList = []
       }
     }
   }
@@ -2696,6 +3171,15 @@ PanelKeyCatcher {
               title: root.t("helpManualTitle")
               lines: [root.t("helpManual1"), root.t("helpManual2")]
             }
+            HelpSection {
+              title: root.t("helpTokensImpactTitle")
+              lines: [
+                root.t("helpTokens1"),
+                root.t("helpTokens2"),
+                root.t("helpImpact1"),
+                root.t("helpImpact2")
+              ]
+            }
           }
         }
 
@@ -2770,6 +3254,36 @@ PanelKeyCatcher {
             Caption {
               width: parent.width
               text: root.isDeveloper ? root.t("modeDeveloperHint") : root.t("modeEverydayHint")
+            }
+
+            // Developer-only opt-in Energy & Water scenario estimates toggle
+            Row {
+              visible: root.isDeveloper
+              width: parent.width
+              spacing: Style.space(10)
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                width: root.settingsLabelWidth
+                textFormat: Text.PlainText
+                text: root.t("impactToggleLabel")
+                wrapMode: Text.WordWrap
+                color: root.dim
+                font.family: root.font
+                font.pixelSize: Style.font.caption
+              }
+              ToggleSwitch {
+                anchors.verticalCenter: parent.verticalCenter
+                cursorRing: false
+                rounded: root.corners.pill > 0
+                foreground: root.fg
+                checked: root.impactEnabled
+                onToggled: root.send({ cmd: "impact_toggle", enabled: !root.impactEnabled }, { cmd: "impact_toggle" })
+              }
+            }
+            Caption {
+              visible: root.isDeveloper
+              width: parent.width
+              text: root.t("impactToggleHint")
             }
 
             Row {
@@ -3079,8 +3593,21 @@ PanelKeyCatcher {
                 width: topicsSection.width - x
                 text: root.t("topicsEmpty")
               }
+              PlainTextField {
+                visible: root.topicsInfo.length > 0
+                x: root.settingsLabelWidth + Style.space(10)
+                width: topicsSection.width - x
+                text: root.topicSearch
+                placeholder: root.t("topicsSearchPh")
+                maximumLength: 80
+                onEdited: function(v) { root.topicSearch = v }
+              }
               Repeater {
-                model: root.topicsInfo
+                model: root.topicsInfo.filter(function(item) {
+                  var q = root.topicSearch.trim().toLowerCase()
+                  if (q === "") return true
+                  return String(item.topic || "").toLowerCase().indexOf(q) >= 0
+                })
                 Column {
                   id: topicRow
                   required property var modelData
@@ -4071,6 +4598,7 @@ PanelKeyCatcher {
                   readonly property var home: mapArea.points[index] || ({ x: mapArea.cx, y: mapArea.cy })
                   readonly property var works: Model.worksOf(root.liveWorks, modelData.id)
                   readonly property bool busy: works.some(function(w) { return w.status === "active" })
+                  readonly property bool receiving: root.agentReceiving(modelData.id)
                   readonly property bool selected: root.selectedAgent === modelData.id
                   readonly property color tint: Model.agentColor(modelData.id)
                   readonly property real nx: knob.x + knob.width / 2
@@ -4151,7 +4679,7 @@ PanelKeyCatcher {
                       duration: Style.duration(1800)
                       loops: Animation.Infinite
                       easing.type: Easing.OutCubic
-                      running: slot.busy && root.active && root.page === "map" && !root.settingsOpen
+                      running: (slot.busy || slot.receiving) && root.active && root.page === "map" && !root.settingsOpen
                         && !root.helpOpen && Style.duration(1800) > 0
                       onRunningChanged: if (!running) pulse.phase = 0
                     }
@@ -4182,6 +4710,18 @@ PanelKeyCatcher {
                       font.family: root.font
                       font.pixelSize: Style.font.bodySmall
                       font.bold: true
+                    }
+                    // Small green dot while AI Journal is actively receiving data from this agent
+                    Rectangle {
+                      visible: slot.receiving
+                      width: Style.space(9)
+                      height: width
+                      radius: width / 2
+                      x: parent.width - width * 0.75
+                      y: parent.height - height * 0.75
+                      color: root.green
+                      border.width: 1
+                      border.color: Commons.Color.popups.background
                     }
                     // "!" when Connect is not possible.
                     Rectangle {
@@ -4438,7 +4978,8 @@ PanelKeyCatcher {
                         id: cardName
                         anchors.verticalCenter: parent.verticalCenter
                         textFormat: Text.PlainText
-                        text: agentCard.agent ? agentCard.agent.label + "  ·  " + root.statusText(agentCard.agent) : ""
+                        text: agentCard.agent ? agentCard.agent.label + "  ·  " + root.statusText(agentCard.agent)
+                          + (root.agentReceiving(agentCard.agent.id) ? (" · " + root.t("receivingData")) : "") : ""
                         color: root.fg
                         font.family: root.font
                         font.pixelSize: Style.font.body
@@ -4591,6 +5132,34 @@ PanelKeyCatcher {
                         width: parent.width
                         text: root.billingMessage !== "" ? root.billingMessage : root.t("billHint")
                         color: root.billingUrgent ? Commons.Color.urgent : root.dim
+                      }
+                      // Developer mode: per-agent token collection toggle
+                      Row {
+                        visible: root.isDeveloper && !!agentCard.agent
+                        width: parent.width
+                        spacing: Style.space(8)
+                        Text {
+                          anchors.verticalCenter: parent.verticalCenter
+                          textFormat: Text.PlainText
+                          text: root.t("tokenColLabel")
+                          color: root.fg
+                          font.family: root.font
+                          font.pixelSize: Style.font.caption
+                        }
+                        ToggleSwitch {
+                          anchors.verticalCenter: parent.verticalCenter
+                          cursorRing: false
+                          rounded: root.corners.pill > 0
+                          foreground: root.fg
+                          checked: agentCard.agent ? root.tokenCollectionEnabled(agentCard.agent.id) : true
+                          onToggled: if (agentCard.agent) {
+                            root.send({
+                              cmd: "token_collection",
+                              agent: agentCard.agent.id,
+                              enabled: !root.tokenCollectionEnabled(agentCard.agent.id)
+                            }, { cmd: "token_collection" })
+                          }
+                        }
                       }
                     }
 
@@ -4909,6 +5478,33 @@ PanelKeyCatcher {
                   maximumLength: 4
                   onEdited: function(v) { root.quickLogMinutes = v }
                 }
+                PlainTextField {
+                  width: Style.space(145)
+                  text: root.quickLogEndedAt
+                  placeholder: root.t("quickLogEndPh")
+                  maximumLength: 16
+                  onEdited: function(v) { root.quickLogEndedAt = v }
+                }
+              }
+              Flow {
+                visible: root.knownTopics.length > 0
+                width: parent.width
+                spacing: Style.space(4)
+                Repeater {
+                  model: root.knownTopics.slice(0, 8)
+                  Button {
+                    required property var modelData
+                    text: modelData
+                    bordered: true
+                    radius: root.corners.pill > 0 ? root.corners.pill : root.corners.control
+                    fontSize: Style.font.caption * 0.85
+                    horizontalPadding: Style.space(6)
+                    verticalPadding: Style.space(1)
+                    foreground: root.quickLogTopic === modelData ? Commons.Color.accent : root.dim
+                    fontFamily: root.font
+                    onClicked: root.quickLogTopic = modelData
+                  }
+                }
               }
               Flow {
                 visible: root.isDeveloper
@@ -5034,6 +5630,37 @@ PanelKeyCatcher {
                 root.requestHistory()
               }
             }
+          }
+
+          // Exact day filter pill (set when drilling down from a Stats day bar)
+          Row {
+            visible: root.historyDay !== ""
+            spacing: Style.space(6)
+            Caption {
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.t("historyDayFilter", [root.historyDay])
+              color: Commons.Color.accent
+            }
+            Button {
+              text: "✕"
+              bordered: true
+              radius: root.corners.control
+              fontSize: Style.font.caption * 0.85
+              horizontalPadding: Style.space(6)
+              verticalPadding: Style.space(1)
+              foreground: root.dim
+              fontFamily: root.font
+              onClicked: {
+                root.historyDay = ""
+                root.requestHistory()
+              }
+            }
+          }
+          Caption {
+            visible: root.workActionMessage !== ""
+            width: parent.width
+            text: root.workActionMessage
+            color: root.workActionUrgent ? Commons.Color.urgent : root.green
           }
 
           // Filters; on a wide panel Copy and Save sit on the same line, right.
@@ -5311,7 +5938,8 @@ PanelKeyCatcher {
 
               DayTimeline {
                 width: dayBlock.width
-                works: dayBlock.works
+                works: dayBlock.modelData.timeline_works || dayBlock.works
+                clusterWorks: dayBlock.works
                 day: dayBlock.modelData.day
                 nowMs: root.minuteMs
                 wideMode: root.wide
@@ -5330,6 +5958,25 @@ PanelKeyCatcher {
             }
           }
 
+          Row {
+            visible: root.historyHasMore || (root.historyTotalCount > root.historyShownCount && root.historyShownCount > 0)
+            spacing: Style.space(8)
+            Button {
+              visible: root.historyHasMore
+              text: root.t("loadMore")
+              bordered: true
+              radius: root.corners.control
+              fontSize: Style.font.caption
+              foreground: Commons.Color.accent
+              fontFamily: root.font
+              enabled: !root.historyLoading
+              onClicked: root.requestHistory(true)
+            }
+            Caption {
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.t("historyShowingCount", [root.historyShownCount, root.historyTotalCount])
+            }
+          }
           Caption {
             visible: root.historyTruncated
             width: parent.width
@@ -5452,6 +6099,239 @@ PanelKeyCatcher {
             width: parent.width
             text: root.tokensText(statsPage.totals)
           }
+
+          // Developer-only opt-in Energy & Water scenario estimates card
+          Rectangle {
+            id: impactCard
+            visible: root.isDeveloper && root.impactEnabled && (statsPage.totals.works || 0) > 0
+            readonly property var est: (impactCard.visible && root.impactFactors) ? Model.estimateImpact(statsPage.totals, root.impactFactors) : null
+            width: parent.width
+            height: impactCardCol.implicitHeight + Style.space(14)
+            radius: root.corners.radius
+            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
+            border.width: 1
+            border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+            Column {
+              id: impactCardCol
+              x: Style.space(10)
+              y: Style.space(7)
+              width: parent.width - Style.space(20)
+              spacing: Style.space(4)
+              Item {
+                width: parent.width
+                height: Math.max(impTitle.implicitHeight, impSourcesBtn.implicitHeight)
+                Text {
+                  id: impTitle
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: root.t("impactCardTitle")
+                  color: root.fg
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                Button {
+                  id: impSourcesBtn
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.t("impactSourcesBtn")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption * 0.88
+                  horizontalPadding: Style.space(6)
+                  verticalPadding: Style.space(1)
+                  foreground: Commons.Color.accent
+                  fontFamily: root.font
+                  onClicked: root.openImpactDialog()
+                }
+              }
+              Caption {
+                visible: impactCard.est === null
+                width: parent.width
+                text: root.t("impactNoTokens")
+              }
+              Caption {
+                visible: impactCard.est !== null
+                width: parent.width
+                text: impactCard.est
+                  ? root.t("impactEnergyLine", [root.fmtWh(impactCard.est.energyWh.low), root.fmtWh(impactCard.est.energyWh.mid), root.fmtWh(impactCard.est.energyWh.high)])
+                  : ""
+              }
+              Caption {
+                visible: impactCard.est !== null
+                width: parent.width
+                text: impactCard.est
+                  ? root.t("impactWaterLine", [root.fmtMl(impactCard.est.directWaterMl.mid), root.fmtMl(impactCard.est.indirectWaterMl.mid), root.fmtMl(impactCard.est.totalWaterMl.low), root.fmtMl(impactCard.est.totalWaterMl.high)])
+                  : ""
+              }
+              Caption {
+                width: parent.width
+                text: impactCard.est
+                  ? root.t("impactCaveat", [impactCard.est.coveredWorks, impactCard.est.totalWorks, impactCard.est.factorVersion])
+                  : ""
+              }
+              Caption {
+                visible: root.impactProblem !== ""
+                width: parent.width
+                text: root.impactProblem
+                color: Commons.Color.urgent
+              }
+            }
+          }
+
+          // Sources & Update dialog (Developer mode, pasted JSON only, zero network)
+          Rectangle {
+            visible: root.isDeveloper && root.impactDialogOpen
+            width: parent.width
+            height: impDlgCol.implicitHeight + Style.space(16)
+            radius: root.corners.radius
+            color: Commons.Color.popups.background
+            border.width: 1
+            border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.25)
+            Column {
+              id: impDlgCol
+              x: Style.space(10)
+              y: Style.space(8)
+              width: parent.width - Style.space(20)
+              spacing: Style.space(6)
+              Item {
+                width: parent.width
+                height: impDlgTitle.implicitHeight
+                Text {
+                  id: impDlgTitle
+                  textFormat: Text.PlainText
+                  text: root.t("impactDialogTitle")
+                  color: root.fg
+                  font.family: root.font
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                }
+                Button {
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "✕"
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption * 0.85
+                  foreground: root.dim
+                  fontFamily: root.font
+                  onClicked: root.impactDialogOpen = false
+                }
+              }
+              Caption {
+                visible: root.impactStatusData && root.impactStatusData.table
+                width: parent.width
+                text: root.impactStatusData && root.impactStatusData.table
+                  ? (root.impactStatusData.table.version + " · " + root.impactStatusData.table.updated_at + "\n" + (root.impactStatusData.table.workload_basis || ""))
+                  : ""
+              }
+              Repeater {
+                model: (root.impactStatusData && root.impactStatusData.table && root.impactStatusData.table.sources) ? root.impactStatusData.table.sources : []
+                Caption {
+                  required property var modelData
+                  width: impDlgCol.width
+                  text: "• " + modelData.name + " (" + modelData.published_date + "): " + modelData.url + "\n  " + modelData.scope_note
+                }
+              }
+              Flow {
+                width: parent.width
+                spacing: Style.space(6)
+                Button {
+                  text: root.impactPromptCopied !== "" ? root.t("copied") : root.t("impactCopyPrompt")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: root.fg
+                  fontFamily: root.font
+                  enabled: !!(root.impactStatusData && root.impactStatusData.research_prompt)
+                  onClicked: {
+                    if (root.copyText(root.impactStatusData.research_prompt)) {
+                      root.impactPromptCopied = "1"
+                      copiedTimer.restart()
+                    }
+                  }
+                }
+                Button {
+                  visible: root.impactCanRollback || (root.impactStatusData && root.impactStatusData.can_rollback)
+                  text: root.t("impactRollback")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: root.fg
+                  fontFamily: root.font
+                  onClicked: {
+                    root.impactBusy = true
+                    root.send({ cmd: "impact_rollback" }, { cmd: "impact_rollback" })
+                  }
+                }
+                Button {
+                  visible: root.impactCustom || (root.impactStatusData && root.impactStatusData.is_custom)
+                  text: root.t("impactReset")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: root.dim
+                  fontFamily: root.font
+                  onClicked: {
+                    root.impactBusy = true
+                    root.send({ cmd: "impact_reset" }, { cmd: "impact_reset" })
+                  }
+                }
+              }
+              PlainTextField {
+                id: impactJsonField
+                width: parent.width
+                text: root.impactPasteJson
+                placeholder: root.t("impactPastePh")
+                maximumLength: 65536
+                pasteHandler: function(field) { root.pasteBoundedInto(field, 65536) }
+                onEdited: function(v) { root.impactPasteJson = v }
+              }
+              Row {
+                spacing: Style.space(6)
+                Button {
+                  text: root.t("impactPreview")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: root.fg
+                  fontFamily: root.font
+                  enabled: !root.impactBusy && root.impactPasteJson.trim() !== ""
+                  onClicked: {
+                    root.impactBusy = true
+                    root.send({ cmd: "impact_preview", json: root.impactPasteJson }, { cmd: "impact_preview" })
+                  }
+                }
+                Button {
+                  text: root.t("impactApply")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption
+                  foreground: Commons.Color.accent
+                  fontFamily: root.font
+                  enabled: !root.impactBusy && root.impactPasteJson.trim() !== ""
+                  onClicked: {
+                    root.impactBusy = true
+                    root.send({ cmd: "impact_apply", json: root.impactPasteJson }, { cmd: "impact_apply" })
+                  }
+                }
+              }
+              Caption {
+                visible: root.impactDialogMsg !== ""
+                width: parent.width
+                text: root.impactDialogMsg
+                color: root.impactDialogUrgent ? Commons.Color.urgent : root.green
+              }
+              Repeater {
+                model: root.impactPreviewDiffs
+                Caption {
+                  required property var modelData
+                  width: impDlgCol.width
+                  text: "• " + modelData
+                }
+              }
+            }
+          }
           Caption {
             visible: (statsPage.totals.works || 0) === 0
             width: parent.width
@@ -5538,6 +6418,9 @@ PanelKeyCatcher {
                         width: parent ? parent.width : 0
                         label: modelData.key
                         value: root.durationText(modelData.active_seconds) + " · " + root.tn("worksN", modelData.works || 0)
+                          + (root.isDeveloper && ((modelData.input_tokens || 0) + (modelData.output_tokens || 0) > 0)
+                             ? (" · " + root.fmtMetricValue((modelData.input_tokens || 0) + (modelData.output_tokens || 0), "tokens") + " tok")
+                             : "")
                         fraction: modelData.share || 0
                         fill: modelData.color || root.groupColor(modelData.group)
                       }
@@ -5669,6 +6552,44 @@ PanelKeyCatcher {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(4)
+              Row {
+                visible: root.isDeveloper
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(4)
+                Button {
+                  text: root.t("metricTime")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption * 0.88
+                  horizontalPadding: Style.space(6)
+                  verticalPadding: Style.space(1)
+                  foreground: root.statsMetric === "time" ? Commons.Color.accent : root.dim
+                  fontFamily: root.font
+                  onClicked: root.setStatsMetric("time")
+                }
+                Button {
+                  text: root.t("metricTokens")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption * 0.88
+                  horizontalPadding: Style.space(6)
+                  verticalPadding: Style.space(1)
+                  foreground: root.statsMetric === "tokens" ? Commons.Color.accent : root.dim
+                  fontFamily: root.font
+                  onClicked: root.setStatsMetric("tokens")
+                }
+                Button {
+                  text: root.t("metricCost")
+                  bordered: true
+                  radius: root.corners.control
+                  fontSize: Style.font.caption * 0.88
+                  horizontalPadding: Style.space(6)
+                  verticalPadding: Style.space(1)
+                  foreground: root.statsMetric === "cost" ? Commons.Color.accent : root.dim
+                  fontFamily: root.font
+                  onClicked: root.setStatsMetric("cost")
+                }
+              }
               Caption {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.tx("Colour by:")
@@ -5701,7 +6622,7 @@ PanelKeyCatcher {
             id: chart
             readonly property int days: root.wide && root.statsPeriod !== "7d" && (root.statsView.daily || []).length > 7 ? 30 : 7
             readonly property var dailySource: (root.statsPeriod === "7d" && root.statsGroup === "") ? root.stats7.daily : root.statsView.daily
-            readonly property var series: Model.dailyBars(chart.dailySource, chart.days, root.statsChartBy, root.groupColor)
+            readonly property var series: Model.dailyBars(chart.dailySource, chart.days, root.statsChartBy, root.groupColor, root.statsMetric)
             readonly property int count: Math.max(1, chart.series.bars.length)
             // Guide lines with their durations in a left gutter (wide only).
             readonly property bool guides: root.wide && chart.series.max > 0
@@ -5733,7 +6654,7 @@ PanelKeyCatcher {
                   width: chart ? chart.gutter - Style.space(6) : 0
                   horizontalAlignment: Text.AlignRight
                   textFormat: Text.PlainText
-                  text: chart ? root.durationText(chart.series.max * guide.modelData) : ""
+                  text: chart ? root.fmtMetricValue(chart.series.max * guide.modelData, root.statsMetric) : ""
                   elide: Text.ElideRight
                   color: root.dim
                   font.family: root.font
@@ -5766,7 +6687,7 @@ PanelKeyCatcher {
                       width: barBox ? barBox.width : 0
                       horizontalAlignment: Text.AlignHCenter
                       textFormat: Text.PlainText
-                      text: root.durationText(dayBar.modelData.total)
+                      text: root.fmtMetricValue(dayBar.modelData.total, root.statsMetric)
                       elide: Text.ElideRight
                       color: root.dim
                       font.family: root.font
@@ -5793,10 +6714,17 @@ PanelKeyCatcher {
                       height: 1
                       color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
                     }
-                    MouseArea { id: barMouse; anchors.fill: parent; hoverEnabled: true }
+                    MouseArea {
+                      id: barMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: dayBar.modelData.day ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: if (dayBar.modelData.day) root.drillIntoDay(dayBar.modelData.day)
+                    }
                     PanelToolTip {
                       visible: barMouse.containsMouse
-                      text: root.dayTitle(dayBar.modelData.day) + "\n" + root.durationText(dayBar.modelData.total)
+                      text: root.dayTitle(dayBar.modelData.day) + "\n" + root.fmtMetricValue(dayBar.modelData.total, root.statsMetric)
+                        + "\n" + root.t("clickToViewDay")
                       fontFamily: root.font
                     }
                   }

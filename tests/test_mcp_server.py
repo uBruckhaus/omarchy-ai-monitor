@@ -75,10 +75,14 @@ class FakeStore:
 
     def update(self, work_id=None, *, title=None, topic=None, status=None, note=None,
                add_highlights=None, add_tags=None, input_tokens=None, output_tokens=None,
+               cache_read_tokens=None, cache_write_tokens=None, reasoning_tokens=None,
                cost_usd=None, owner_pid=None, owner_starttime=None):
         self._record("update", work_id, title=title, topic=topic, status=status, note=note,
                      add_highlights=add_highlights, add_tags=add_tags,
                      input_tokens=input_tokens, output_tokens=output_tokens,
+                     cache_read_tokens=cache_read_tokens,
+                     cache_write_tokens=cache_write_tokens,
+                     reasoning_tokens=reasoning_tokens,
                      cost_usd=cost_usd, owner_pid=owner_pid, owner_starttime=owner_starttime)
         work = self._resolve(work_id, owner_pid, owner_starttime)
         if title:
@@ -89,12 +93,14 @@ class FakeStore:
         return dict(work)
 
     def finish(self, work_id=None, *, summary, highlights=None, outcome="done",
-               duration_minutes=None, input_tokens=None, output_tokens=None, cost_usd=None,
-               owner_pid=None, owner_starttime=None):
+               duration_minutes=None, input_tokens=None, output_tokens=None,
+               cache_read_tokens=None, cache_write_tokens=None, reasoning_tokens=None,
+               cost_usd=None, owner_pid=None, owner_starttime=None):
         self._record("finish", work_id, summary=summary, highlights=highlights, outcome=outcome,
                      duration_minutes=duration_minutes, input_tokens=input_tokens,
-                     output_tokens=output_tokens, cost_usd=cost_usd, owner_pid=owner_pid,
-                     owner_starttime=owner_starttime)
+                     output_tokens=output_tokens, cache_read_tokens=cache_read_tokens,
+                     cache_write_tokens=cache_write_tokens, reasoning_tokens=reasoning_tokens,
+                     cost_usd=cost_usd, owner_pid=owner_pid, owner_starttime=owner_starttime)
         work = self._resolve(work_id, owner_pid, owner_starttime)
         work.update(status="done", outcome=outcome, summary=summary,
                     active_seconds=(duration_minutes or 12) * 60)
@@ -102,11 +108,14 @@ class FakeStore:
 
     def log(self, title, summary, *, topic=None, highlights=None, outcome="done", agent=None,
             model=None, client=None, started_at=None, duration_minutes=5, tags=None,
-            input_tokens=None, output_tokens=None, cost_usd=None):
+            input_tokens=None, output_tokens=None, cache_read_tokens=None,
+            cache_write_tokens=None, reasoning_tokens=None, cost_usd=None):
         self._record("log", title, summary, topic=topic, highlights=highlights, outcome=outcome,
                      agent=agent, model=model, client=client, started_at=started_at,
                      duration_minutes=duration_minutes, tags=tags, input_tokens=input_tokens,
-                     output_tokens=output_tokens, cost_usd=cost_usd)
+                     output_tokens=output_tokens, cache_read_tokens=cache_read_tokens,
+                     cache_write_tokens=cache_write_tokens, reasoning_tokens=reasoning_tokens,
+                     cost_usd=cost_usd)
         self.counter += 1
         work = {"id": "w-test-%d" % self.counter, "title": title, "summary": summary,
                 "topic": topic or "General", "status": "done", "outcome": outcome,
@@ -1137,6 +1146,48 @@ class TopicGroupsMcpTests(unittest.TestCase):
         # > 32 chars -> tool error
         r_long = srv.handle_message(rpc("tools/call", {"name": "work_list", "arguments": {"group": "a" * 33}}))
         self.assertTrue(r_long["result"]["isError"])
+
+    def test_mcp_forwards_cache_reasoning_tokens_and_never_exposes_edit_delete(self):
+        store = FakeStore()
+        srv = mcp_server.MCPServer(lambda _d=None: store, store_error=FakeStoreError)
+        srv.startup()
+
+        tools_res = srv.handle_message(rpc("tools/list", {}))
+        names = {t["name"] for t in tools_res["result"]["tools"]}
+        self.assertNotIn("work_edit", names)
+        self.assertNotIn("work_delete", names)
+        self.assertNotIn("edit_finished_work", names)
+        self.assertNotIn("delete_finished_work", names)
+
+        r_start = srv.handle_message(rpc("tools/call", {"name": "work_start", "arguments": {"title": "Tok"}}))
+        self.assertFalse(r_start["result"]["isError"], r_start)
+        r_upd = srv.handle_message(rpc("tools/call", {"name": "work_update", "arguments": {
+            "cache_read_tokens": 1200, "cache_write_tokens": 300, "reasoning_tokens": 90,
+        }}))
+        self.assertFalse(r_upd["result"]["isError"], r_upd)
+        kw_upd = [c for c in store.calls if c[0] == "update"][-1][2]
+        self.assertEqual(kw_upd["cache_read_tokens"], 1200)
+        self.assertEqual(kw_upd["cache_write_tokens"], 300)
+        self.assertEqual(kw_upd["reasoning_tokens"], 90)
+
+        r_fin = srv.handle_message(rpc("tools/call", {"name": "work_finish", "arguments": {
+            "summary": "Done.", "cache_read_tokens": 2000, "cache_write_tokens": 400, "reasoning_tokens": 120,
+        }}))
+        self.assertFalse(r_fin["result"]["isError"], r_fin)
+        kw_fin = [c for c in store.calls if c[0] == "finish"][-1][2]
+        self.assertEqual(kw_fin["cache_read_tokens"], 2000)
+        self.assertEqual(kw_fin["cache_write_tokens"], 400)
+        self.assertEqual(kw_fin["reasoning_tokens"], 120)
+
+        r_log = srv.handle_message(rpc("tools/call", {"name": "work_log", "arguments": {
+            "title": "Logged", "summary": "Ok.",
+            "cache_read_tokens": 500, "cache_write_tokens": 100, "reasoning_tokens": 25,
+        }}))
+        self.assertFalse(r_log["result"]["isError"], r_log)
+        kw_log = [c for c in store.calls if c[0] == "log"][-1][2]
+        self.assertEqual(kw_log["cache_read_tokens"], 500)
+        self.assertEqual(kw_log["cache_write_tokens"], 100)
+        self.assertEqual(kw_log["reasoning_tokens"], 25)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ if _SCRIPTS_DIR not in sys.path:
 from store import (  # noqa: E402  (the one Markdown escaper + topic group helpers)
     EXPORT_LIMIT,
     UNCATEGORISED_ID,
+    _local_day_start_ts,
     group_display,
     md_escape,
     topic_groups as load_topic_groups,
@@ -44,12 +45,14 @@ MAX_DAYS = 365
 DEFAULT_HISTORY_DAYS = 30
 DEFAULT_EXPORT_DAYS = 30
 MAX_LIST_WORKS = 100
+MAX_MARKDOWN_EXPORT_WORKS = 2000
 MAX_EXPORT_WORKS = EXPORT_LIMIT
 MAX_AGENT_QUERIES = 20
 MAX_GROUP_QUERIES = 33
 
 VALID_PERIODS = ("7d", "30d", "all")
 VALID_FORMATS = ("markdown", "csv")
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _CONTROL_INLINE = re.compile(
     "[\x00-\x1f\x7f-\x9f"
@@ -121,6 +124,124 @@ def _validate_days(days, default: int) -> int:
     except (ValueError, OverflowError):
         raise ReportError("days must be a whole number between 1 and 365.") from None
     return min(max(num, 1), MAX_DAYS)
+
+
+def _validate_day(day) -> str | None:
+    if day is None:
+        return None
+    if not isinstance(day, str):
+        raise ReportError("day must be YYYY-MM-DD.")
+    clean = day.strip()
+    if not clean:
+        return None
+    if not _DAY_RE.match(clean):
+        raise ReportError("day must be YYYY-MM-DD.")
+    try:
+        _dt.date.fromisoformat(clean)
+    except ValueError:
+        raise ReportError("day must be YYYY-MM-DD.") from None
+    return clean
+
+
+def _effective_end_ts(work: dict, now_ts: int) -> int:
+    start_ts = _parse_iso_ts(work.get("started_at"))
+    if start_ts is None:
+        return now_ts
+    status = work.get("status")
+    if status == "active":
+        return max(start_ts, now_ts)
+    if status == "paused":
+        ref = work.get("paused_at") or work.get("updated_at") or work.get("started_at")
+    else:
+        ref = work.get("ended_at") or work.get("updated_at") or work.get("started_at")
+    end_ts = _parse_iso_ts(ref)
+    if end_ts is None:
+        return start_ts
+    return max(start_ts, end_ts)
+
+
+def group_history_works_by_day(works: list[dict], *, exact_day: str | None = None,
+                               now_ts: int | None = None) -> list[dict]:
+    """Group works by local day (YYYY-MM-DD), newest day first.
+
+    When exact_day is provided, every matching work is bucketed under that day.
+    Otherwise, each entry's ``works`` list holds works started on that day, and
+    ``timeline_works`` additionally carries midnight-crossing continuations from
+    earlier days whose span overlaps that local day (never duplicating cards).
+    """
+    clean_exact = _validate_day(exact_day)
+    resolved_now = int(time.time()) if now_ts is None else int(now_ts)
+    normalized = [_normalize_work(w) for w in works]
+
+    def _sort_key(w: dict) -> tuple[str, str]:
+        return (w.get("started_at") or "", w.get("id") or "")
+
+    if clean_exact is not None:
+        if not normalized:
+            return []
+        normalized.sort(key=_sort_key, reverse=True)
+        return [{
+            "day": clean_exact,
+            "works": normalized,
+            "timeline_works": list(normalized),
+        }]
+
+    buckets: dict[str, list[dict]] = {}
+    timeline_by_day: dict[str, list[dict]] = {}
+    timeline_seen: dict[str, set[str]] = {}
+
+    def _add_timeline(day_key: str, work: dict) -> None:
+        wid = str(work.get("id") or "")
+        seen = timeline_seen.setdefault(day_key, set())
+        if wid and wid in seen:
+            return
+        if wid:
+            seen.add(wid)
+        timeline_by_day.setdefault(day_key, []).append(work)
+
+    for work in normalized:
+        ref = work.get("started_at") or work.get("ended_at") or work.get("updated_at")
+        start_day = _local_day(ref) or "unknown"
+        buckets.setdefault(start_day, []).append(work)
+        _add_timeline(start_day, work)
+
+    existing_days = {d for d in buckets if d != "unknown"}
+    for work in normalized:
+        start_ts = _parse_iso_ts(work.get("started_at"))
+        if start_ts is None:
+            continue
+        start_date = _local_date(start_ts)
+        end_ts = _effective_end_ts(work, resolved_now)
+        if end_ts <= start_ts:
+            continue
+        end_date = _local_date(end_ts)
+        cursor = start_date + _dt.timedelta(days=1)
+        guard = 0
+        while cursor <= end_date and guard < 366:
+            day_start_ts = _local_day_start_ts(cursor)
+            if end_ts > day_start_ts:
+                day_key = cursor.isoformat()
+                if day_key in existing_days:
+                    _add_timeline(day_key, work)
+            cursor += _dt.timedelta(days=1)
+            guard += 1
+
+    ordered_days = sorted(
+        buckets.keys(),
+        key=lambda d: (d != "unknown", d),
+        reverse=True,
+    )
+    result = []
+    for day_key in ordered_days:
+        day_works = buckets[day_key]
+        day_works.sort(key=_sort_key, reverse=True)
+        t_works = timeline_by_day.get(day_key, day_works)
+        result.append({
+            "day": day_key,
+            "works": day_works,
+            "timeline_works": t_works,
+        })
+    return result
 
 
 def _int_seconds(value) -> int:
@@ -233,40 +354,28 @@ def today(store) -> dict:
     }
 
 
-def history(store, *, days=DEFAULT_HISTORY_DAYS, topic=None, agent=None,
-            group=None, query=None) -> list[dict]:
+def history(store, *, days=DEFAULT_HISTORY_DAYS, day=None, topic=None, agent=None,
+            group=None, query=None, before_started_at=None, before_id=None,
+            limit=None) -> list[dict]:
     """Return works grouped by local day (YYYY-MM-DD), newest day first."""
     clean_days = _validate_days(days, DEFAULT_HISTORY_DAYS)
+    clean_day = _validate_day(day)
+    clean_limit = MAX_LIST_WORKS if limit is None else max(1, min(MAX_LIST_WORKS, int(limit)))
     works = store.list(
         days=clean_days,
+        day=clean_day,
         topic=topic,
         agent=agent,
         group=group,
         query=query,
         status="all",
-        limit=MAX_LIST_WORKS,
+        limit=clean_limit,
+        before_started_at=before_started_at,
+        before_id=before_id,
     )
-    buckets: dict[str, list[dict]] = {}
-    for raw in works:
-        work = _normalize_work(raw)
-        ref = work.get("started_at") or work.get("ended_at") or work.get("updated_at")
-        day = _local_day(ref) or "unknown"
-        buckets.setdefault(day, []).append(work)
-
-    ordered_days = sorted(
-        buckets.keys(),
-        key=lambda d: (d != "unknown", d),
-        reverse=True,
+    return group_history_works_by_day(
+        works, exact_day=clean_day, now_ts=_store_now_ts(store),
     )
-    result = []
-    for day in ordered_days:
-        day_works = buckets[day]
-        day_works.sort(
-            key=lambda w: (w.get("started_at") or "", w.get("id") or ""),
-            reverse=True,
-        )
-        result.append({"day": day, "works": day_works})
-    return result
 
 
 def _group_meta_map() -> tuple[dict[str, dict], dict[str, int]]:
@@ -848,34 +957,45 @@ def _atomic_write_0600(directory: str, dest_path: str, content: str) -> None:
 
 
 def _render_markdown(period: dict, totals: dict, days_grouped: list[dict],
-                     clean_days: int, by_group: list[dict] | None = None) -> str:
+                     clean_days: int, by_group: list[dict] | None = None,
+                     *, include_usage: bool = True, exact_day: str | None = None,
+                     filters: list[str] | None = None,
+                     export_limit: int = MAX_MARKDOWN_EXPORT_WORKS) -> str:
     start = _md_inline(str(period.get("from", ""))[:10], 20)
     end = _md_inline(str(period.get("to", ""))[:10], 20)
     total_works = max(0, int(totals.get("works") or 0))
     total_secs = _int_seconds(totals.get("active_seconds"))
 
+    period_line = (
+        f"Day: {_md_inline(exact_day, 20)}"
+        if exact_day
+        else f"Period: {start} to {end} ({clean_days} days)"
+    )
     lines = [
         "# AI Monitor — Work Log",
         "",
-        f"Period: {start} to {end} ({clean_days} days)",
+        period_line,
         f"Works: {total_works} · Active time: {_format_duration(total_secs)}",
     ]
+    if filters:
+        lines.append("Filters: " + " · ".join(filters))
 
-    usage_bits = []
-    itok = totals.get("input_tokens")
-    otok = totals.get("output_tokens")
-    if itok is not None or otok is not None:
-        tok_parts = []
-        if itok is not None:
-            tok_parts.append(f"{int(itok):,} in")
-        if otok is not None:
-            tok_parts.append(f"{int(otok):,} out")
-        usage_bits.append("Tokens: " + ", ".join(tok_parts))
-    cost = totals.get("cost_usd")
-    if cost is not None:
-        usage_bits.append(f"Cost: ${float(cost):,.2f}")
-    if usage_bits:
-        lines.append(" · ".join(usage_bits))
+    if include_usage:
+        usage_bits = []
+        itok = totals.get("input_tokens")
+        otok = totals.get("output_tokens")
+        if itok is not None or otok is not None:
+            tok_parts = []
+            if itok is not None:
+                tok_parts.append(f"{int(itok):,} in")
+            if otok is not None:
+                tok_parts.append(f"{int(otok):,} out")
+            usage_bits.append("Tokens: " + ", ".join(tok_parts))
+        cost = totals.get("cost_usd")
+        if cost is not None:
+            usage_bits.append(f"Cost: ${float(cost):,.2f}")
+        if usage_bits:
+            lines.append(" · ".join(usage_bits))
 
     if by_group:
         lines += [
@@ -928,7 +1048,7 @@ def _render_markdown(period: dict, totals: dict, days_grouped: list[dict],
                     lines.append(f"- {bullet}")
 
     if total_works > exported_count:
-        lines += ["", f"Showing the latest {exported_count} of {total_works} works."]
+        lines += ["", f"Showing the latest {exported_count} of {total_works} works (limit {export_limit})."]
 
     return "\n".join(lines) + "\n"
 
@@ -946,6 +1066,9 @@ CSV_COLUMNS = (
     "output_tokens",
     "cost_usd",
     "outcome",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
 )
 
 
@@ -1000,19 +1123,24 @@ def _render_csv(works: list[dict], group_meta: dict[str, dict],
             _csv_cell(_nullable_int(work.get("output_tokens"))),
             _csv_cell(_format_cost_decimal(work.get("cost_usd"))),
             _csv_cell(work.get("outcome")),
+            _csv_cell(_nullable_int(work.get("cache_read_tokens"))),
+            _csv_cell(_nullable_int(work.get("cache_write_tokens"))),
+            _csv_cell(_nullable_int(work.get("reasoning_tokens"))),
         ])
     return buf.getvalue()
 
 
-def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
+def export(store, *, days=DEFAULT_EXPORT_DAYS, day=None, fmt: str = "markdown",
            target_dir: str | None = None, topic: str | None = None,
            agent: str | None = None, group: str | None = None,
            query: str | None = None,
-           group_names: dict[str, str] | None = None) -> str:
+           group_names: dict[str, str] | None = None,
+           include_usage: bool = True) -> str:
     """Export work history atomically as Markdown or CSV and return the file path."""
     if not isinstance(fmt, str) or fmt not in VALID_FORMATS:
         raise ReportError('fmt must be "markdown" or "csv".')
     clean_days = _validate_days(days, DEFAULT_EXPORT_DAYS)
+    clean_day = _validate_day(day)
     clean_query = query.strip() if isinstance(query, str) and query.strip() else None
 
     directory = _prepare_export_dir(default_export_dir() if target_dir is None else target_dir)
@@ -1022,6 +1150,7 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
             try:
                 works = store.export_works(
                     days=clean_days,
+                    day=clean_day,
                     topic=topic,
                     agent=agent,
                     group=group,
@@ -1041,6 +1170,7 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
             works = sorted(
                 store.list(
                     days=clean_days,
+                    day=clean_day,
                     topic=topic,
                     agent=agent,
                     group=group,
@@ -1052,24 +1182,81 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
             )
             now_ts = _store_now_ts(store)
         today_day = _local_date(now_ts).isoformat()
+        file_day = clean_day or today_day
         group_meta, _order = _group_meta_map()
-        filename = f"ai-monitor-{today_day}.csv"
+        filename = f"ai-monitor-{file_day}.csv"
         dest_path = os.path.join(directory, filename)
         _check_export_target_file(dest_path)
         content = _render_csv(works, group_meta, group_names=group_names)
         _atomic_write_0600(directory, dest_path, content)
         return dest_path
 
-    rep = store.report(days=clean_days, group_by="group", topic=topic, agent=agent, group=group)
+    rep = store.report(
+        days=clean_days, day=clean_day, group_by="group",
+        topic=topic, agent=agent, group=group,
+    )
     now_ts = _store_now_ts(store, rep)
     today_day = _local_date(now_ts).isoformat()
+    file_day = clean_day or today_day
     period = rep.get("period") if isinstance(rep.get("period"), dict) else {}
-    days_grouped = history(
-        store, days=clean_days, topic=topic, agent=agent, group=group, query=clean_query,
+
+    collected: list[dict] = []
+    seen_ids: set[str] = set()
+    cursor_started_at = None
+    cursor_id = None
+    while len(collected) < MAX_MARKDOWN_EXPORT_WORKS:
+        try:
+            page = store.list(
+                days=clean_days,
+                day=clean_day,
+                topic=topic,
+                agent=agent,
+                group=group,
+                query=clean_query,
+                status="all",
+                limit=MAX_LIST_WORKS,
+                before_started_at=cursor_started_at,
+                before_id=cursor_id,
+            )
+        except TypeError:
+            page = store.list(
+                days=clean_days,
+                topic=topic,
+                agent=agent,
+                group=group,
+                query=clean_query,
+                status="all",
+                limit=MAX_LIST_WORKS,
+            )
+            collected.extend(page[:MAX_MARKDOWN_EXPORT_WORKS])
+            break
+        if not page:
+            break
+        for row in page:
+            if len(collected) >= MAX_MARKDOWN_EXPORT_WORKS:
+                break
+            rid = str(row.get("id") or "")
+            if rid:
+                if rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+            collected.append(row)
+        if len(page) < MAX_LIST_WORKS:
+            break
+        last = page[-1]
+        next_started = last.get("started_at")
+        next_id = last.get("id")
+        if not next_started or not next_id:
+            break
+        cursor_started_at = next_started
+        cursor_id = next_id
+
+    days_grouped = group_history_works_by_day(
+        collected, exact_day=clean_day, now_ts=now_ts,
     )
 
     if clean_query:
-        matched_works = [w for d in days_grouped for w in (d.get("works") or [])]
+        matched_works = collected
         total_secs = sum(_int_seconds(w.get("active_seconds")) for w in matched_works)
         in_toks = [_nullable_int(w.get("input_tokens")) for w in matched_works]
         out_toks = [_nullable_int(w.get("output_tokens")) for w in matched_works]
@@ -1105,10 +1292,26 @@ def export(store, *, days=DEFAULT_EXPORT_DAYS, fmt: str = "markdown",
             if gid and group_names.get(gid):
                 grp["name"] = group_names[gid]
 
-    filename = f"ai-monitor-{today_day}.md"
+    filter_bits = []
+    if topic and str(topic).strip():
+        filter_bits.append(f"Topic: {_md_inline(topic, 60)}")
+    if agent and str(agent).strip():
+        filter_bits.append(f"Agent: {_md_inline(agent, 80)}")
+    if group and str(group).strip():
+        group_meta, _order = _group_meta_map()
+        g_label = (group_names or {}).get(str(group)) or (group_meta.get(str(group)) or group_display({"id": str(group)}))["name"]
+        filter_bits.append(f"Group: {_md_inline(g_label, 60)}")
+    if clean_query:
+        filter_bits.append(f"Search: {_md_inline(clean_query, 80)}")
+
+    filename = f"ai-monitor-{file_day}.md"
     dest_path = os.path.join(directory, filename)
     _check_export_target_file(dest_path)
 
-    content = _render_markdown(period, totals, days_grouped, clean_days, by_group=by_group)
+    content = _render_markdown(
+        period, totals, days_grouped, clean_days, by_group=by_group,
+        include_usage=bool(include_usage), exact_day=clean_day,
+        filters=filter_bits, export_limit=MAX_MARKDOWN_EXPORT_WORKS,
+    )
     _atomic_write_0600(directory, dest_path, content)
     return dest_path

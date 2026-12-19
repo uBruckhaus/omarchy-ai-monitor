@@ -1968,5 +1968,212 @@ class TestMonitorTopicGroups(MonitorTestBase):
             mon.close()
 
 
+class TestPhaseAParityCommands(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data_dir = os.path.join(self.tmp.name, "data", "ai-monitor")
+        self.cfg_dir = os.path.join(self.tmp.name, "cfg", "ai-monitor")
+        os.makedirs(self.data_dir, mode=0o700)
+        os.makedirs(self.cfg_dir, mode=0o700)
+        self.old_xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(self.tmp.name, "cfg")
+        self.addCleanup(self._restore_env)
+        self.err_buf = io.StringIO()
+
+    def _restore_env(self):
+        if self.old_xdg_cfg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old_xdg_cfg
+
+    def _mon(self):
+        return monitor.Monitor(data_dir=self.data_dir, err_stream=self.err_buf, clock=lambda: T0)
+
+    def test_quick_log_validation_edit_delete_and_receiving(self):
+        mon = self._mon()
+        try:
+            # Invalid duration rejected cleanly (no silent default to 5)
+            bad, emit, _q = mon.handle_command({"cmd": "quick_log", "id": "q1", "title": "Bad", "duration_minutes": "abc"})
+            self.assertFalse(bad["ok"])
+            self.assertFalse(emit)
+            bad_b, _e, _q = mon.handle_command({"cmd": "quick_log", "id": "q2", "title": "Bad", "duration_minutes": True})
+            self.assertFalse(bad_b["ok"])
+
+            # Valid quick_log with backdated ended_at uses MANUAL_ENTRY_CLIENT
+            end_iso = store_module._iso(T0 - 600)
+            ok_log, emit, _q = mon.handle_command({
+                "cmd": "quick_log", "id": "q3", "title": "Quick note",
+                "summary": "Manual sum.", "duration_minutes": 15, "ended_at": end_iso,
+            })
+            self.assertTrue(ok_log["ok"], ok_log)
+            self.assertTrue(emit)
+            wid = ok_log["work"]["id"]
+            self.assertEqual(ok_log["work"]["client"], store_module.MANUAL_ENTRY_CLIENT)
+            self.assertEqual(ok_log["work"]["ended_at"], end_iso)
+
+            # Manual note does NOT mark snapshot as receiving
+            snap0 = mon.build_snapshot()
+            self.assertEqual(snap0["receiving"], 0)
+
+            # Non-manual recent work DOES mark snapshot as receiving
+            st = mon._ensure_store()
+            st.log("Agent work", "Done.", agent="Claude Code", duration_minutes=5)
+            snap1 = mon.build_snapshot()
+            self.assertEqual(snap1["receiving"], 1)
+            self.assertTrue(snap1["agent_activity"]["claude"]["receiving"])
+
+            # Edit & delete finished work
+            ed, emit, _q = mon.handle_command({
+                "cmd": "work_edit", "id": "e1", "work_id": wid,
+                "title": "Renamed", "summary": "Updated summary.",
+                "expected_updated_at": ok_log["work"]["updated_at"],
+            })
+            self.assertTrue(ed["ok"], ed)
+            self.assertTrue(emit)
+            self.assertEqual(ed["work"]["title"], "Renamed")
+
+            bad_del, _e, _q = mon.handle_command({"cmd": "work_delete", "id": "d1", "work_id": wid})
+            self.assertFalse(bad_del["ok"])
+            ok_del, emit, _q = mon.handle_command({
+                "cmd": "work_delete", "id": "d2", "work_id": wid, "confirm": True,
+                "expected_updated_at": ed["work"]["updated_at"],
+            })
+            self.assertTrue(ok_del["ok"], ok_del)
+            self.assertTrue(emit)
+        finally:
+            mon.close()
+
+    def test_token_collection_impact_commands_and_developer_gate(self):
+        mon = self._mon()
+        try:
+            tc, emit, _q = mon.handle_command({"cmd": "token_collection", "id": "t1", "agent": "claude", "enabled": False})
+            self.assertTrue(tc["ok"], tc)
+            self.assertTrue(emit)
+            self.assertFalse(tc["token_collection"]["claude"])
+
+            # Everyday mode blocks enabling impact estimates and mutating factors
+            tog_blocked, _e, _q = mon.handle_command({"cmd": "impact_toggle", "id": "i1", "enabled": True})
+            self.assertFalse(tog_blocked["ok"])
+            apply_blocked, _e, _q = mon.handle_command({"cmd": "impact_apply", "id": "i2", "json": "{}"})
+            self.assertFalse(apply_blocked["ok"])
+
+            # Switch to Developer mode
+            s_res, _e, _q = mon.handle_command({"cmd": "settings", "id": "s1", "ui_mode": "developer"})
+            self.assertTrue(s_res["ok"], s_res)
+            tog_ok, _e, _q = mon.handle_command({"cmd": "impact_toggle", "id": "i3", "enabled": True})
+            self.assertTrue(tog_ok["ok"], tog_ok)
+
+            tbl = monitor.impact_module.default_factor_table()
+            tbl["version"] = "2026.12-custom"
+            raw = json.dumps(tbl)
+            prev, emit, _q = mon.handle_command({"cmd": "impact_preview", "id": "p1", "json": raw})
+            self.assertTrue(prev["ok"], prev)
+            self.assertFalse(emit)
+            self.assertTrue(prev["diffs"])
+
+            app, emit, _q = mon.handle_command({"cmd": "impact_apply", "id": "a1", "json": raw})
+            self.assertTrue(app["ok"], app)
+            self.assertTrue(emit)
+            self.assertEqual(app["impact"]["table"]["version"], "2026.12-custom")
+
+            rb, _e, _q = mon.handle_command({"cmd": "impact_rollback", "id": "r1"})
+            self.assertTrue(rb["ok"], rb)
+            self.assertEqual(rb["impact"]["table"]["version"], "2026.12-default")
+
+            rs, _e, _q = mon.handle_command({"cmd": "impact_reset", "id": "r2"})
+            self.assertTrue(rs["ok"], rs)
+        finally:
+            mon.close()
+
+    def test_history_pagination_and_everyday_export_hides_usage(self):
+        mon = self._mon()
+        try:
+            st = mon._ensure_store()
+            for i in range(5):
+                st.log(f"Item {i}", "Sum.", started_at=store_module._iso(T0 - (5 - i) * 60),
+                       duration_minutes=5, input_tokens=100, output_tokens=50, cost_usd=0.1)
+            h1, _e, _q = mon.handle_command({"cmd": "history", "id": "h1", "days": 7, "limit": 2})
+            self.assertTrue(h1["ok"], h1)
+            self.assertEqual(h1["total_count"], 5)
+            self.assertEqual(h1["shown_count"], 2)
+            self.assertTrue(h1["has_more"])
+            cur = h1["next_cursor"]
+            h2, _e, _q = mon.handle_command({
+                "cmd": "history", "id": "h2", "days": 7, "limit": 2,
+                "before_started_at": cur["before_started_at"], "before_id": cur["before_id"],
+            })
+            self.assertTrue(h2["ok"], h2)
+            self.assertEqual(h2["shown_count"], 2)
+            ids1 = {w["id"] for d in h1["days"] for w in d["works"]}
+            ids2 = {w["id"] for d in h2["days"] for w in d["works"]}
+            self.assertEqual(ids1 & ids2, set())
+
+            # Everyday export hides usage
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = self.tmp.name
+            try:
+                exp, _e, _q = mon.handle_command({"cmd": "export", "id": "ex1", "days": 7, "fmt": "markdown"})
+                self.assertTrue(exp["ok"], exp)
+                with open(exp["path"], encoding="utf-8") as fh:
+                    md = fh.read()
+                self.assertNotIn("Tokens:", md)
+                self.assertNotIn("Cost:", md)
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+        finally:
+            mon.close()
+
+    def test_history_result_cap_reconciles_cursor_and_trims_timeline_first(self):
+        works = [
+            {"id": f"w-20261219-00000{i}-aaaaaa", "started_at": f"2026-12-19T10:0{i}:00Z", "summary": "x" * 600}
+            for i in range(9, -1, -1)
+        ]
+        res = {
+            "v": 1, "type": "result", "id": "hcap", "ok": True, "cmd": "history",
+            "days": [{"day": "2026-12-19", "works": works, "timeline_works": list(works)}],
+            "total_count": 10, "shown_count": 10, "has_more": False, "next_cursor": None,
+        }
+        capped = monitor.enforce_result_cap(res, max_bytes=3500)
+        self.assertTrue(capped.get("truncated"))
+        kept = [w for d in capped["days"] for w in d["works"]]
+        self.assertGreater(len(kept), 0)
+        self.assertLess(len(kept), 10)
+        self.assertEqual(capped["shown_count"], len(kept))
+        self.assertTrue(capped["has_more"])
+        self.assertEqual(capped["next_cursor"]["before_id"], kept[-1]["id"])
+        self.assertNotIn("timeline_works", capped["days"][0])
+
+    def test_malformed_saved_impact_file_does_not_crash_snapshot_and_receiving_expires(self):
+        bad_path = os.path.join(self.cfg_dir, monitor.impact_module.FACTORS_FILE)
+        tbl = monitor.impact_module.default_factor_table()
+        tbl["sources"] = [{"name": "Bad", "url": "https://[broken", "published_date": "2026-01", "scope_note": "x"}]
+        with open(bad_path, "w", encoding="utf-8") as fh:
+            json.dump(tbl, fh)
+        os.chmod(bad_path, 0o600)
+
+        now_box = [T0]
+        mon = monitor.Monitor(data_dir=self.data_dir, err_stream=self.err_buf, clock=lambda: now_box[0])
+        try:
+            st = mon._ensure_store()
+            st.log("Recent", "Sum.", agent="Claude Code", duration_minutes=5)
+            snap = mon.build_snapshot()
+            self.assertEqual(snap["receiving"], 1)
+            self.assertEqual(snap["impact_factors"]["version"], "2026.12-default")
+            self.assertTrue(snap["impact_factors_problem"])
+            # Before expiry: no snapshot due.
+            self.assertFalse(mon.poll())
+            # After cooldown expires: poll() returns True even with no DB write!
+            now_box[0] = T0 + store_module.RECEIVING_WINDOW_SECONDS + 2
+            self.assertTrue(mon.poll())
+            snap_after = mon.build_snapshot()
+            self.assertEqual(snap_after["receiving"], 0)
+        finally:
+            mon.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import impact_factors as impact_module  # noqa: E402
 import reports  # noqa: E402
 import store as store_module  # noqa: E402
 
@@ -87,7 +88,7 @@ AGENT_COMMANDS = ("refresh", "connect", "disconnect", "undo")
 # Works whose agent died: checked at start, then at most this often while works are open.
 ORPHAN_CHECK_SECONDS = 60.0
 # Commands that only answer: no snapshot follows their result.
-READ_ONLY_COMMANDS = ("history", "stats", "guide", "topic_groups", "analyze")
+READ_ONLY_COMMANDS = ("history", "stats", "guide", "topic_groups", "analyze", "impact_preview")
 # "Keep history" choices of the panel; None keeps everything.
 RETENTION_CHOICES = (30, 90, 365, None)
 # Agents a payment type can be set for (connect.py ids = store.AGENT_ALIASES keys).
@@ -311,10 +312,14 @@ def _sanitize_work(work: dict) -> tuple[dict, bool]:
         "started_at": _clean_opt(work.get("started_at"), STR_CAPS["timestamp"]),
         "updated_at": _clean_opt(work.get("updated_at"), STR_CAPS["timestamp"]),
         "ended_at": _clean_opt(work.get("ended_at"), STR_CAPS["timestamp"]),
+        "revision": _clean_int(work.get("revision"), 0),
         "active_seconds": _clean_int(work.get("active_seconds"), 0),
         "paused_at": _clean_opt(work.get("paused_at"), STR_CAPS["timestamp"]),
         "input_tokens": _clean_nullable_int(work.get("input_tokens")),
         "output_tokens": _clean_nullable_int(work.get("output_tokens")),
+        "cache_read_tokens": _clean_nullable_int(work.get("cache_read_tokens")),
+        "cache_write_tokens": _clean_nullable_int(work.get("cache_write_tokens")),
+        "reasoning_tokens": _clean_nullable_int(work.get("reasoning_tokens")),
         "cost_usd": _clean_nullable_float(work.get("cost_usd")),
         "billing": work.get("billing") if work.get("billing") in store_module.BILLING_TYPES else None,
         "billing_plan": _clean_opt(work.get("billing_plan"), store_module.BILLING_PLAN_CAP),
@@ -367,6 +372,10 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
         "active_seconds": _clean_int(raw_totals.get("active_seconds"), 0),
         "input_tokens": _clean_nullable_int(raw_totals.get("input_tokens")),
         "output_tokens": _clean_nullable_int(raw_totals.get("output_tokens")),
+        "cache_read_tokens": _clean_nullable_int(raw_totals.get("cache_read_tokens")),
+        "cache_write_tokens": _clean_nullable_int(raw_totals.get("cache_write_tokens")),
+        "reasoning_tokens": _clean_nullable_int(raw_totals.get("reasoning_tokens")),
+        "works_with_tokens": _clean_int(raw_totals.get("works_with_tokens"), 0),
         "cost_usd": _clean_nullable_float(raw_totals.get("cost_usd")),
     }
 
@@ -389,6 +398,10 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
                 item["group"] = clean_text(entry.get("group") or store_module.UNCATEGORISED_ID, 40)
             if "color" in entry and isinstance(entry.get("color"), str) and store_module.GROUP_COLOR_RE.fullmatch(entry["color"]):
                 item["color"] = entry["color"].lower()
+            if "input_tokens" in entry:
+                item["input_tokens"] = _clean_nullable_int(entry.get("input_tokens"))
+            if "output_tokens" in entry:
+                item["output_tokens"] = _clean_nullable_int(entry.get("output_tokens"))
             out.append(item)
         return out
 
@@ -472,11 +485,41 @@ def _sanitize_stats(raw_stats: dict) -> tuple[dict, bool]:
         for gid, secs in list(raw_gmap.items())[:MAX_DAILY_GROUPS]:
             gk = clean_text(gid, 40) or store_module.UNCATEGORISED_ID
             clean_gmap[gk] = clean_gmap.get(gk, 0) + _clean_int(secs, 0)
+        raw_tmap = entry.get("tokens_by_agent") if isinstance(entry.get("tokens_by_agent"), dict) else {}
+        clean_tmap: dict[str, int] = {}
+        for agent_name, toks in list(raw_tmap.items())[:MAX_DAILY_AGENTS]:
+            k = clean_text(agent_name, STR_CAPS["agent"]) or "unknown"
+            clean_tmap[k] = clean_tmap.get(k, 0) + _clean_int(toks, 0)
+        raw_tgmap = entry.get("tokens_by_group") if isinstance(entry.get("tokens_by_group"), dict) else {}
+        clean_tgmap: dict[str, int] = {}
+        for gid, toks in list(raw_tgmap.items())[:MAX_DAILY_GROUPS]:
+            gk = clean_text(gid, 40) or store_module.UNCATEGORISED_ID
+            clean_tgmap[gk] = clean_tgmap.get(gk, 0) + _clean_int(toks, 0)
+        raw_cmap = entry.get("cost_by_agent") if isinstance(entry.get("cost_by_agent"), dict) else {}
+        clean_cmap: dict[str, float] = {}
+        for agent_name, cost_v in list(raw_cmap.items())[:MAX_DAILY_AGENTS]:
+            k = clean_text(agent_name, STR_CAPS["agent"]) or "unknown"
+            cv = _clean_nullable_float(cost_v)
+            if cv is not None and cv > 0:
+                clean_cmap[k] = round(clean_cmap.get(k, 0.0) + cv, 6)
+        raw_cgmap = entry.get("cost_by_group") if isinstance(entry.get("cost_by_group"), dict) else {}
+        clean_cgmap: dict[str, float] = {}
+        for gid, cost_v in list(raw_cgmap.items())[:MAX_DAILY_GROUPS]:
+            gk = clean_text(gid, 40) or store_module.UNCATEGORISED_ID
+            cv = _clean_nullable_float(cost_v)
+            if cv is not None and cv > 0:
+                clean_cgmap[gk] = round(clean_cgmap.get(gk, 0.0) + cv, 6)
         daily.append({
             "day": clean_text(entry.get("day"), STR_CAPS["day"]),
             "active_seconds": _clean_int(entry.get("active_seconds"), 0),
             "by_agent": clean_map,
             "by_group": clean_gmap,
+            "tokens": _clean_int(entry.get("tokens"), 0),
+            "tokens_by_agent": clean_tmap,
+            "tokens_by_group": clean_tgmap,
+            "cost_usd": _clean_nullable_float(entry.get("cost_usd")) or 0.0,
+            "cost_by_agent": clean_cmap,
+            "cost_by_group": clean_cgmap,
         })
 
     raw_weekly = raw_stats.get("group_weekly") if isinstance(raw_stats.get("group_weekly"), list) else []
@@ -609,9 +652,21 @@ def _sanitize_history(raw_days: list[dict]) -> tuple[list[dict], bool]:
             cleaned, item_trunc = _sanitize_work(work)
             works_out.append(cleaned)
             truncated = truncated or item_trunc
+        raw_tworks = entry.get("timeline_works")
+        if isinstance(raw_tworks, list):
+            if len(raw_tworks) > MAX_HISTORY_WORKS_PER_DAY:
+                truncated = True
+            tworks_out = []
+            for work in raw_tworks[:MAX_HISTORY_WORKS_PER_DAY]:
+                cleaned, item_trunc = _sanitize_work(work)
+                tworks_out.append(cleaned)
+                truncated = truncated or item_trunc
+        else:
+            tworks_out = list(works_out)
         days_out.append({
             "day": clean_text(entry.get("day"), STR_CAPS["day"]),
             "works": works_out,
+            "timeline_works": tworks_out,
         })
     return days_out, truncated
 
@@ -633,6 +688,10 @@ def _empty_stats(period: str = "7d") -> dict:
             "active_seconds": 0,
             "input_tokens": None,
             "output_tokens": None,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
+            "reasoning_tokens": None,
+            "works_with_tokens": 0,
             "cost_usd": None,
         },
         "by_agent": [],
@@ -712,12 +771,14 @@ def enforce_snapshot_cap(snapshot: dict, max_bytes: int = MAX_SNAPSHOT_BYTES) ->
     snap["agents"] = list(snap.get("agents") or [])
     snap["truncated"] = True
 
-    # 1. Drop oldest finished items from today.done (sorted newest-first -> end is oldest).
-    while today_obj["done"] and len(_encode_line(snap)) > max_bytes:
+    # 1. Drop oldest finished items from today.done (sorted newest-first -> end is oldest),
+    # keeping the newest item until secondary stats and metadata have been shed.
+    while len(today_obj["done"]) > 1 and len(_encode_line(snap)) > max_bytes:
         today_obj["done"].pop()
 
-    # 2. Drop oldest live items from today.live (sorted newest-first -> end is oldest).
-    while today_obj["live"] and len(_encode_line(snap)) > max_bytes:
+    # 2. Drop oldest live items from today.live (sorted newest-first -> end is oldest),
+    # keeping the newest item until secondary stats and metadata have been shed.
+    while len(today_obj["live"]) > 1 and len(_encode_line(snap)) > max_bytes:
         today_obj["live"].pop()
 
     # 3. Drop oldest days from stats7.daily (sorted oldest-first -> index 0 is oldest).
@@ -737,6 +798,19 @@ def enforce_snapshot_cap(snapshot: dict, max_bytes: int = MAX_SNAPSHOT_BYTES) ->
         lst = container[key]
         while lst and len(_encode_line(snap)) > max_bytes:
             lst.pop()
+
+    # 5. Drop non-essential metadata before ever emptying today.done / today.live.
+    for meta_key in ("agent_activity", "topic_groups", "impact_factors", "token_collection"):
+        if len(_encode_line(snap)) <= max_bytes:
+            break
+        if meta_key in snap:
+            snap[meta_key] = {} if meta_key != "topic_groups" else []
+
+    # 6. Last resort under extreme byte pressure: drop the remaining today items.
+    while today_obj["done"] and len(_encode_line(snap)) > max_bytes:
+        today_obj["done"].pop()
+    while today_obj["live"] and len(_encode_line(snap)) > max_bytes:
+        today_obj["live"].pop()
 
     if len(_encode_line(snap)) <= max_bytes:
         return snap
@@ -760,17 +834,49 @@ def enforce_result_cap(result: dict, max_bytes: int = MAX_RESULT_BYTES) -> dict:
     res = dict(result)
     res["truncated"] = True
 
-    # History result: days are newest-first; drop oldest works from the last day first.
+    # History result: days are newest-first. Drop redundant timeline_works first
+    # so work cards (and pagination cursors) are preserved whenever possible.
     if isinstance(res.get("days"), list):
-        days = [{"day": d.get("day"), "works": list(d.get("works") or [])}
+        days = [{"day": d.get("day"), "works": list(d.get("works") or []),
+                 "timeline_works": list(d.get("timeline_works") or d.get("works") or [])}
                 for d in res["days"] if isinstance(d, dict)]
         res["days"] = days
+        before_count = sum(len(d["works"]) for d in days)
+        # Pass 1: drop timeline_works arrays (newest-safe: cards remain complete).
+        for d in reversed(days):
+            if len(_encode_line(res)) <= max_bytes:
+                break
+            d.pop("timeline_works", None)
+        # Pass 2: if still over max_bytes, drop oldest work cards from the end.
         while days and len(_encode_line(res)) > max_bytes:
             last = days[-1]
             if last["works"]:
                 last["works"].pop()
             if not last["works"]:
                 days.pop()
+        # Reconcile shown_count, has_more, and next_cursor with actually-returned cards.
+        kept_works = [w for d in days for w in d["works"] if isinstance(w, dict)]
+        after_count = len(kept_works)
+        if "shown_count" in res:
+            res["shown_count"] = after_count
+        if after_count < before_count:
+            if kept_works:
+                oldest = min(
+                    kept_works,
+                    key=lambda w: (w.get("started_at") or "", w.get("id") or ""),
+                )
+                if oldest.get("started_at") and oldest.get("id"):
+                    res["has_more"] = True
+                    res["next_cursor"] = {
+                        "before_started_at": oldest["started_at"],
+                        "before_id": oldest["id"],
+                    }
+                else:
+                    res["has_more"] = False
+                    res["next_cursor"] = None
+            else:
+                res["has_more"] = False
+                res["next_cursor"] = None
         if len(_encode_line(res)) <= max_bytes:
             return res
 
@@ -890,6 +996,116 @@ def write_billing(agent_id: str, kind, plan) -> str:
             billing[agent_id] = entry
         data["billing"] = billing
     return write_config(change)
+
+
+def write_token_collection(agent_id: str, enabled: bool) -> str:
+    """Set config.json token_collection[agent_id] = bool(enabled)."""
+    def change(data):
+        tc = data.get("token_collection") if isinstance(data.get("token_collection"), dict) else {}
+        tc = dict(tc)
+        tc[agent_id] = bool(enabled)
+        data["token_collection"] = tc
+    return write_config(change)
+
+
+def write_impact_estimates_enabled(enabled: bool) -> str:
+    """Set config.json impact_estimates_enabled = bool(enabled)."""
+    return write_config(lambda data: data.__setitem__("impact_estimates_enabled", bool(enabled)))
+
+
+def _sanitize_impact_table(table: dict) -> dict:
+    if not isinstance(table, dict):
+        return {}
+    sources_out = []
+    for src in (table.get("sources") or [])[:12]:
+        if not isinstance(src, dict):
+            continue
+        url = str(src.get("url") or "").strip()
+        if not url.startswith("https://") or len(url) > 300:
+            url = ""
+        sources_out.append({
+            "name": clean_text(src.get("name"), 120),
+            "url": url,
+            "published_date": clean_text(src.get("published_date"), 32),
+            "scope_note": clean_text(src.get("scope_note"), 300),
+        })
+
+    def _clean_range(key: str) -> dict:
+        r = table.get(key) if isinstance(table.get(key), dict) else {}
+        return {
+            "low": _clean_nullable_float(r.get("low")) or 0.0,
+            "mid": _clean_nullable_float(r.get("mid")) or 0.0,
+            "high": _clean_nullable_float(r.get("high")) or 0.0,
+        }
+
+    crw = _clean_nullable_float(table.get("cache_read_weight"))
+    return {
+        "schema_version": _clean_int(table.get("schema_version"), impact_module.SCHEMA_VERSION),
+        "version": clean_text(table.get("version"), 64),
+        "updated_at": clean_text(table.get("updated_at"), 32),
+        "energy_unit": clean_text(table.get("energy_unit") or impact_module.ENERGY_UNIT, 32),
+        "water_unit": clean_text(table.get("water_unit") or impact_module.WATER_UNIT, 32),
+        "energy_wh_per_1k_tokens": _clean_range("energy_wh_per_1k_tokens"),
+        "direct_water_ml_per_1k_tokens": _clean_range("direct_water_ml_per_1k_tokens"),
+        "indirect_water_ml_per_1k_tokens": _clean_range("indirect_water_ml_per_1k_tokens"),
+        "cache_read_weight": 0.1 if crw is None else max(0.0, min(1.0, crw)),
+        "workload_basis": clean_text(table.get("workload_basis"), 400),
+        "sources": sources_out,
+    }
+
+
+def _sanitize_impact_snapshot(table: dict) -> dict:
+    """Compact calculation-only subset for every-2s snapshots (full sources via impact_status)."""
+    full = _sanitize_impact_table(table)
+    return {
+        "version": full["version"],
+        "updated_at": full["updated_at"],
+        "energy_wh_per_1k_tokens": full["energy_wh_per_1k_tokens"],
+        "direct_water_ml_per_1k_tokens": full["direct_water_ml_per_1k_tokens"],
+        "indirect_water_ml_per_1k_tokens": full["indirect_water_ml_per_1k_tokens"],
+        "cache_read_weight": full["cache_read_weight"],
+    }
+
+
+def _impact_status_payload() -> dict:
+    snap = impact_module.read_factors()
+    return {
+        "enabled": store_module.impact_estimates_enabled(),
+        "is_custom": bool(snap.get("is_custom")),
+        "can_rollback": bool(snap.get("can_rollback")),
+        "problem": _clean_opt(snap.get("problem"), STR_CAPS["problem"]),
+        "table": _sanitize_impact_table(snap.get("table") or impact_module.default_factor_table()),
+        "research_prompt": impact_module.STATIC_RESEARCH_PROMPT,
+    }
+
+
+def _sanitize_agent_activity(raw: dict, now_ts: int) -> tuple[dict, int]:
+    out = {}
+    receiving_count = 0
+    window = store_module.RECEIVING_WINDOW_SECONDS
+    for key, info in list((raw or {}).items())[:MAX_AGENTS]:
+        if not isinstance(key, str) or not isinstance(info, dict):
+            continue
+        ck = clean_text(key, STR_CAPS["id"])
+        if not ck:
+            continue
+        last_at = _clean_opt(info.get("last_at"), STR_CAPS["timestamp"])
+        has_open = bool(info.get("has_open"))
+        is_receiving = has_open
+        if not is_receiving and last_at:
+            last_ts = reports._parse_iso_ts(last_at)
+            if last_ts is not None and (now_ts - last_ts) <= window:
+                is_receiving = True
+        if is_receiving:
+            receiving_count += 1
+        out[ck] = {
+            "last_at": last_at,
+            "last_title": clean_text(info.get("last_title"), STR_CAPS["title"]),
+            "works": _clean_int(info.get("works"), 0),
+            "has_open": has_open,
+            "receiving": is_receiving,
+        }
+    return out, receiving_count
 
 
 def read_billing() -> dict:
@@ -1433,6 +1649,7 @@ class Monitor:
         self.store_error: str | None = None
         self._store_ino = None
         self._last_fp = None
+        self._receiving_expires_at: float | None = None
         self._agents_cache = None  # (agents, truncated) of the last detect()
         self._agents_at = None
         self._agents_due = False  # an explicit action asked for a fresh detect()
@@ -1528,6 +1745,9 @@ class Monitor:
     def poll(self) -> bool:
         """One poll tick: the orphan check, then True when a snapshot is due."""
         self.check_orphans()
+        if self._receiving_expires_at is not None and self._now() >= self._receiving_expires_at:
+            self._receiving_expires_at = None
+            return True
         return self._db_changed()
 
     def _fingerprint(self):
@@ -1545,6 +1765,8 @@ class Monitor:
         if st is None:
             today_data = _empty_today()
             stats7_data = _empty_stats("7d")
+            agent_activity = {}
+            receiving_count = 0
             error_text = self.store_error
         else:
             try:
@@ -1554,9 +1776,25 @@ class Monitor:
                 stats7_data, s_trunc = _sanitize_stats(raw_stats7)
                 truncated = t_trunc or s_trunc
                 self._has_live = bool(today_data["live"])
+                raw_activity = st.agent_activity_summary()
+                now_ts = int(self._now())
+                agent_activity, receiving_count = _sanitize_agent_activity(raw_activity, now_ts)
+                # Schedule a snapshot refresh when the earliest cooldown window expires.
+                next_expiry = None
+                window = store_module.RECEIVING_WINDOW_SECONDS
+                for info in agent_activity.values():
+                    if info.get("receiving") and not info.get("has_open") and info.get("last_at"):
+                        last_ts = reports._parse_iso_ts(info["last_at"])
+                        if last_ts is not None:
+                            exp = last_ts + window + 1
+                            if exp > now_ts and (next_expiry is None or exp < next_expiry):
+                                next_expiry = exp
+                self._receiving_expires_at = next_expiry
             except Exception as exc:  # noqa: BLE001
                 today_data = _empty_today()
                 stats7_data = _empty_stats("7d")
+                agent_activity = {}
+                receiving_count = 0
                 error_text = clean_text(exc, STR_CAPS["error"]) or "Could not read the work log."
                 log_diag(f"snapshot read failed: {error_text}", self._err)
 
@@ -1565,6 +1803,10 @@ class Monitor:
         billing = read_billing()
         agents_data = [dict(a, billing=billing.get(a.get("id"))) for a in agents_data]
         tgroups, tgroups_custom = read_topic_groups()
+        tc_map = store_module.read_token_collection()
+        impact_enabled = store_module.impact_estimates_enabled()
+        impact_snap = impact_module.read_factors()
+        impact_table = impact_snap.get("table") or impact_module.default_factor_table()
 
         snapshot = {
             "v": PROTOCOL_VERSION,
@@ -1572,6 +1814,18 @@ class Monitor:
             "today": today_data,
             "stats7": stats7_data,
             "agents": agents_data,
+            "agent_activity": agent_activity,
+            "receiving": receiving_count,
+            "token_collection": {
+                clean_text(k, STR_CAPS["id"]): bool(v)
+                for k, v in list(tc_map.items())[:MAX_AGENTS]
+                if isinstance(k, str)
+            },
+            "impact_estimates_enabled": impact_enabled,
+            "impact_factors": _sanitize_impact_snapshot(impact_table),
+            "impact_factors_custom": bool(impact_snap.get("is_custom")),
+            "impact_factors_can_rollback": bool(impact_snap.get("can_rollback")),
+            "impact_factors_problem": _clean_opt(impact_snap.get("problem"), STR_CAPS["problem"]),
             "topic_groups": _sanitize_topic_groups_for_ui(tgroups),
             "topic_groups_custom": tgroups_custom,
             "error": error_text,
@@ -1658,6 +1912,41 @@ class Monitor:
             result = self._cmd_quick_log(req_id, params)
             return result, bool(result.get("ok")), False
 
+        if cmd == "work_edit":
+            result = self._cmd_work_edit(req_id, params)
+            return result, bool(result.get("ok")), False
+
+        if cmd == "work_delete":
+            result = self._cmd_work_delete(req_id, params)
+            return result, bool(result.get("ok")), False
+
+        if cmd == "token_collection":
+            result = self._cmd_token_collection(req_id, params)
+            return result, bool(result.get("ok")), False
+
+        if cmd == "impact_status":
+            return self._result(req_id, "impact_status", True, "Loaded impact factors.",
+                                impact=_impact_status_payload()), False, False
+
+        if cmd == "impact_toggle":
+            result = self._cmd_impact_toggle(req_id, params)
+            return result, bool(result.get("ok")), False
+
+        if cmd == "impact_preview":
+            return self._cmd_impact_preview(req_id, params), False, False
+
+        if cmd == "impact_apply":
+            result = self._cmd_impact_apply(req_id, params)
+            return result, bool(result.get("ok")), False
+
+        if cmd == "impact_rollback":
+            result = self._cmd_impact_rollback(req_id, params)
+            return result, bool(result.get("ok")), False
+
+        if cmd == "impact_reset":
+            result = self._cmd_impact_reset(req_id, params)
+            return result, bool(result.get("ok")), False
+
         if cmd == "stats":
             return self._cmd_stats(req_id, params), False, False
 
@@ -1740,10 +2029,16 @@ class Monitor:
         if st is None:
             return self._result(req_id, "history", False, self.store_error or "Work log unavailable.")
         days = params.get("days", reports.DEFAULT_HISTORY_DAYS)
+        day = params.get("day")
         topic = params.get("topic")
         agent = params.get("agent")
         group = params.get("group")
         query = params.get("query")
+        before_started_at = params.get("before_started_at")
+        before_id = params.get("before_id")
+        limit = params.get("limit")
+        if day is not None and not isinstance(day, str):
+            return self._result(req_id, "history", False, "day must be YYYY-MM-DD.")
         if topic is not None and not isinstance(topic, str):
             return self._result(req_id, "history", False, "topic must be text.")
         if agent is not None and not isinstance(agent, str):
@@ -1752,22 +2047,58 @@ class Monitor:
             return self._result(req_id, "history", False, "group must be text.")
         if query is not None and not isinstance(query, str):
             return self._result(req_id, "history", False, "query must be text.")
+        if before_started_at is not None and not isinstance(before_started_at, str):
+            return self._result(req_id, "history", False, "before_started_at must be text.")
+        if before_id is not None and not isinstance(before_id, str):
+            return self._result(req_id, "history", False, "before_id must be text.")
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)):
+            return self._result(req_id, "history", False, "limit must be a whole number.")
+        clean_limit = reports.MAX_LIST_WORKS if limit is None else max(1, min(reports.MAX_LIST_WORKS, limit))
         try:
             raw_days = reports.history(
-                st, days=days, topic=topic, agent=agent, group=group, query=query,
+                st, days=days, day=day, topic=topic, agent=agent, group=group, query=query,
+                before_started_at=before_started_at, before_id=before_id, limit=clean_limit,
+            )
+            clean_days_int = reports._validate_days(days, reports.DEFAULT_HISTORY_DAYS)
+            clean_day = reports._validate_day(day)
+            total_count = st.count_works(
+                days=clean_days_int, day=clean_day, topic=topic, agent=agent,
+                group=group, query=query, status="all",
             )
         except Exception as exc:  # noqa: BLE001
             log_diag(f"history failed: {exc}", self._err)
             return self._result(req_id, "history", False, str(exc) or "Could not load history.")
         clean_days, truncated = _sanitize_history(raw_days)
-        count = sum(len(d["works"]) for d in clean_days)
+        all_works = [w for d in clean_days for w in d["works"]]
+        shown_count = len(all_works)
+        next_cursor = None
+        if all_works:
+            oldest = min(
+                all_works,
+                key=lambda w: (w.get("started_at") or "", w.get("id") or ""),
+            )
+            if oldest.get("started_at") and oldest.get("id"):
+                next_cursor = {
+                    "before_started_at": oldest["started_at"],
+                    "before_id": oldest["id"],
+                }
+        has_more = shown_count >= clean_limit and (
+            total_count > shown_count if before_started_at is None else True
+        )
+        if shown_count < clean_limit:
+            has_more = False
+            next_cursor = None
         extra = {
             "days": clean_days,
+            "total_count": _clean_int(total_count, shown_count),
+            "shown_count": shown_count,
+            "has_more": has_more,
+            "next_cursor": next_cursor if has_more else None,
             "uncategorised_topics": self._uncategorised_topics(),
         }
         if truncated:
             extra["truncated"] = True
-        label = "1 work" if count == 1 else f"{count} works"
+        label = "1 work" if shown_count == 1 else f"{shown_count} works"
         return self._result(req_id, "history", True, f"Loaded {label}.", **extra)
 
     def _cmd_stats(self, req_id, params: dict) -> dict:
@@ -1817,9 +2148,20 @@ class Monitor:
         agent = params.get("agent")
         if agent is not None and not isinstance(agent, str):
             return self._result(req_id, "quick_log", False, "agent must be text.")
-        duration = params.get("duration_minutes", 5)
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
-            duration = 5
+        raw_duration = params.get("duration_minutes", 5)
+        if isinstance(raw_duration, bool):
+            return self._result(req_id, "quick_log", False, "duration_minutes must be a whole number between 0 and 1440.")
+        if isinstance(raw_duration, int):
+            duration = raw_duration
+        elif isinstance(raw_duration, str) and raw_duration.strip().isdigit():
+            duration = int(raw_duration.strip())
+        else:
+            return self._result(req_id, "quick_log", False, "duration_minutes must be a whole number between 0 and 1440.")
+        if duration < 0 or duration > 1440:
+            return self._result(req_id, "quick_log", False, "duration_minutes must be a whole number between 0 and 1440.")
+        ended_at = params.get("ended_at")
+        if ended_at is not None and not isinstance(ended_at, str):
+            return self._result(req_id, "quick_log", False, "ended_at must be an ISO timestamp string.")
         repo_name = params.get("repo_name")
         repo_branch = params.get("repo_branch")
         github_url = params.get("github_url")
@@ -1832,7 +2174,9 @@ class Monitor:
                 clean_summary,
                 topic=(topic or "").strip() or None,
                 agent=(agent or "").strip() or "Manual note",
-                duration_minutes=int(max(0, min(1440, duration))),
+                client=store_module.MANUAL_ENTRY_CLIENT,
+                duration_minutes=duration,
+                ended_at=(ended_at or "").strip() or None,
                 repo_name=(repo_name or "").strip() or None,
                 repo_branch=(repo_branch or "").strip() or None,
                 github_url=(github_url or "").strip() or None,
@@ -1844,6 +2188,167 @@ class Monitor:
             return self._result(req_id, "quick_log", False, str(exc) or "Could not save note.")
         clean_work, _trunc = _sanitize_work(work)
         return self._result(req_id, "quick_log", True, "Saved note.", work=clean_work)
+
+    def _cmd_work_edit(self, req_id, params: dict) -> dict:
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "work_edit", False, self.store_error or "Work log unavailable.")
+        work_id = params.get("work_id")
+        title = params.get("title")
+        summary = params.get("summary")
+        expected_updated_at = params.get("expected_updated_at")
+        expected_revision = params.get("expected_revision")
+        if not isinstance(work_id, str) or not work_id.strip():
+            return self._result(req_id, "work_edit", False, "work_id is required.")
+        if not isinstance(title, str) or not title.strip():
+            return self._result(req_id, "work_edit", False, "A title is required.")
+        if not isinstance(summary, str) or not summary.strip():
+            return self._result(req_id, "work_edit", False, "A summary is required.")
+        if expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            return self._result(req_id, "work_edit", False, "expected_updated_at must be text.")
+        if expected_revision is not None and (isinstance(expected_revision, bool) or not isinstance(expected_revision, int)):
+            return self._result(req_id, "work_edit", False, "expected_revision must be a whole number.")
+        try:
+            work = st.edit_finished_work(
+                work_id.strip(),
+                title=title.strip(),
+                summary=summary.strip(),
+                expected_updated_at=expected_updated_at,
+                expected_revision=expected_revision,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"work_edit failed: {exc}", self._err)
+            return self._result(req_id, "work_edit", False, str(exc) or "Could not update entry.")
+        clean_work, _trunc = _sanitize_work(work)
+        return self._result(req_id, "work_edit", True, "Updated entry.", work=clean_work)
+
+    def _cmd_work_delete(self, req_id, params: dict) -> dict:
+        if params.get("confirm") is not True:
+            return self._result(req_id, "work_delete", False, "Deleting needs confirm: true.")
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "work_delete", False, self.store_error or "Work log unavailable.")
+        work_id = params.get("work_id")
+        expected_updated_at = params.get("expected_updated_at")
+        expected_revision = params.get("expected_revision")
+        if not isinstance(work_id, str) or not work_id.strip():
+            return self._result(req_id, "work_delete", False, "work_id is required.")
+        if expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            return self._result(req_id, "work_delete", False, "expected_updated_at must be text.")
+        if expected_revision is not None and (isinstance(expected_revision, bool) or not isinstance(expected_revision, int)):
+            return self._result(req_id, "work_delete", False, "expected_revision must be a whole number.")
+        try:
+            deleted = st.delete_finished_work(
+                work_id.strip(),
+                confirm=True,
+                expected_updated_at=expected_updated_at,
+                expected_revision=expected_revision,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"work_delete failed: {exc}", self._err)
+            return self._result(req_id, "work_delete", False, str(exc) or "Could not delete entry.")
+        if not deleted:
+            return self._result(req_id, "work_delete", False, "Entry was not found.")
+        return self._result(req_id, "work_delete", True, "Deleted entry.", deleted=True)
+
+    def _cmd_token_collection(self, req_id, params: dict) -> dict:
+        agent = params.get("agent")
+        enabled = params.get("enabled")
+        if not isinstance(agent, str) or not store_module.is_valid_agent_id(agent.strip()):
+            return self._result(req_id, "token_collection", False, "Unknown agent id.")
+        if not isinstance(enabled, bool):
+            return self._result(req_id, "token_collection", False, "enabled must be true or false.")
+        clean_agent = agent.strip()
+        try:
+            write_token_collection(clean_agent, enabled)
+        except SettingsError as exc:
+            log_diag(f"token_collection write failed: {exc}", self._err)
+            return self._result(req_id, "token_collection", False, str(exc))
+        return self._result(
+            req_id, "token_collection", True,
+            "Token collection updated.",
+            agent=clean_agent,
+            enabled=enabled,
+            token_collection=store_module.read_token_collection(),
+        )
+
+    def _require_developer_mode(self, req_id, cmd: str) -> dict | None:
+        if store_module.ui_mode() != "developer":
+            return self._result(req_id, cmd, False, "Switch to Developer mode to manage impact estimates.")
+        return None
+
+    def _cmd_impact_toggle(self, req_id, params: dict) -> dict:
+        enabled = params.get("enabled")
+        if not isinstance(enabled, bool):
+            return self._result(req_id, "impact_toggle", False, "enabled must be true or false.")
+        if enabled:
+            blocked = self._require_developer_mode(req_id, "impact_toggle")
+            if blocked is not None:
+                return blocked
+        try:
+            write_impact_estimates_enabled(enabled)
+        except SettingsError as exc:
+            log_diag(f"impact_toggle write failed: {exc}", self._err)
+            return self._result(req_id, "impact_toggle", False, str(exc))
+        return self._result(
+            req_id, "impact_toggle", True,
+            "Impact estimates enabled." if enabled else "Impact estimates disabled.",
+            impact_estimates_enabled=enabled,
+        )
+
+    def _cmd_impact_preview(self, req_id, params: dict) -> dict:
+        raw_json = params.get("json")
+        if not isinstance(raw_json, str) or not raw_json.strip():
+            return self._result(req_id, "impact_preview", False, "Paste a factor table JSON object first.")
+        try:
+            candidate = impact_module.parse_factor_json(raw_json)
+            current = impact_module.read_factors()["table"]
+            diffs = impact_module.diff_factor_tables(current, candidate)
+        except impact_module.ImpactFactorError as exc:
+            return self._result(req_id, "impact_preview", False, str(exc))
+        return self._result(
+            req_id, "impact_preview", True,
+            "Validated factor table." if diffs else "No changes from the active factor table.",
+            table=_sanitize_impact_table(candidate),
+            diffs=[clean_text(d, 240) for d in diffs[:40]],
+        )
+
+    def _cmd_impact_apply(self, req_id, params: dict) -> dict:
+        blocked = self._require_developer_mode(req_id, "impact_apply")
+        if blocked is not None:
+            return blocked
+        raw_json = params.get("json")
+        if not isinstance(raw_json, str) or not raw_json.strip():
+            return self._result(req_id, "impact_apply", False, "Paste a factor table JSON object first.")
+        try:
+            candidate = impact_module.parse_factor_json(raw_json)
+            impact_module.apply_factors(candidate)
+        except impact_module.ImpactFactorError as exc:
+            return self._result(req_id, "impact_apply", False, str(exc))
+        return self._result(req_id, "impact_apply", True, "Applied factor table.",
+                            impact=_impact_status_payload())
+
+    def _cmd_impact_rollback(self, req_id, params: dict) -> dict:
+        blocked = self._require_developer_mode(req_id, "impact_rollback")
+        if blocked is not None:
+            return blocked
+        try:
+            impact_module.rollback_factors()
+        except impact_module.ImpactFactorError as exc:
+            return self._result(req_id, "impact_rollback", False, str(exc))
+        return self._result(req_id, "impact_rollback", True, "Restored previous factor table.",
+                            impact=_impact_status_payload())
+
+    def _cmd_impact_reset(self, req_id, params: dict) -> dict:
+        blocked = self._require_developer_mode(req_id, "impact_reset")
+        if blocked is not None:
+            return blocked
+        try:
+            impact_module.reset_factors()
+        except impact_module.ImpactFactorError as exc:
+            return self._result(req_id, "impact_reset", False, str(exc))
+        return self._result(req_id, "impact_reset", True, "Reset to built-in factor table.",
+                            impact=_impact_status_payload())
 
     def _cmd_connector(self, req_id, cmd: str, params: dict) -> dict:
         conn = self._load_connect()
@@ -1909,11 +2414,14 @@ class Monitor:
         if st is None:
             return self._result(req_id, "export", False, self.store_error or "Work log unavailable.")
         days = params.get("days", reports.DEFAULT_EXPORT_DAYS)
+        day = params.get("day")
         fmt = params.get("fmt", "markdown")
         topic = params.get("topic")
         agent = params.get("agent")
         group = params.get("group")
         query = params.get("query")
+        if day is not None and not isinstance(day, str):
+            return self._result(req_id, "export", False, "day must be YYYY-MM-DD.")
         if topic is not None and not isinstance(topic, str):
             return self._result(req_id, "export", False, "topic must be text.")
         if agent is not None and not isinstance(agent, str):
@@ -1933,8 +2441,9 @@ class Monitor:
                         group_names[k] = cleaned_v
         try:
             path = reports.export(
-                st, days=days, fmt=fmt, topic=topic, agent=agent, group=group,
+                st, days=days, day=day, fmt=fmt, topic=topic, agent=agent, group=group,
                 query=query, group_names=group_names,
+                include_usage=(store_module.ui_mode() == "developer"),
             )
         except Exception as exc:  # noqa: BLE001
             log_diag(f"export failed: {exc}", self._err)

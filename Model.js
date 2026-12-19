@@ -471,70 +471,177 @@ function localDay(date) {
 }
 
 // Blocks on a 24-hour bar for the works of one local day ("YYYY-MM-DD"):
-// [{from, to (0..1), color, work, lane, lanes}], in the order of `works`. A work
-// that crosses midnight is cut at the day's edges; very short works get a visible
-// minimum width. With splitLanes, works that overlap in time go into two lanes
-// (lane 0 on top, lane 1 below; lanes = 2 on every block once one needed the
-// second lane); a third overlapping work takes the lane that frees up first.
-// Without splitLanes every block has lane 0 and lanes 1.
+// [{from, to (0..1), rawFrom, rawTo, color, work, lane, lanes, overflowed}], in the
+// order of `works`. Paused works cut off at paused_at/updated_at; lanes are assigned
+// using true timestamp bounds (rawFrom/rawTo), never the visual minimum width.
 function dayBlocks(works, day, nowMs, splitLanes) {
   var parts = String(day || "").split("-")
   if (parts.length !== 3) return []
   var start = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])).getTime()
   var end = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]) + 1).getTime()
   var span = end - start
+  if (!(span > 0)) return []
   var out = []
   ;(works || []).forEach(function(w) {
     var a = parseTime(w.started_at)
     if (!a) return
-    var b = parseTime(w.ended_at) || new Date(nowMs)
+    var b = null
+    if (w.status === "active") {
+      b = new Date(nowMs)
+    } else if (w.status === "paused") {
+      b = parseTime(w.paused_at || w.updated_at || w.started_at) || a
+    } else {
+      b = parseTime(w.ended_at || w.updated_at || w.started_at) || a
+    }
     var from = Math.max(start, a.getTime())
     var to = Math.min(end, Math.max(b.getTime(), a.getTime()))
     if (to < start || from > end) return
-    var f = (from - start) / span
-    var t = Math.max(f + 0.004, (to - start) / span)
-    out.push({ from: f, to: Math.min(1, t), color: agentColor(w.agent), work: w, lane: 0, lanes: 1 })
+    if (to === start && a.getTime() < start) return
+    var rawFrom = Math.max(0, Math.min(1, (from - start) / span))
+    var rawTo = Math.max(rawFrom, Math.min(1, (to - start) / span))
+    var visTo = Math.min(1, Math.max(rawFrom + 0.004, rawTo))
+    out.push({
+      from: rawFrom,
+      to: visTo,
+      rawFrom: rawFrom,
+      rawTo: rawTo,
+      color: agentColor(w.agent),
+      work: w,
+      lane: 0,
+      lanes: 1,
+      overflowed: false
+    })
   })
   if (!splitLanes || out.length < 2) return out
-  var order = out.slice().sort(function(x, y) { return x.from - y.from || x.to - y.to })
+  var order = out.slice().sort(function(x, y) { return x.rawFrom - y.rawFrom || x.rawTo - y.rawTo })
   var ends = [-1, -1]
   var used = 1
   order.forEach(function(blk) {
-    var lane = ends[0] <= blk.from ? 0 : (ends[1] <= blk.from ? 1 : (ends[1] < ends[0] ? 1 : 0))
+    var free0 = ends[0] <= blk.rawFrom
+    var free1 = ends[1] <= blk.rawFrom
+    var lane = 0
+    if (free0) {
+      lane = 0
+    } else if (free1) {
+      lane = 1
+    } else {
+      lane = ends[1] < ends[0] ? 1 : 0
+      blk.overflowed = true
+    }
     blk.lane = lane
-    ends[lane] = Math.max(ends[lane], blk.to)
+    ends[lane] = Math.max(ends[lane], blk.rawTo)
     if (lane === 1) used = 2
   })
   out.forEach(function(blk) { blk.lanes = used })
   return out
 }
 
+// DST-accurate local clock tick fractions for a calendar day ("YYYY-MM-DD").
+function dayTickFractions(day) {
+  var parts = String(day || "").split("-")
+  if (parts.length !== 3) return []
+  var y = Number(parts[0]), m = Number(parts[1]) - 1, d = Number(parts[2])
+  var start = new Date(y, m, d, 0, 0, 0, 0).getTime()
+  var end = new Date(y, m, d + 1, 0, 0, 0, 0).getTime()
+  var span = end - start
+  if (!(span > 0)) return []
+  var hours = [0, 6, 12, 18, 24]
+  return hours.map(function(h) {
+    var t = (h === 24) ? end : new Date(y, m, d, h, 0, 0, 0).getTime()
+    return {
+      hour: h,
+      label: pad2(h) + ":00",
+      fraction: Math.max(0, Math.min(1, (t - start) / span))
+    }
+  })
+}
+
 // The last `count` days of stats.daily as stacked bars:
-// [{day, total, parts: [{agent|group, seconds, color}]}] plus the largest total.
-// mode = "agent" (default) or "group" (using groupColorFn).
-function dailyBars(daily, count, mode, groupColorFn) {
+// [{day, total, parts: [{agent|group, seconds, value, color}]}] plus the largest total.
+// mode = "agent" (default) or "group"; metric = "time" (default), "tokens", or "cost".
+function dailyBars(daily, count, mode, groupColorFn, metric) {
   var days = (daily || []).slice(-count)
   var byGroup = mode === "group"
+  var met = (metric === "tokens" || metric === "cost") ? metric : "time"
   var max = 0
   var bars = days.map(function(d) {
     var parts = []
-    var map = (byGroup ? d.by_group : d.by_agent) || {}
+    var map
+    var total
+    if (met === "tokens") {
+      map = (byGroup ? d.tokens_by_group : d.tokens_by_agent) || {}
+      total = Math.max(0, Number(d.tokens) || 0)
+    } else if (met === "cost") {
+      map = (byGroup ? d.cost_by_group : d.cost_by_agent) || {}
+      total = Math.max(0, Number(d.cost_usd) || 0)
+    } else {
+      map = (byGroup ? d.by_group : d.by_agent) || {}
+      total = Math.max(0, Number(d.active_seconds) || 0)
+    }
     Object.keys(map).sort().forEach(function(key) {
-      var secs = Math.max(0, Number(map[key]) || 0)
-      if (secs > 0) {
+      var val = Math.max(0, Number(map[key]) || 0)
+      if (val > 0) {
         if (byGroup) {
           var col = typeof groupColorFn === "function" ? groupColorFn(key) : UNCATEGORISED_COLOR
-          parts.push({ group: key, seconds: secs, color: col || UNCATEGORISED_COLOR })
+          parts.push({ group: key, seconds: val, value: val, color: col || UNCATEGORISED_COLOR })
         } else {
-          parts.push({ agent: key, seconds: secs, color: agentColor(key) })
+          parts.push({ agent: key, seconds: val, value: val, color: agentColor(key) })
         }
       }
     })
-    var total = Math.max(0, Number(d.active_seconds) || 0)
     if (total > max) max = total
     return { day: String(d.day || ""), total: total, parts: parts }
   })
   return { bars: bars, max: max }
+}
+
+// Opt-in energy & water scenario estimates from stats.totals and compact factor table.
+// Never double-counts reasoning_tokens; weights cache_read_tokens by cache_read_weight.
+function estimateImpact(totals, factors) {
+  if (!totals || !factors) return null
+  var nonNeg = function(v) {
+    var n = Number(v)
+    return (typeof v === "boolean" || !isFinite(n) || n <= 0) ? 0 : Math.floor(n)
+  }
+  var totalWorks = nonNeg(totals.works)
+  var covered = nonNeg(totals.works_with_tokens)
+  var inTok = nonNeg(totals.input_tokens)
+  var outTok = nonNeg(totals.output_tokens)
+  var crTok = nonNeg(totals.cache_read_tokens)
+  var cwTok = nonNeg(totals.cache_write_tokens)
+  var rTok = nonNeg(totals.reasoning_tokens)
+  var w = Number(factors.cache_read_weight)
+  if (!isFinite(w) || w < 0 || w > 1) w = 0.1
+  var activeTokens = inTok + outTok + cwTok + Math.round(crTok * w)
+  if (covered <= 0 || activeTokens <= 0) return null
+  var k = activeTokens / 1000.0
+  var scale = function(r) {
+    if (!r) return { low: 0, mid: 0, high: 0 }
+    return {
+      low: Math.max(0, (Number(r.low) || 0) * k),
+      mid: Math.max(0, (Number(r.mid) || 0) * k),
+      high: Math.max(0, (Number(r.high) || 0) * k)
+    }
+  }
+  var direct = scale(factors.direct_water_ml_per_1k_tokens)
+  var indirect = scale(factors.indirect_water_ml_per_1k_tokens)
+  return {
+    coveredWorks: covered,
+    totalWorks: totalWorks,
+    activeTokens: activeTokens,
+    cacheReadTokens: crTok,
+    reasoningTokens: rTok,
+    energyWh: scale(factors.energy_wh_per_1k_tokens),
+    directWaterMl: direct,
+    indirectWaterMl: indirect,
+    totalWaterMl: {
+      low: direct.low + indirect.low,
+      mid: direct.mid + indirect.mid,
+      high: direct.high + indirect.high
+    },
+    factorVersion: String(factors.version || ""),
+    factorUpdatedAt: String(factors.updated_at || "")
+  }
 }
 
 // Weekly stacked bars from stats.group_weekly:

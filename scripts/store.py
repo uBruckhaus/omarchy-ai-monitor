@@ -65,6 +65,11 @@ __all__ = [
     "UI_MODES",
     "DEFAULT_UI_MODE",
     "ui_mode",
+    "MANUAL_ENTRY_CLIENT",
+    "RECEIVING_WINDOW_SECONDS",
+    "token_collection_for",
+    "read_token_collection",
+    "impact_estimates_enabled",
     "clean_git_sha",
     "clean_repo_url",
 ]
@@ -73,7 +78,9 @@ __all__ = [
 # Constants
 # --------------------------------------------------------------------------
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+MANUAL_ENTRY_CLIENT = "manual-quick-note"
+RECEIVING_WINDOW_SECONDS = 300
 APP_DIR = "ai-monitor"
 DB_NAME = "ai-monitor.sqlite3"
 CONFIG_NAME = "config.json"
@@ -315,10 +322,12 @@ _PUBLIC_COLUMNS = (
     "id", "title", "topic", "description", "summary", "status", "outcome",
     "agent", "model", "client", "language", "started_at", "updated_at",
     "ended_at", "active_seconds", "paused_at", "input_tokens",
-    "output_tokens", "cost_usd", "billing", "billing_plan",
+    "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "reasoning_tokens", "cost_usd", "billing", "billing_plan",
     "repo_name", "repo_branch", "git_base_sha", "git_head_sha", "github_url",
 )
 _WORK_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _REPO_URL_RE = re.compile(
     r"^https://(?:github\.com|gitlab\.com|codeberg\.org)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]{1,220}$"
@@ -1349,6 +1358,79 @@ def ui_mode(config=None) -> str:
     return "developer" if raw == "developer" else DEFAULT_UI_MODE
 
 
+def _normalize_agent_slug(name) -> str | None:
+    if not isinstance(name, str) or not name.strip():
+        return None
+    slug = re.sub(r"[^a-z0-9_-]+", "-", name.strip().lower()).strip("-")
+    if not slug or len(slug) > 64:
+        return None
+    return slug
+
+
+def token_collection_for(agent, *, config=None, read_disk: bool = True) -> bool:
+    """config.json "token_collection[agent_id]" (default True).
+
+    Fails closed (False) when config.json exists but is damaged or unsafe.
+    """
+    if config is None and read_disk:
+        config = _read_config()
+    if not isinstance(config, dict):
+        return False
+    key = agent_key(agent) or _normalize_agent_slug(agent)
+    if key is None:
+        return True
+    raw = config.get("token_collection")
+    if not isinstance(raw, dict):
+        return True
+    val = raw.get(key)
+    return val if isinstance(val, bool) else True
+
+
+def read_token_collection(*, config=None) -> dict[str, bool]:
+    """Return valid per-agent boolean overrides from config.json["token_collection"]."""
+    if config is None:
+        config = _read_config()
+    raw = config.get("token_collection") if isinstance(config, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, bool] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, bool) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", k):
+            out[k] = v
+    return out
+
+
+def impact_estimates_enabled(*, config=None, read_disk: bool = True) -> bool:
+    """config.json "impact_estimates_enabled" (opt-in, default False, fails closed)."""
+    if config is None and read_disk:
+        config = _read_config()
+    return isinstance(config, dict) and config.get("impact_estimates_enabled") is True
+
+
+def _local_day_start_ts(d: _dt.date) -> int:
+    """Epoch seconds at local midnight for calendar date ``d`` (historical DST-accurate)."""
+    return int(_dt.datetime(d.year, d.month, d.day).astimezone().astimezone(_dt.timezone.utc).timestamp())
+
+
+def _parse_local_day_bounds(raw_day) -> tuple[str, str, str] | None:
+    if raw_day is None:
+        return None
+    if not isinstance(raw_day, str):
+        raise StoreError("day must be YYYY-MM-DD.")
+    clean = raw_day.strip()
+    if not _DAY_RE.match(clean):
+        raise StoreError("day must be YYYY-MM-DD.")
+    try:
+        d = _dt.date.fromisoformat(clean)
+    except ValueError:
+        raise StoreError("day must be YYYY-MM-DD.") from None
+    return (
+        clean,
+        _iso(_local_day_start_ts(d)),
+        _iso(_local_day_start_ts(d + _dt.timedelta(days=1))),
+    )
+
+
 def clean_git_sha(value) -> str | None:
     """Return a validated lowercase git hex SHA (7-40 chars) or None."""
     if not isinstance(value, str):
@@ -1661,8 +1743,41 @@ def _migrate_to_4(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE works ADD COLUMN {col} TEXT")
 
 
+def _migrate_to_5(conn: sqlite3.Connection) -> None:
+    """Normalized cache/reasoning token columns + opaque session_links table (additive)."""
+    have = {row[1] for row in conn.execute("PRAGMA table_info(works)")}
+    for col in ("cache_read_tokens", "cache_write_tokens", "reasoning_tokens"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE works ADD COLUMN {col} INTEGER")
+    if "revision" not in have:
+        conn.execute("ALTER TABLE works ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS session_links (
+            session_key TEXT PRIMARY KEY,
+            agent TEXT NOT NULL,
+            work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            cost_usd REAL,
+            file_mtime_ms INTEGER,
+            file_size INTEGER,
+            updated_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS session_links_work ON session_links(work_id)")
+
+
 # Additive-only migrations: version -> function bringing the schema to it.
-MIGRATIONS = {1: _migrate_to_1, 2: _migrate_to_2, 3: _migrate_to_3, 4: _migrate_to_4}
+MIGRATIONS = {
+    1: _migrate_to_1,
+    2: _migrate_to_2,
+    3: _migrate_to_3,
+    4: _migrate_to_4,
+    5: _migrate_to_5,
+}
 
 
 def _user_version(conn) -> int:
@@ -1797,10 +1912,12 @@ class Store:
         return seconds
 
     def _work_dict(self, row, now: int, matcher: _GroupMatcher | None = None) -> dict:
-        work = {key: row[key] for key in _PUBLIC_COLUMNS}
+        keys = set(row.keys())
+        work = {key: (row[key] if key in keys else None) for key in _PUBLIC_COLUMNS}
         work["highlights"] = _load_list(row["highlights_json"])
         work["tags"] = _load_list(row["tags_json"])
         work["active_seconds"] = self._live_seconds(row, now)
+        work["revision"] = int(row["revision"] or 0) if "revision" in keys else 0
         if matcher is not None:
             work["group"] = matcher.group_of(row)
         return work
@@ -1957,11 +2074,15 @@ class Store:
     @_guard
     def update(self, work_id=None, *, title=None, topic=None, status=None, note=None,
                add_highlights=None, add_tags=None, input_tokens=None, output_tokens=None,
+               cache_read_tokens=None, cache_write_tokens=None, reasoning_tokens=None,
                cost_usd=None, owner_pid=None, owner_starttime=None) -> dict:
         if status is not None and status not in ("active", "paused"):
             raise StoreError('status must be "active" or "paused"; use work_finish to end a work.')
         in_tok = _tokens("input_tokens", input_tokens)
         out_tok = _tokens("output_tokens", output_tokens)
+        cr_tok = _tokens("cache_read_tokens", cache_read_tokens)
+        cw_tok = _tokens("cache_write_tokens", cache_write_tokens)
+        r_tok = _tokens("reasoning_tokens", reasoning_tokens)
         cost = _cost(cost_usd)
         clean_title = sanitize_text(title, CAPS["title"]) if title is not None else ""
         clean_topic = sanitize_text(topic, CAPS["topic"]) if topic is not None else ""
@@ -1992,11 +2113,19 @@ class Store:
                 sets["tags_json"] = _dump_list(_merge(
                     _load_list(row["tags_json"]), new_tags, MAX_TAGS,
                     keep="oldest", casefold=True))
-            if in_tok is not None:
+            collect = token_collection_for(row["agent"] or row["client"])
+            if collect and in_tok is not None:
                 sets["input_tokens"] = in_tok
-            if out_tok is not None:
+            if collect and out_tok is not None:
                 sets["output_tokens"] = out_tok
-            if cost is not None:
+            row_keys = set(row.keys())
+            if collect and cr_tok is not None and "cache_read_tokens" in row_keys:
+                sets["cache_read_tokens"] = cr_tok
+            if collect and cw_tok is not None and "cache_write_tokens" in row_keys:
+                sets["cache_write_tokens"] = cw_tok
+            if collect and r_tok is not None and "reasoning_tokens" in row_keys:
+                sets["reasoning_tokens"] = r_tok
+            if collect and cost is not None:
                 sets["cost_usd"] = cost
             status_note = None
             if status == "paused" and row["status"] == "active":
@@ -2017,9 +2146,10 @@ class Store:
 
     @_guard
     def finish(self, work_id=None, *, summary, highlights=None, outcome="done",
-               duration_minutes=None, input_tokens=None, output_tokens=None, cost_usd=None,
-               owner_pid=None, owner_starttime=None, repo_name=None, repo_branch=None,
-               git_base_sha=None, git_head_sha=None, github_url=None) -> dict:
+               duration_minutes=None, input_tokens=None, output_tokens=None,
+               cache_read_tokens=None, cache_write_tokens=None, reasoning_tokens=None,
+               cost_usd=None, owner_pid=None, owner_starttime=None, repo_name=None,
+               repo_branch=None, git_base_sha=None, git_head_sha=None, github_url=None) -> dict:
         clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
         if not clean_summary:
             raise StoreError("A summary is required: one to three plain sentences about "
@@ -2030,6 +2160,9 @@ class Store:
         override = _duration_seconds(duration_minutes)
         in_tok = _tokens("input_tokens", input_tokens)
         out_tok = _tokens("output_tokens", output_tokens)
+        cr_tok = _tokens("cache_read_tokens", cache_read_tokens)
+        cw_tok = _tokens("cache_write_tokens", cache_write_tokens)
+        r_tok = _tokens("reasoning_tokens", reasoning_tokens)
         cost = _cost(cost_usd)
         new_highlights = (sanitize_list(highlights, CAPS["highlight"], MAX_HIGHLIGHTS)
                           if highlights is not None else None)
@@ -2054,11 +2187,19 @@ class Store:
             }
             if new_highlights:
                 sets["highlights_json"] = _dump_list(new_highlights[:MAX_HIGHLIGHTS])
-            if in_tok is not None:
+            collect = token_collection_for(row["agent"] or row["client"])
+            if collect and in_tok is not None:
                 sets["input_tokens"] = in_tok
-            if out_tok is not None:
+            if collect and out_tok is not None:
                 sets["output_tokens"] = out_tok
-            if cost is not None:
+            row_keys = set(row.keys())
+            if collect and cr_tok is not None and "cache_read_tokens" in row_keys:
+                sets["cache_read_tokens"] = cr_tok
+            if collect and cw_tok is not None and "cache_write_tokens" in row_keys:
+                sets["cache_write_tokens"] = cw_tok
+            if collect and r_tok is not None and "reasoning_tokens" in row_keys:
+                sets["reasoning_tokens"] = r_tok
+            if collect and cost is not None:
                 sets["cost_usd"] = cost
             if repo_name is not None:
                 clean_rn = sanitize_text(repo_name, CAPS["repo_name"])
@@ -2089,8 +2230,9 @@ class Store:
 
     @_guard
     def log(self, title, summary, *, topic=None, highlights=None, outcome="done", agent=None,
-            model=None, client=None, started_at=None, duration_minutes=5, tags=None,
-            input_tokens=None, output_tokens=None, cost_usd=None,
+            model=None, client=None, started_at=None, ended_at=None, duration_minutes=5, tags=None,
+            input_tokens=None, output_tokens=None, cache_read_tokens=None,
+            cache_write_tokens=None, reasoning_tokens=None, cost_usd=None,
             repo_name=None, repo_branch=None, git_base_sha=None,
             git_head_sha=None, github_url=None) -> dict:
         clean_title = sanitize_text(title, CAPS["title"])
@@ -2108,15 +2250,27 @@ class Store:
             raise StoreError('outcome must be "done", "partial" or "cancelled".')
         duration = _duration_seconds(5 if duration_minutes is None else duration_minutes)
         now = self._now()
-        if started_at is not None:
+        if ended_at is not None:
+            parsed_end = _parse_user_time(ended_at)
+            if parsed_end > now + 60:
+                raise StoreError("ended_at lies in the future.")
+            end_ts = min(parsed_end, now)
+            start_ts = end_ts - duration
+            effective_duration = duration
+        elif started_at is not None:
             start_ts = _parse_user_time(started_at)
             if start_ts > now + 60:
                 raise StoreError("started_at lies in the future.")
             start_ts = min(start_ts, now)
             end_ts = min(start_ts + duration, now)
+            effective_duration = duration
         else:
             end_ts = now
             start_ts = now - duration
+            effective_duration = duration
+        clean_agent = agent_label(sanitize_text(agent, CAPS["agent"])) or None
+        clean_client = sanitize_text(client, CAPS["client"]) or None
+        collect = token_collection_for(clean_agent or clean_client)
         values = {
             "title": clean_title,
             "topic": clean_topic,
@@ -2128,18 +2282,21 @@ class Store:
                 sanitize_list(tags, CAPS["tag"], MAX_TAGS, casefold_dedupe=True)[:MAX_TAGS]),
             "status": "done",
             "outcome": outcome,
-            "agent": agent_label(sanitize_text(agent, CAPS["agent"])) or None,
+            "agent": clean_agent,
             "model": sanitize_text(model, CAPS["model"]) or None,
-            "client": sanitize_text(client, CAPS["client"]) or None,
+            "client": clean_client,
             "language": None,
             "started_at": _iso(start_ts),
             "updated_at": _iso(now),
             "ended_at": _iso(end_ts),
-            "active_seconds": duration,
+            "active_seconds": effective_duration,
             "paused_at": None,
-            "input_tokens": _tokens("input_tokens", input_tokens),
-            "output_tokens": _tokens("output_tokens", output_tokens),
-            "cost_usd": _cost(cost_usd),
+            "input_tokens": _tokens("input_tokens", input_tokens) if collect else None,
+            "output_tokens": _tokens("output_tokens", output_tokens) if collect else None,
+            "cache_read_tokens": _tokens("cache_read_tokens", cache_read_tokens) if collect else None,
+            "cache_write_tokens": _tokens("cache_write_tokens", cache_write_tokens) if collect else None,
+            "reasoning_tokens": _tokens("reasoning_tokens", reasoning_tokens) if collect else None,
+            "cost_usd": _cost(cost_usd) if collect else None,
             "owner_pid": None,
             "owner_starttime": None,
             "repo_name": sanitize_text(repo_name, CAPS["repo_name"]) or None,
@@ -2174,11 +2331,99 @@ class Store:
         work["notes"] = [{"ts": n["ts"], "kind": n["kind"], "text": n["text"]} for n in notes]
         return work
 
-    def _window(self, days, topic, agent, now: int, *, allow_all: bool = False):
+    def _ensure_revision_column(self, conn) -> None:
+        have = {row[1] for row in conn.execute("PRAGMA table_info(works)")}
+        if "revision" not in have:
+            conn.execute("ALTER TABLE works ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+
+    @_guard
+    def edit_finished_work(self, work_id, *, title, summary,
+                           expected_updated_at: str | None = None,
+                           expected_revision: int | None = None) -> dict:
+        """GUI-only edit of a finished work's title and summary (never exposed over MCP)."""
+        if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
+            raise StoreError("Unknown work id.")
+        clean_title = sanitize_text(title, CAPS["title"])
+        if not clean_title:
+            raise StoreError("A title is required: say in plain words what the work was about.")
+        clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
+        if not clean_summary:
+            raise StoreError("A summary is required: one to three plain sentences about "
+                             "what was done.")
+        with self._tx() as conn:
+            self._ensure_revision_column(conn)
+            row = self._row(conn, work_id)
+            if row is None:
+                raise StoreError(f"No work with id {work_id}.")
+            if row["status"] != "done":
+                raise StoreError("Only finished entries can be edited.")
+            if expected_updated_at is not None and row["updated_at"] != expected_updated_at:
+                raise StoreError("This entry changed in the meantime; please reopen it.")
+            cur_rev = int(row["revision"] or 0) if "revision" in row.keys() else 0
+            if expected_revision is not None and cur_rev != int(expected_revision):
+                raise StoreError("This entry changed in the meantime; please reopen it.")
+            now = self._now()
+            ts = _iso(now)
+            conn.execute(
+                "UPDATE works SET title = ?, summary = ?, updated_at = ?, "
+                "revision = COALESCE(revision, 0) + 1 WHERE id = ?",
+                (clean_title, clean_summary, ts, work_id),
+            )
+            updated = self._row(conn, work_id)
+        self._fix_wal_modes()
+        return self._work_dict(updated, now)
+
+    @_guard
+    def delete_finished_work(self, work_id, *, confirm: bool = False,
+                             expected_updated_at: str | None = None,
+                             expected_revision: int | None = None) -> bool:
+        """GUI-only secure delete of one finished work (never exposed over MCP)."""
+        if confirm is not True:
+            raise StoreError("Deleting an entry needs confirm=True.")
+        if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
+            return False
+        deleted = 0
+        with self._lock:
+            self._conn.execute("PRAGMA secure_delete = ON")
+            try:
+                with self._tx() as conn:
+                    self._ensure_revision_column(conn)
+                    row = self._row(conn, work_id)
+                    if row is None:
+                        return False
+                    if row["status"] != "done":
+                        raise StoreError("Only finished entries can be deleted.")
+                    if expected_updated_at is not None and row["updated_at"] != expected_updated_at:
+                        raise StoreError("This entry changed in the meantime; please reopen it.")
+                    cur_rev = int(row["revision"] or 0) if "revision" in row.keys() else 0
+                    if expected_revision is not None and cur_rev != int(expected_revision):
+                        raise StoreError("This entry changed in the meantime; please reopen it.")
+                    deleted = conn.execute("DELETE FROM works WHERE id = ?", (work_id,)).rowcount
+            finally:
+                self._conn.execute("PRAGMA secure_delete = OFF")
+            if deleted > 0:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                except sqlite3.OperationalError:
+                    pass
+        return deleted > 0
+
+    def _window(self, days, topic, agent, now: int, *, allow_all: bool = False, day=None):
         """WHERE parts for list()/report().  allow_all and days None: no cutoff
         (everything kept; the item and group caps still apply)."""
         params = {"now": now}
-        if allow_all and days is None:
+        day_bounds = _parse_local_day_bounds(day)
+        if day_bounds is not None:
+            _d, start_iso, end_iso = day_bounds
+            cutoff = None
+            where = [
+                "(started_at < :day_end AND (started_at >= :day_start OR ("
+                "CASE WHEN status = 'active' THEN :now_iso "
+                "WHEN status = 'paused' THEN COALESCE(paused_at, updated_at, started_at) "
+                "ELSE COALESCE(ended_at, updated_at, started_at) END) > :day_start))"
+            ]
+            params.update(day_start=start_iso, day_end=end_iso, now_iso=_iso(now))
+        elif allow_all and days is None:
             cutoff = None
             where = ["1"]
         else:
@@ -2226,22 +2471,29 @@ class Store:
             where.append("(" + " OR ".join(cols) + ")")
 
     @_guard
-    def list(self, *, days=7, topic=None, agent=None, group=None, status="all", query=None,
-             limit=20, include_repo: bool = True) -> list:
+    def list(self, *, days=7, day=None, topic=None, agent=None, group=None, status="all", query=None,
+             limit=20, include_repo: bool = True, before_started_at=None, before_id=None) -> list:
         status_map = {"all": None, "active": ("active",), "paused": ("paused",),
                       "done": ("done",), "completed": ("done",), "open": ("active", "paused")}
         key = "all" if status is None else status
         if not isinstance(key, str) or key not in status_map:
             raise StoreError('status must be "active", "paused", "done" or "all".')
+        if before_started_at is not None or before_id is not None:
+            if (not isinstance(before_started_at, str) or not before_started_at
+                    or not isinstance(before_id, str) or not _WORK_ID_RE.match(before_id)):
+                raise StoreError("Invalid pagination cursor.")
         limit = _clamp_int(limit, 1, MAX_LIMIT, 20)
         clean_group = self._clean_group_filter(group)
         _groups, matcher = _cached_topic_groups_and_matcher()
         now = self._now()
-        _days, _cutoff, where, params = self._window(days, topic, agent, now)
+        _days, _cutoff, where, params = self._window(days, topic, agent, now, day=day)
         if status_map[key]:
             marks = ", ".join(f":st{i}" for i in range(len(status_map[key])))
             where.append(f"status IN ({marks})")
             params.update({f"st{i}": s for i, s in enumerate(status_map[key])})
+        if before_started_at is not None and before_id is not None:
+            where.append("(started_at < :c_ts OR (started_at = :c_ts AND id < :c_id))")
+            params.update(c_ts=before_started_at, c_id=before_id)
         self._apply_query_filter(where, params, query, include_repo=include_repo)
         if clean_group is None:
             params["limit"] = limit
@@ -2263,7 +2515,87 @@ class Store:
         return matched
 
     @_guard
-    def export_works(self, *, days=30, topic=None, agent=None, group=None, query=None,
+    def count_works(self, *, days=7, day=None, topic=None, agent=None, group=None,
+                    status="all", query=None, include_repo: bool = True) -> int:
+        """Count matching works without row limit."""
+        status_map = {"all": None, "active": ("active",), "paused": ("paused",),
+                      "done": ("done",), "completed": ("done",), "open": ("active", "paused")}
+        key = "all" if status is None else status
+        if not isinstance(key, str) or key not in status_map:
+            raise StoreError('status must be "active", "paused", "done" or "all".')
+        clean_group = self._clean_group_filter(group)
+        _groups, matcher = _cached_topic_groups_and_matcher()
+        now = self._now()
+        _days, _cutoff, where, params = self._window(days, topic, agent, now, day=day)
+        if status_map[key]:
+            marks = ", ".join(f":st{i}" for i in range(len(status_map[key])))
+            where.append(f"status IN ({marks})")
+            params.update({f"st{i}": s for i, s in enumerate(status_map[key])})
+        self._apply_query_filter(where, params, query, include_repo=include_repo)
+        if clean_group is None:
+            sql = "SELECT COUNT(*) AS c FROM works WHERE " + " AND ".join(where)
+            row = self._read(sql, params)[0]
+            return int(row["c"] or 0)
+        sql = "SELECT topic, title, agent FROM works WHERE " + " AND ".join(where)
+        count = 0
+        with self._lock:
+            for row in self._conn.execute(sql, params):
+                if matcher.group_of(row) == clean_group:
+                    count += 1
+        return count
+
+    @_guard
+    def agent_activity_summary(self) -> dict[str, dict]:
+        """Aggregated non-manual data-reception summary per canonical agent ID."""
+        agg_rows = self._read(
+            "SELECT COALESCE(agent, client, '') AS sample_name, "
+            "MAX(COALESCE(updated_at, ended_at, started_at)) AS last_at, "
+            "COUNT(*) AS works, "
+            "MAX(CASE WHEN status IN ('active','paused') THEN 1 ELSE 0 END) AS has_open "
+            "FROM works "
+            "WHERE COALESCE(client, '') != ? AND TRIM(COALESCE(agent, client, '')) != '' "
+            "GROUP BY LOWER(COALESCE(agent, client, ''))",
+            (MANUAL_ENTRY_CLIENT,),
+        )
+        latest_title: dict[str, str] = {}
+        recent_rows = self._read(
+            "SELECT COALESCE(agent, client, '') AS sample_name, title FROM works "
+            "WHERE COALESCE(client, '') != ? AND TRIM(COALESCE(agent, client, '')) != '' "
+            "ORDER BY COALESCE(updated_at, ended_at, started_at) DESC, id DESC LIMIT 60",
+            (MANUAL_ENTRY_CLIENT,),
+        )
+        for row in recent_rows:
+            sample = str(row["sample_name"] or "")
+            k = agent_key(sample) or _normalize_agent_slug(sample)
+            if k and k not in latest_title:
+                latest_title[k] = str(row["title"] or "")
+        merged: dict[str, dict] = {}
+        for row in agg_rows:
+            sample = str(row["sample_name"] or "")
+            k = agent_key(sample) or _normalize_agent_slug(sample)
+            if not k:
+                continue
+            last_at = str(row["last_at"] or "")
+            works_n = int(row["works"] or 0)
+            has_open = bool(row["has_open"])
+            prev = merged.get(k)
+            if prev is None:
+                merged[k] = {
+                    "last_at": last_at,
+                    "last_title": latest_title.get(k, ""),
+                    "works": works_n,
+                    "has_open": has_open,
+                }
+            else:
+                if last_at >= prev["last_at"]:
+                    prev["last_at"] = last_at
+                prev["last_title"] = latest_title.get(k, prev["last_title"])
+                prev["works"] += works_n
+                prev["has_open"] = prev["has_open"] or has_open
+        return merged
+
+    @_guard
+    def export_works(self, *, days=30, day=None, topic=None, agent=None, group=None, query=None,
                      limit=EXPORT_LIMIT, include_repo: bool = True) -> list:
         """All works matching the filters in oldest-first order (started_at, id ASC),
         capped at EXPORT_LIMIT (50,000), for CSV export (§8.12)."""
@@ -2271,7 +2603,7 @@ class Store:
         clean_group = self._clean_group_filter(group)
         _groups, matcher = _cached_topic_groups_and_matcher()
         now = self._now()
-        _days, _cutoff, where, params = self._window(days, topic, agent, now, allow_all=True)
+        _days, _cutoff, where, params = self._window(days, topic, agent, now, allow_all=True, day=day)
         self._apply_query_filter(where, params, query, include_repo=include_repo)
         if clean_group is None:
             params["limit"] = limit
@@ -2301,7 +2633,7 @@ class Store:
         return [self._work_dict(r, now, matcher) for r in rows]
 
     @_guard
-    def report(self, *, days=7, group_by="day", topic=None, agent=None, group=None) -> dict:
+    def report(self, *, days=7, day=None, group_by="day", topic=None, agent=None, group=None) -> dict:
         """days None = no cutoff (everything kept); otherwise 1..365."""
         group_by = "day" if group_by is None else group_by
         if group_by not in GROUP_BY:
@@ -2314,7 +2646,7 @@ class Store:
         group_order[UNCATEGORISED_ID] = len(groups_cfg)
 
         now = self._now()
-        days, cutoff, where, params = self._window(days, topic, agent, now, allow_all=True)
+        days, cutoff, where, params = self._window(days, topic, agent, now, allow_all=True, day=day)
         live = ("(CASE WHEN status = 'active' THEN active_seconds + MAX(0, :now - "
                 "COALESCE(CAST(strftime('%s', updated_at) AS INTEGER), :now)) "
                 "ELSE active_seconds END)")
@@ -2329,15 +2661,26 @@ class Store:
             return None if value is None else round(float(value), 6)
 
         def empty_acc():
-            return {"works": 0, "secs": 0, "itok": None, "otok": None, "cost": None}
+            return {
+                "works": 0, "secs": 0, "itok": None, "otok": None,
+                "crtok": None, "cwtok": None, "rtok": None, "tok_works": 0, "cost": None,
+            }
 
-        def add_acc(acc, secs, itok, otok, cost):
+        def add_acc(acc, secs, itok, otok, cost, crtok=None, cwtok=None, rtok=None):
             acc["works"] += 1
             acc["secs"] += secs
             if itok is not None:
                 acc["itok"] = (acc["itok"] or 0) + int(itok)
             if otok is not None:
                 acc["otok"] = (acc["otok"] or 0) + int(otok)
+            if crtok is not None:
+                acc["crtok"] = (acc["crtok"] or 0) + int(crtok)
+            if cwtok is not None:
+                acc["cwtok"] = (acc["cwtok"] or 0) + int(cwtok)
+            if rtok is not None:
+                acc["rtok"] = (acc["rtok"] or 0) + int(rtok)
+            if any(v is not None for v in (itok, otok, crtok, cwtok, rtok)):
+                acc["tok_works"] += 1
             if cost is not None:
                 acc["cost"] = (acc["cost"] or 0.0) + float(cost)
 
@@ -2347,6 +2690,10 @@ class Store:
                 "active_seconds": acc["secs"],
                 "input_tokens": acc["itok"],
                 "output_tokens": acc["otok"],
+                "cache_read_tokens": acc["crtok"],
+                "cache_write_tokens": acc["cwtok"],
+                "reasoning_tokens": acc["rtok"],
+                "works_with_tokens": acc["tok_works"],
                 "cost_usd": money(acc["cost"]),
             }
 
@@ -2364,16 +2711,20 @@ class Store:
             if clean_group is not None and gid != clean_group:
                 continue
             matched_count += 1
+            rkeys = set(r.keys())
             secs = max(0, int(r["live_secs"] or 0))
             itok = r["input_tokens"]
             otok = r["output_tokens"]
+            crtok = r["cache_read_tokens"] if "cache_read_tokens" in rkeys else None
+            cwtok = r["cache_write_tokens"] if "cache_write_tokens" in rkeys else None
+            rtok = r["reasoning_tokens"] if "reasoning_tokens" in rkeys else None
             cost = r["cost_usd"]
-            add_acc(totals_acc, secs, itok, otok, cost)
+            add_acc(totals_acc, secs, itok, otok, cost, crtok, cwtok, rtok)
 
             b_key = r["billing"] if r["billing"] is not None else "unset"
             b_plan = (r["billing_plan"] or None) if b_key == "subscription" else None
             b_acc = billing_map.setdefault((b_key, b_plan), empty_acc())
-            add_acc(b_acc, secs, itok, otok, cost)
+            add_acc(b_acc, secs, itok, otok, cost, crtok, cwtok, rtok)
 
             raw_topic = r["topic"] if r["topic"] else DEFAULT_TOPIC
             tkey = topic_key(r["topic"])
@@ -2381,17 +2732,17 @@ class Store:
 
             if group_by == "day":
                 k = r["local_day"] or "?"
-                add_acc(buckets.setdefault(k, empty_acc()), secs, itok, otok, cost)
+                add_acc(buckets.setdefault(k, empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
             elif group_by == "agent":
                 k = r["agent"] if r["agent"] else "unknown"
-                add_acc(buckets.setdefault(k, empty_acc()), secs, itok, otok, cost)
+                add_acc(buckets.setdefault(k, empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
             elif group_by == "topic":
-                add_acc(buckets.setdefault(tkey, empty_acc()), secs, itok, otok, cost)
+                add_acc(buckets.setdefault(tkey, empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
                 prev_rec = topic_latest.get(tkey)
                 if prev_rec is None or recency > prev_rec[0]:
                     topic_latest[tkey] = (recency, raw_topic, gid)
             else:  # group
-                add_acc(buckets.setdefault(gid, empty_acc()), secs, itok, otok, cost)
+                add_acc(buckets.setdefault(gid, empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
                 tmap = group_topics.setdefault(gid, {})
                 tentry = tmap.get(tkey)
                 if tentry is None:
@@ -2556,9 +2907,7 @@ class Store:
                 "ELSE active_seconds END)")
         cond = " AND ".join(where)
         sql = (
-            f"SELECT id, title, topic, agent, status, started_at, updated_at, ended_at, "
-            f"active_seconds, input_tokens, output_tokens, cost_usd, billing, billing_plan, "
-            f"{live} AS live_secs, "
+            f"SELECT *, {live} AS live_secs, "
             f"COALESCE(date(started_at, 'localtime'), '?') AS local_day, "
             f"rowid AS _rowid FROM works WHERE {cond} "
             f"ORDER BY started_at DESC, id DESC"
@@ -2578,15 +2927,26 @@ class Store:
             return round(max(0.0, min(1.0, raw)), 4)
 
         def empty_acc():
-            return {"works": 0, "secs": 0, "itok": None, "otok": None, "cost": None}
+            return {
+                "works": 0, "secs": 0, "itok": None, "otok": None,
+                "crtok": None, "cwtok": None, "rtok": None, "tok_works": 0, "cost": None,
+            }
 
-        def add_acc(acc, secs, itok, otok, cost):
+        def add_acc(acc, secs, itok, otok, cost, crtok=None, cwtok=None, rtok=None):
             acc["works"] += 1
             acc["secs"] += secs
             if itok is not None:
                 acc["itok"] = (acc["itok"] or 0) + int(itok)
             if otok is not None:
                 acc["otok"] = (acc["otok"] or 0) + int(otok)
+            if crtok is not None:
+                acc["crtok"] = (acc["crtok"] or 0) + int(crtok)
+            if cwtok is not None:
+                acc["cwtok"] = (acc["cwtok"] or 0) + int(cwtok)
+            if rtok is not None:
+                acc["rtok"] = (acc["rtok"] or 0) + int(rtok)
+            if any(v is not None for v in (itok, otok, crtok, cwtok, rtok)):
+                acc["tok_works"] += 1
             if cost is not None:
                 acc["cost"] = (acc["cost"] or 0.0) + float(cost)
 
@@ -2600,6 +2960,12 @@ class Store:
         day_totals: dict[str, int] = {d: 0 for d in calendar_days}
         per_day_agent: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
         per_day_group: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
+        day_tokens: dict[str, int] = {d: 0 for d in calendar_days}
+        per_day_tokens_agent: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
+        per_day_tokens_group: dict[str, dict[str, int]] = {d: {} for d in calendar_days}
+        day_cost: dict[str, float] = {d: 0.0 for d in calendar_days}
+        per_day_cost_agent: dict[str, dict[str, float]] = {d: {} for d in calendar_days}
+        per_day_cost_group: dict[str, dict[str, float]] = {d: {} for d in calendar_days}
         per_week: dict[str, dict[str, int]] = {}
         ga_cells: dict[tuple[str, str], dict] = {}
         trend_curr_secs: dict[str, int] = {}
@@ -2609,6 +2975,7 @@ class Store:
             gid = matcher.group_of(r)
             if clean_group is not None and gid != clean_group:
                 continue
+            rkeys = set(r.keys())
             secs = max(0, int(r["live_secs"] or 0))
             is_open = r["status"] in ("active", "paused")
             ref_iso = r["ended_at"] or r["updated_at"] or ""
@@ -2619,6 +2986,12 @@ class Store:
 
             agent_name = r["agent"] if r["agent"] else "unknown"
             local_day = r["local_day"] or "?"
+            itok = r["input_tokens"]
+            otok = r["output_tokens"]
+            crtok = r["cache_read_tokens"] if "cache_read_tokens" in rkeys else None
+            cwtok = r["cache_write_tokens"] if "cache_write_tokens" in rkeys else None
+            rtok = r["reasoning_tokens"] if "reasoning_tokens" in rkeys else None
+            cost = r["cost_usd"]
 
             if in_daily and local_day in day_set:
                 day_totals[local_day] += secs
@@ -2627,6 +3000,24 @@ class Store:
                     da[agent_name] = da.get(agent_name, 0) + secs
                     dg = per_day_group[local_day]
                     dg[gid] = dg.get(gid, 0) + secs
+                tok = (int(itok) if itok is not None else 0) + (int(otok) if otok is not None else 0)
+                if tok > 0:
+                    day_tokens[local_day] += tok
+                    per_day_tokens_agent[local_day][agent_name] = (
+                        per_day_tokens_agent[local_day].get(agent_name, 0) + tok
+                    )
+                    per_day_tokens_group[local_day][gid] = (
+                        per_day_tokens_group[local_day].get(gid, 0) + tok
+                    )
+                if cost is not None and float(cost) > 0:
+                    fcost = float(cost)
+                    day_cost[local_day] += fcost
+                    per_day_cost_agent[local_day][agent_name] = (
+                        per_day_cost_agent[local_day].get(agent_name, 0.0) + fcost
+                    )
+                    per_day_cost_group[local_day][gid] = (
+                        per_day_cost_group[local_day].get(gid, 0.0) + fcost
+                    )
 
             if in_trend_curr:
                 trend_curr_secs[gid] = trend_curr_secs.get(gid, 0) + secs
@@ -2636,26 +3027,23 @@ class Store:
             if not in_current:
                 continue
 
-            itok = r["input_tokens"]
-            otok = r["output_tokens"]
-            cost = r["cost_usd"]
-            add_acc(totals_acc, secs, itok, otok, cost)
-            add_acc(agent_buckets.setdefault(agent_name, empty_acc()), secs, itok, otok, cost)
+            add_acc(totals_acc, secs, itok, otok, cost, crtok, cwtok, rtok)
+            add_acc(agent_buckets.setdefault(agent_name, empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
 
             b_key = r["billing"] if r["billing"] is not None else "unset"
             b_plan = (r["billing_plan"] or None) if b_key == "subscription" else None
-            add_acc(billing_map.setdefault((b_key, b_plan), empty_acc()), secs, itok, otok, cost)
+            add_acc(billing_map.setdefault((b_key, b_plan), empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
 
             raw_topic = r["topic"] if r["topic"] else DEFAULT_TOPIC
             tkey = topic_key(r["topic"])
             recency = (r["started_at"] or "", int(r["_rowid"] or 0))
 
-            add_acc(topic_buckets.setdefault(tkey, empty_acc()), secs, itok, otok, cost)
+            add_acc(topic_buckets.setdefault(tkey, empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
             prev_rec = topic_latest.get(tkey)
             if prev_rec is None or recency > prev_rec[0]:
                 topic_latest[tkey] = (recency, raw_topic, gid)
 
-            add_acc(group_buckets.setdefault(gid, empty_acc()), secs, itok, otok, cost)
+            add_acc(group_buckets.setdefault(gid, empty_acc()), secs, itok, otok, cost, crtok, cwtok, rtok)
             tmap = group_topics.setdefault(gid, {})
             tentry = tmap.get(tkey)
             if tentry is None:
@@ -2691,6 +3079,10 @@ class Store:
             "active_seconds": total_secs,
             "input_tokens": totals_acc["itok"],
             "output_tokens": totals_acc["otok"],
+            "cache_read_tokens": totals_acc["crtok"],
+            "cache_write_tokens": totals_acc["cwtok"],
+            "reasoning_tokens": totals_acc["rtok"],
+            "works_with_tokens": totals_acc["tok_works"],
             "cost_usd": money(totals_acc["cost"]),
         }
 
@@ -2715,6 +3107,8 @@ class Store:
                 "color": ginfo["color"],
                 "works": acc["works"],
                 "active_seconds": acc["secs"],
+                "input_tokens": acc["itok"],
+                "output_tokens": acc["otok"],
                 "share": share_of(acc["secs"], acc["works"], total_secs, total_works),
             })
         rows_topic.sort(key=lambda item: (-item["active_seconds"], item["key"]))
@@ -2778,6 +3172,28 @@ class Store:
                 "by_group": {
                     k: int(v)
                     for k, v in sorted(per_day_group[d].items(), key=lambda kv: (-kv[1], kv[0]))
+                    if v > 0
+                },
+                "tokens": int(day_tokens[d]),
+                "tokens_by_agent": {
+                    k: int(v)
+                    for k, v in sorted(per_day_tokens_agent[d].items(), key=lambda kv: (-kv[1], kv[0]))
+                    if v > 0
+                },
+                "tokens_by_group": {
+                    k: int(v)
+                    for k, v in sorted(per_day_tokens_group[d].items(), key=lambda kv: (-kv[1], kv[0]))
+                    if v > 0
+                },
+                "cost_usd": round(day_cost[d], 6),
+                "cost_by_agent": {
+                    k: round(v, 6)
+                    for k, v in sorted(per_day_cost_agent[d].items(), key=lambda kv: (-kv[1], kv[0]))
+                    if v > 0
+                },
+                "cost_by_group": {
+                    k: round(v, 6)
+                    for k, v in sorted(per_day_cost_group[d].items(), key=lambda kv: (-kv[1], kv[0]))
                     if v > 0
                 },
             }
