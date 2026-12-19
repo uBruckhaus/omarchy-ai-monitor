@@ -26,7 +26,7 @@ Most AI tools show raw token counters or buried terminal logs. **AI Journal** an
 ### Starts Simple, Grows With You
 - **Everyday Mode (default):** Clean Today view, 1-click *Connect detected assistants*, Quick Note, searchable History, and simple weekly recaps.
 - **Developer Mode (1-click switch in Settings):** Unlocks per-agent token collection toggles, cache/reasoning breakdowns with coverage counts, unified **Time / Tokens / Cost** daily charts with exact-day drill-down, Group × Agent matrices, CSV spreadsheet exports (with cache/reasoning columns), custom regex topic rules, optional Git/GitHub links, and opt-in **Energy & Water scenario estimates** (zero network, pasted JSON only, versioned factor table with diff/apply/rollback).
-- **Live Receiving & Editing (both modes):** Green bar/Map indicators show active data reception with automatic cooldown expiry. Finished entries can be edited inline or deleted securely with per-entry revision checks (never exposed over MCP).
+- **Live Receiving & Editing (both modes):** Green bar/Map indicators show active data reception with automatic cooldown expiry. Finished entries can be edited inline (preserving `<`, `>`, `&` on untouched fields) or deleted with database-level revision checks and honest WAL cleanup reporting (never exposed over MCP).
 
 ### Privacy-First & 100% Local
 - **Zero network connections.** Everything stays in `~/.local/share/ai-monitor/ai-monitor.sqlite3` (`0600`) and `~/.config/ai-monitor/config.json` (`0600`).
@@ -50,7 +50,7 @@ https://github.com/uBruckhaus/omarchy-ai-monitor
 ubruckhaus.ai-monitor
 
 ### Version
-0.3.29
+0.3.30
 
 ### Category
 Tools

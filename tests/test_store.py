@@ -2145,6 +2145,60 @@ class SchemaV5AndParityTest(StoreTestCase):
         self.assertIn("2026-01-15T05:00:00Z", out)
         self.assertIn("2026-01-16T05:00:00Z", out)
 
+    def test_token_collection_opt_out_gates_on_canonical_client_not_display_label(self):
+        self.write_config({"token_collection": {"claude": False}})
+        s = self.open()
+        w_log = s.log(
+            "Custom label", "Should drop usage.",
+            agent="Research assistant", client="claude-code",
+            input_tokens=500, output_tokens=200, cache_read_tokens=100, cost_usd=0.05,
+        )
+        self.assertIsNone(w_log["input_tokens"])
+        self.assertIsNone(w_log["cache_read_tokens"])
+        self.assertIsNone(w_log["cost_usd"])
+
+        w_open = s.start("Open custom", agent="Research assistant", client="claude-code")
+        w_upd = s.update(w_open["id"], input_tokens=400, output_tokens=100, cost_usd=0.04)
+        self.assertIsNone(w_upd["input_tokens"])
+        w_fin = s.finish(w_open["id"], summary="Done.", input_tokens=400, output_tokens=100, cost_usd=0.04)
+        self.assertIsNone(w_fin["input_tokens"])
+        self.assertIsNone(w_fin["cost_usd"])
+
+    def test_external_same_second_update_triggers_revision_bump(self):
+        s = self.open()
+        w = s.log("Orig title", "Compared A & B < C.", duration_minutes=5)
+        self.assertEqual(w["revision"], 0)
+        # Simulate external shared-DB writer (e.g. Maprisma 0.3.5) updating title without revision.
+        s._conn.execute("UPDATE works SET title = ? WHERE id = ?", ("External edit", w["id"]))
+        s._conn.commit()
+        after_ext = s.get(w["id"])
+        self.assertEqual(after_ext["revision"], 1)
+        with self.assertRaises(StoreError):
+            s.edit_finished_work(w["id"], title="Stale", expected_revision=0)
+        with self.assertRaises(StoreError):
+            s.delete_finished_work(w["id"], confirm=True, expected_revision=0)
+        # Title-only edit preserves untouched summary with &, <, >.
+        edited = s.edit_finished_work(w["id"], title="New title", expected_revision=1)
+        self.assertEqual(edited["title"], "New title")
+        self.assertEqual(edited["summary"], "Compared A & B < C.")
+
+    def test_delete_reports_honest_wal_checkpoint_status_when_reader_busy(self):
+        import sqlite3
+        s = self.open()
+        w = s.log("Secret note", "Temporary sensitive summary.", duration_minutes=5)
+        reader = sqlite3.connect(s.db_path, isolation_level=None)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM works").fetchone()
+            self.assertTrue(s.delete_finished_work(w["id"], confirm=True))
+            self.assertFalse(s.last_delete_wal_truncated)
+        finally:
+            reader.execute("ROLLBACK")
+            reader.close()
+        w2 = s.log("Second", "Cleanup now unblocked.", duration_minutes=5)
+        self.assertTrue(s.delete_finished_work(w2["id"], confirm=True))
+        self.assertTrue(s.last_delete_wal_truncated)
+
     def test_exact_day_overlap_cursor_pagination_and_agent_activity(self):
         s = self.open()
         # Local timezone day bounds around T0

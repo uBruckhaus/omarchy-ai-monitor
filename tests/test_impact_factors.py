@@ -190,6 +190,27 @@ class TestImpactFactors(unittest.TestCase):
         )
         self.assertEqual(prev_after2["version"], "2026.12-default")
 
+    def test_huge_integer_and_deep_nesting_return_impact_error(self):
+        huge = self._valid_candidate()
+        huge["energy_wh_per_1k_tokens"]["low"] = 10 ** 400
+        with self.assertRaises(impact_factors.ImpactFactorError):
+            impact_factors.parse_factor_json(json.dumps(huge))
+
+        huge_w = self._valid_candidate()
+        huge_w["cache_read_weight"] = 10 ** 400
+        with self.assertRaises(impact_factors.ImpactFactorError):
+            impact_factors.parse_factor_json(json.dumps(huge_w))
+
+        deep = "[" * 2000 + "]" * 2000
+        with self.assertRaises(impact_factors.ImpactFactorError):
+            impact_factors.parse_factor_json(deep)
+
+        est = impact_factors.estimate_impact(
+            {"works": 1, "works_with_tokens": 1, "input_tokens": 500, "cache_read_tokens": 200},
+            impact_factors.default_factor_table(),
+        )
+        self.assertTrue(est["cache_overlap_uncertain"])
+
 
 if __name__ == "__main__":
     unittest.main()

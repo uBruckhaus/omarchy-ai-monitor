@@ -170,11 +170,21 @@ def _require_range(raw, field: str, max_val: float) -> dict:
     vals = {}
     for key in ("low", "mid", "high"):
         v = raw.get(key)
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
             raise ImpactFactorError(f"{field}.{key} must be a finite number.")
-        f = float(v)
-        if f < 0 or f > max_val:
-            raise ImpactFactorError(f"{field}.{key} must be between 0 and {max_val}.")
+        if isinstance(v, int):
+            if v < 0 or v > max_val:
+                raise ImpactFactorError(f"{field}.{key} must be between 0 and {max_val}.")
+            f = float(v)
+        else:
+            try:
+                if not math.isfinite(v):
+                    raise ImpactFactorError(f"{field}.{key} must be a finite number.")
+                f = float(v)
+            except (OverflowError, ValueError, TypeError):
+                raise ImpactFactorError(f"{field}.{key} must be a finite number.") from None
+            if f < 0 or f > max_val:
+                raise ImpactFactorError(f"{field}.{key} must be between 0 and {max_val}.")
         vals[key] = _round6(f)
     if not (vals["low"] <= vals["mid"] <= vals["high"]):
         raise ImpactFactorError(f"{field} must satisfy low <= mid <= high.")
@@ -189,7 +199,7 @@ def parse_factor_json(raw_json: str) -> dict:
         raise ImpactFactorError("Impact factor JSON exceeds the 64 KiB size limit.")
     try:
         decoded = json.loads(raw_json)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ImpactFactorError(f"Invalid JSON: {exc}") from None
     if not isinstance(decoded, dict):
         raise ImpactFactorError("Factor table must be a JSON object.")
@@ -211,9 +221,19 @@ def parse_factor_json(raw_json: str) -> dict:
     indirect = _require_range(decoded.get("indirect_water_ml_per_1k_tokens"), "indirect_water_ml_per_1k_tokens", _MAX_WATER_ML)
 
     raw_weight = decoded.get("cache_read_weight")
-    if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)) or not math.isfinite(raw_weight):
+    if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
         raise ImpactFactorError("cache_read_weight must be a finite number (0 to 1).")
-    weight = _round4(float(raw_weight))
+    if isinstance(raw_weight, int):
+        if raw_weight < 0 or raw_weight > 1:
+            raise ImpactFactorError("cache_read_weight must be between 0.0 and 1.0.")
+        weight = _round4(float(raw_weight))
+    else:
+        try:
+            if not math.isfinite(raw_weight):
+                raise ImpactFactorError("cache_read_weight must be a finite number (0 to 1).")
+            weight = _round4(float(raw_weight))
+        except (OverflowError, ValueError, TypeError):
+            raise ImpactFactorError("cache_read_weight must be a finite number (0 to 1).") from None
     if weight < 0.0 or weight > 1.0:
         raise ImpactFactorError("cache_read_weight must be between 0.0 and 1.0.")
 
@@ -341,6 +361,7 @@ def estimate_impact(totals: dict, factors: dict) -> dict:
         "indirect_water_ml": scale(factors["indirect_water_ml_per_1k_tokens"]),
         "factor_version": factors["version"],
         "factor_updated_at": factors["updated_at"],
+        "cache_overlap_uncertain": cr_tok > 0,
         "has_estimate": covered > 0 and active_tokens > 0,
     }
 

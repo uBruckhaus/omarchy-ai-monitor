@@ -88,7 +88,7 @@ AGENT_COMMANDS = ("refresh", "connect", "disconnect", "undo")
 # Works whose agent died: checked at start, then at most this often while works are open.
 ORPHAN_CHECK_SECONDS = 60.0
 # Commands that only answer: no snapshot follows their result.
-READ_ONLY_COMMANDS = ("history", "stats", "guide", "topic_groups", "analyze", "impact_preview")
+READ_ONLY_COMMANDS = ("history", "stats", "guide", "topic_groups", "analyze", "impact_preview", "work_get_edit")
 # "Keep history" choices of the panel; None keeps everything.
 RETENTION_CHOICES = (30, 90, 365, None)
 # Agents a payment type can be set for (connect.py ids = store.AGENT_ALIASES keys).
@@ -1912,6 +1912,9 @@ class Monitor:
             result = self._cmd_quick_log(req_id, params)
             return result, bool(result.get("ok")), False
 
+        if cmd == "work_get_edit":
+            return self._cmd_work_get_edit(req_id, params), False, False
+
         if cmd == "work_edit":
             result = self._cmd_work_edit(req_id, params)
             return result, bool(result.get("ok")), False
@@ -2189,20 +2192,50 @@ class Monitor:
         clean_work, _trunc = _sanitize_work(work)
         return self._result(req_id, "quick_log", True, "Saved note.", work=clean_work)
 
+    def _cmd_work_get_edit(self, req_id, params: dict) -> dict:
+        """GUI-only plain-text fetch preserving <, >, & verbatim for editing a finished work."""
+        st = self._ensure_store()
+        if st is None:
+            return self._result(req_id, "work_get_edit", False, self.store_error or "Work log unavailable.")
+        work_id = params.get("work_id")
+        if not isinstance(work_id, str) or not work_id.strip():
+            return self._result(req_id, "work_get_edit", False, "work_id is required.")
+        try:
+            work = st.get(work_id.strip())
+        except Exception as exc:  # noqa: BLE001
+            log_diag(f"work_get_edit failed: {exc}", self._err)
+            return self._result(req_id, "work_get_edit", False, str(exc) or "Could not load entry.")
+        if work is None or work.get("status") != "done":
+            return self._result(req_id, "work_get_edit", False, "Only finished entries can be edited.")
+        return self._result(
+            req_id, "work_get_edit", True, "Loaded entry.",
+            work={
+                "id": clean_text(work.get("id"), STR_CAPS["id"]),
+                "title": clean_code(work.get("title"), STR_CAPS["title"]),
+                "summary": clean_code(work.get("summary"), STR_CAPS["summary"]),
+                "updated_at": _clean_opt(work.get("updated_at"), STR_CAPS["timestamp"]),
+                "revision": _clean_int(work.get("revision"), 0),
+            },
+        )
+
     def _cmd_work_edit(self, req_id, params: dict) -> dict:
         st = self._ensure_store()
         if st is None:
             return self._result(req_id, "work_edit", False, self.store_error or "Work log unavailable.")
         work_id = params.get("work_id")
+        has_title = "title" in params and params.get("title") is not None
+        has_summary = "summary" in params and params.get("summary") is not None
         title = params.get("title")
         summary = params.get("summary")
         expected_updated_at = params.get("expected_updated_at")
         expected_revision = params.get("expected_revision")
         if not isinstance(work_id, str) or not work_id.strip():
             return self._result(req_id, "work_edit", False, "work_id is required.")
-        if not isinstance(title, str) or not title.strip():
+        if not has_title and not has_summary:
+            return self._result(req_id, "work_edit", False, "Change title or summary before saving.")
+        if has_title and (not isinstance(title, str) or not title.strip()):
             return self._result(req_id, "work_edit", False, "A title is required.")
-        if not isinstance(summary, str) or not summary.strip():
+        if has_summary and (not isinstance(summary, str) or not summary.strip()):
             return self._result(req_id, "work_edit", False, "A summary is required.")
         if expected_updated_at is not None and not isinstance(expected_updated_at, str):
             return self._result(req_id, "work_edit", False, "expected_updated_at must be text.")
@@ -2211,8 +2244,8 @@ class Monitor:
         try:
             work = st.edit_finished_work(
                 work_id.strip(),
-                title=title.strip(),
-                summary=summary.strip(),
+                title=title.strip() if has_title else None,
+                summary=summary.strip() if has_summary else None,
                 expected_updated_at=expected_updated_at,
                 expected_revision=expected_revision,
             )
@@ -2249,7 +2282,13 @@ class Monitor:
             return self._result(req_id, "work_delete", False, str(exc) or "Could not delete entry.")
         if not deleted:
             return self._result(req_id, "work_delete", False, "Entry was not found.")
-        return self._result(req_id, "work_delete", True, "Deleted entry.", deleted=True)
+        wal_truncated = bool(getattr(st, "last_delete_wal_truncated", True))
+        msg = (
+            "Deleted entry."
+            if wal_truncated
+            else "Entry deleted; WAL cleanup pending until other readers close."
+        )
+        return self._result(req_id, "work_delete", True, msg, deleted=True, wal_truncated=wal_truncated)
 
     def _cmd_token_collection(self, req_id, params: dict) -> dict:
         agent = params.get("agent")

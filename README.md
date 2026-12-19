@@ -4,7 +4,7 @@
 
 An Omarchy bar widget and pop-out window that keeps a clean, searchable diary of the work your AI assistants finish: writing and editing texts, research, planning, learning, translating, emails, spreadsheets, smart home, images, websites, and coding.
 
-![AI Journal v0.3.29: Live Journal & Map with receiving indicators, Exact-day History with Task Spans & Edit/Delete, Time/Tokens/Cost Stats with opt-in Energy & Water estimates, and Everyday / Developer Mode](preview.png)
+![AI Journal v0.3.30: Live Journal & Map with receiving indicators, Exact-day History with Task Spans & Edit/Delete, Time/Tokens/Cost Stats with opt-in Energy & Water estimates, and Everyday / Developer Mode](preview.png)
 
 **Starts simple for everyone — grows with you when you want Developer power:**
 
@@ -12,7 +12,7 @@ An Omarchy bar widget and pop-out window that keeps a clean, searchable diary of
 - **Everyday Mode (default):** Plain words, zero jargon. See what your AI assistants finished today, log quick notes from browser AIs (ChatGPT, Claude, Gemini web), search past notes in an instant, and copy a clean recap to continue in another AI chat. No tokens, regexes, or Git noise in your way.
 - **Developer Mode (1-click switch in Settings):** Unlock per-agent token collection toggles, normalized cache read/write & reasoning token breakdowns with coverage counts, unified **Time / Tokens / Cost** daily charts with exact-day drill-down, Group × Agent matrices, CSV exports, custom regex topic rules, optional Git/GitHub links, and opt-in **Energy & Water scenario estimates** (with transparent sources and manual pasted-JSON updates).
 - **Live data-reception indicators:** A green indicator in the bar icon and on the Map shows when an assistant is actively sending data, expiring automatically once the cooldown window ends.
-- **Edit & delete finished entries:** Fix a title or summary inline or securely delete a finished entry from Today or History (optimistic revision-checked; never exposed to connected assistants over MCP).
+- **Edit & delete finished entries:** Fix a title or summary inline (preserving `<`, `>`, `&` on untouched fields) or delete a finished entry from Today or History (database-trigger revision-checked; retries WAL truncation and reports honestly if concurrent readers keep WAL cleanup pending; never exposed to connected assistants over MCP).
 - **Connect by dragging (or 1 click):** Click **Connect detected assistants** on the Welcome card, or drag an agent onto **AI Journal** in the middle of the Map. AI Journal updates the config safely, saves a backup, and **Undo** puts it back.
 - **Copy for another AI:** Never re-explain your work when switching assistants. One click on any task card copies a clean handoff recap ready to paste into any chat.
 - **Private topics stay private:** Switch any topic off in Settings → Topics and AI Journal stores nothing about it from then on. Everything stays 100% local on your machine.
@@ -71,9 +71,10 @@ ChatGPT, Claude, or Gemini web. A click on the bar icon shows these notes:
   → Energy & water estimates** (Developer mode only). **Sources & Update** shows
   the primary references, lets you copy a static research prompt, paste a JSON
   factor table via explicit bounded clipboard paste (`Ctrl+V` / `Shift+Insert`
-  calls `scripts/clip_paste.py` — argv-only `wl-paste`, 2 s deadline, 64 KiB
-  cap, no shell), preview the exact diff, apply atomically (`0600`, `O_NOFOLLOW`
-  + `fstat` + `flock`), roll back, or reset to defaults.
+  calls `scripts/clip_paste.py` — argv-only `wl-paste`, 2 s deadline, 24 KiB
+  in the paste field / 64 KiB cap in the helper, no shell), preview the exact
+  diff, apply atomically (`0600`, `O_NOFOLLOW` + `fstat` + `flock`), roll back,
+  or reset to defaults.
 - **Analyze**: a 100% read-only inspector of your **Rules** (`CLAUDE.md`,
   `GEMINI.md`, `AGENTS.md`, etc.), **Skills** (`SKILL.md` across `~/.agents`,
   `~/.claude`, `~/.gemini`, `~/.codex`, `~/.pi`), and **MCP tools**. Explains

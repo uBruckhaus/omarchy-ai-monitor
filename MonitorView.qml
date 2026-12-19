@@ -218,6 +218,8 @@ PanelKeyCatcher {
   property string editingWorkId: ""
   property string editingWorkUpdatedAt: ""
   property int editingWorkRevision: -1
+  property string editingWorkOrigTitle: ""
+  property string editingWorkOrigSummary: ""
   property string editingWorkTitle: ""
   property string editingWorkSummary: ""
   property string deletingWorkId: ""
@@ -236,6 +238,16 @@ PanelKeyCatcher {
   property bool impactDialogUrgent: false
   property bool impactBusy: false
   property string impactPromptCopied: ""
+  Timer {
+    id: impactTimeoutTimer
+    interval: 6000
+    onTriggered: {
+      if (!root.impactBusy) return
+      root.impactBusy = false
+      root.impactDialogUrgent = true
+      root.impactDialogMsg = root.t("impactTimeout")
+    }
+  }
   property var bulkConnectResults: []
   property bool bulkConnectUrgent: false
 
@@ -377,6 +389,8 @@ PanelKeyCatcher {
       root.quickLogBusy = false
       root.historyLoading = false
       root.statsLoading = false
+      root.impactBusy = false
+      impactTimeoutTimer.stop()
       root.topicBusyKey = ""
       root.topicConfirmKey = ""
     }
@@ -405,6 +419,13 @@ PanelKeyCatcher {
   function handleResult(res) {
     var meta = root.pending[res.id] || null
     if (meta) delete root.pending[res.id]
+    if (!res.ok && !res.id && root.impactBusy) {
+      root.impactBusy = false
+      impactTimeoutTimer.stop()
+      root.impactDialogUrgent = true
+      root.impactDialogMsg = res.message || root.t("impactTimeout")
+      return
+    }
     var cmd = res.cmd || (meta ? meta.cmd : "")
     if (cmd === "connect" || cmd === "disconnect" || cmd === "undo") {
       if (!meta) return
@@ -502,6 +523,17 @@ PanelKeyCatcher {
       root.knownAgents = Model.collect(root.historyData, "agent", root.knownAgents)
       return
     }
+    if (cmd === "work_get_edit") {
+      if (!meta || !res.ok || !res.work) return
+      if (root.editingWorkId !== res.work.id) return
+      root.editingWorkUpdatedAt = res.work.updated_at || root.editingWorkUpdatedAt
+      root.editingWorkRevision = (res.work.revision !== undefined && res.work.revision !== null) ? Number(res.work.revision) : root.editingWorkRevision
+      root.editingWorkOrigTitle = res.work.title || ""
+      root.editingWorkOrigSummary = res.work.summary || ""
+      root.editingWorkTitle = root.editingWorkOrigTitle
+      root.editingWorkSummary = root.editingWorkOrigSummary
+      return
+    }
     if (cmd === "work_edit" || cmd === "work_delete") {
       if (!meta) return
       root.workActionUrgent = !res.ok
@@ -534,6 +566,7 @@ PanelKeyCatcher {
     if (cmd === "impact_preview") {
       if (!meta) return
       root.impactBusy = false
+      impactTimeoutTimer.stop()
       root.impactDialogUrgent = !res.ok
       root.impactDialogMsg = res.message || ""
       root.impactPreviewDiffs = (res.ok && Array.isArray(res.diffs)) ? res.diffs : []
@@ -542,6 +575,7 @@ PanelKeyCatcher {
     if (cmd === "impact_apply" || cmd === "impact_rollback" || cmd === "impact_reset") {
       if (!meta) return
       root.impactBusy = false
+      impactTimeoutTimer.stop()
       root.impactDialogUrgent = !res.ok
       root.impactDialogMsg = res.message || ""
       if (res.ok && res.impact) {
@@ -994,22 +1028,33 @@ PanelKeyCatcher {
     root.editingWorkId = w.id || ""
     root.editingWorkUpdatedAt = w.updated_at || ""
     root.editingWorkRevision = (w.revision !== undefined && w.revision !== null) ? Number(w.revision) : -1
+    root.editingWorkOrigTitle = w.title || ""
+    root.editingWorkOrigSummary = w.summary || ""
     root.editingWorkTitle = w.title || ""
     root.editingWorkSummary = w.summary || ""
     root.workActionMessage = ""
+    if (root.editingWorkId !== "") {
+      root.send({ cmd: "work_get_edit", work_id: root.editingWorkId }, { cmd: "work_get_edit", workId: root.editingWorkId })
+    }
   }
   function submitEditWork() {
     if (!root.editingWorkId) return
     var t = root.editingWorkTitle.trim()
     var s = root.editingWorkSummary.trim()
     if (!t || !s) { root.workActionUrgent = true; root.workActionMessage = root.t("editRequired"); return }
+    var changedTitle = t !== root.editingWorkOrigTitle.trim()
+    var changedSummary = s !== root.editingWorkOrigSummary.trim()
+    if (!changedTitle && !changedSummary) {
+      root.editingWorkId = ""
+      return
+    }
     var payload = {
       cmd: "work_edit",
       work_id: root.editingWorkId,
-      title: t,
-      summary: s,
       expected_updated_at: root.editingWorkUpdatedAt || null
     }
+    if (changedTitle) payload.title = t
+    if (changedSummary) payload.summary = s
     if (root.editingWorkRevision >= 0) payload.expected_revision = root.editingWorkRevision
     root.send(payload, { cmd: "work_edit" })
   }
@@ -6174,6 +6219,11 @@ PanelKeyCatcher {
                   : ""
               }
               Caption {
+                visible: !!(impactCard.est && impactCard.est.cacheOverlapUncertain)
+                width: parent.width
+                text: root.t("impactCacheCaveat")
+              }
+              Caption {
                 visible: root.impactProblem !== ""
                 width: parent.width
                 text: root.impactProblem
@@ -6286,8 +6336,8 @@ PanelKeyCatcher {
                 width: parent.width
                 text: root.impactPasteJson
                 placeholder: root.t("impactPastePh")
-                maximumLength: 65536
-                pasteHandler: function(field) { root.pasteBoundedInto(field, 65536) }
+                maximumLength: 24576
+                pasteHandler: function(field) { root.pasteBoundedInto(field, 24576) }
                 onEdited: function(v) { root.impactPasteJson = v }
               }
               Row {
@@ -6301,8 +6351,10 @@ PanelKeyCatcher {
                   fontFamily: root.font
                   enabled: !root.impactBusy && root.impactPasteJson.trim() !== ""
                   onClicked: {
-                    root.impactBusy = true
-                    root.send({ cmd: "impact_preview", json: root.impactPasteJson }, { cmd: "impact_preview" })
+                    if (root.send({ cmd: "impact_preview", json: root.impactPasteJson }, { cmd: "impact_preview" }) !== "") {
+                      root.impactBusy = true
+                      impactTimeoutTimer.restart()
+                    }
                   }
                 }
                 Button {
@@ -6314,8 +6366,10 @@ PanelKeyCatcher {
                   fontFamily: root.font
                   enabled: !root.impactBusy && root.impactPasteJson.trim() !== ""
                   onClicked: {
-                    root.impactBusy = true
-                    root.send({ cmd: "impact_apply", json: root.impactPasteJson }, { cmd: "impact_apply" })
+                    if (root.send({ cmd: "impact_apply", json: root.impactPasteJson }, { cmd: "impact_apply" }) !== "") {
+                      root.impactBusy = true
+                      impactTimeoutTimer.restart()
+                    }
                   }
                 }
               }

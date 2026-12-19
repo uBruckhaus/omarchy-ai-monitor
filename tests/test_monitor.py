@@ -2174,6 +2174,62 @@ class TestPhaseAParityCommands(unittest.TestCase):
         finally:
             mon.close()
 
+    def test_huge_int_and_deep_json_in_saved_impact_files_allow_startup(self):
+        active_path = os.path.join(self.cfg_dir, monitor.impact_module.FACTORS_FILE)
+        prev_path = os.path.join(self.cfg_dir, monitor.impact_module.PREV_FILE)
+        tbl = monitor.impact_module.default_factor_table()
+        tbl["energy_wh_per_1k_tokens"]["low"] = 10 ** 400
+        with open(active_path, "w", encoding="utf-8") as fh:
+            json.dump(tbl, fh)
+        os.chmod(active_path, 0o600)
+        with open(prev_path, "w", encoding="utf-8") as fh:
+            fh.write("[" * 2000 + "]" * 2000)
+        os.chmod(prev_path, 0o600)
+
+        mon = self._mon()
+        try:
+            snap = mon.build_snapshot()
+            self.assertEqual(snap["impact_factors"]["version"], "2026.12-default")
+            self.assertFalse(snap["impact_factors_can_rollback"])
+            self.assertTrue(snap["impact_factors_problem"])
+        finally:
+            mon.close()
+
+    def test_work_get_edit_preserves_markup_and_partial_edit_keeps_summary(self):
+        mon = self._mon()
+        try:
+            st = mon._ensure_store()
+            w = st.log("Title & 1", "Compared A & B < C.", duration_minutes=5)
+            fetched, _e, _q = mon.handle_command({"cmd": "work_get_edit", "id": "ge1", "work_id": w["id"]})
+            self.assertTrue(fetched["ok"], fetched)
+            self.assertEqual(fetched["work"]["title"], "Title & 1")
+            self.assertEqual(fetched["work"]["summary"], "Compared A & B < C.")
+
+            edited, emit, _q = mon.handle_command({
+                "cmd": "work_edit", "id": "ed1", "work_id": w["id"],
+                "title": "Renamed title", "expected_revision": fetched["work"]["revision"],
+            })
+            self.assertTrue(edited["ok"], edited)
+            self.assertTrue(emit)
+            self.assertEqual(st.get(w["id"])["summary"], "Compared A & B < C.")
+        finally:
+            mon.close()
+
+    def test_24k_factor_table_preview_fits_under_wire_limit(self):
+        mon = self._mon()
+        try:
+            tbl = monitor.impact_module.default_factor_table()
+            tbl["workload_basis"] = "Valid basis " + ("x" * 350)
+            raw_json = json.dumps(tbl, indent=2)
+            pad = " " * max(0, 24000 - len(raw_json))
+            payload = json.dumps({"cmd": "impact_preview", "id": "p24k", "json": raw_json + pad}).encode("utf-8")
+            self.assertLessEqual(len(payload), monitor.MAX_LINE_BYTES)
+            res, emit, _q = mon.handle_line(payload)
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(emit)
+        finally:
+            mon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

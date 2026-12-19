@@ -640,7 +640,8 @@ function estimateImpact(totals, factors) {
       high: direct.high + indirect.high
     },
     factorVersion: String(factors.version || ""),
-    factorUpdatedAt: String(factors.updated_at || "")
+    factorUpdatedAt: String(factors.updated_at || ""),
+    cacheOverlapUncertain: crTok > 0
   }
 }
 

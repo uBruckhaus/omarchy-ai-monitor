@@ -1768,6 +1768,14 @@ def _migrate_to_5(conn: sqlite3.Connection) -> None:
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS session_links_work ON session_links(work_id)")
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS works_bump_revision
+           AFTER UPDATE OF title, summary, topic, status, outcome, updated_at ON works
+           WHEN NEW.revision = OLD.revision
+           BEGIN
+               UPDATE works SET revision = COALESCE(OLD.revision, 0) + 1 WHERE id = NEW.id;
+           END"""
+    )
 
 
 # Additive-only migrations: version -> function bringing the schema to it.
@@ -1855,6 +1863,7 @@ class Store:
         self._clock = clock or time.time
         self._proc_root = proc_root
         self._lock = threading.RLock()
+        self.last_delete_wal_truncated: bool = True
 
     # -- plumbing ----------------------------------------------------------
 
@@ -2113,7 +2122,7 @@ class Store:
                 sets["tags_json"] = _dump_list(_merge(
                     _load_list(row["tags_json"]), new_tags, MAX_TAGS,
                     keep="oldest", casefold=True))
-            collect = token_collection_for(row["agent"] or row["client"])
+            collect = token_collection_for(row["client"]) and token_collection_for(row["agent"])
             if collect and in_tok is not None:
                 sets["input_tokens"] = in_tok
             if collect and out_tok is not None:
@@ -2187,7 +2196,7 @@ class Store:
             }
             if new_highlights:
                 sets["highlights_json"] = _dump_list(new_highlights[:MAX_HIGHLIGHTS])
-            collect = token_collection_for(row["agent"] or row["client"])
+            collect = token_collection_for(row["client"]) and token_collection_for(row["agent"])
             if collect and in_tok is not None:
                 sets["input_tokens"] = in_tok
             if collect and out_tok is not None:
@@ -2270,7 +2279,7 @@ class Store:
             effective_duration = duration
         clean_agent = agent_label(sanitize_text(agent, CAPS["agent"])) or None
         clean_client = sanitize_text(client, CAPS["client"]) or None
-        collect = token_collection_for(clean_agent or clean_client)
+        collect = token_collection_for(clean_client) and token_collection_for(clean_agent)
         values = {
             "title": clean_title,
             "topic": clean_topic,
@@ -2335,21 +2344,39 @@ class Store:
         have = {row[1] for row in conn.execute("PRAGMA table_info(works)")}
         if "revision" not in have:
             conn.execute("ALTER TABLE works ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        trig = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='works_bump_revision'"
+        ).fetchone()
+        if trig is None:
+            conn.execute(
+                """CREATE TRIGGER IF NOT EXISTS works_bump_revision
+                   AFTER UPDATE OF title, summary, topic, status, outcome, updated_at ON works
+                   WHEN NEW.revision = OLD.revision
+                   BEGIN
+                       UPDATE works SET revision = COALESCE(OLD.revision, 0) + 1 WHERE id = NEW.id;
+                   END"""
+            )
 
     @_guard
-    def edit_finished_work(self, work_id, *, title, summary,
+    def edit_finished_work(self, work_id, *, title=None, summary=None,
                            expected_updated_at: str | None = None,
                            expected_revision: int | None = None) -> dict:
-        """GUI-only edit of a finished work's title and summary (never exposed over MCP)."""
+        """GUI-only edit of a finished work's title and/or summary (never exposed over MCP)."""
         if not isinstance(work_id, str) or not _WORK_ID_RE.match(work_id):
             raise StoreError("Unknown work id.")
-        clean_title = sanitize_text(title, CAPS["title"])
-        if not clean_title:
-            raise StoreError("A title is required: say in plain words what the work was about.")
-        clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
-        if not clean_summary:
-            raise StoreError("A summary is required: one to three plain sentences about "
-                             "what was done.")
+        if title is None and summary is None:
+            raise StoreError("Nothing to update: provide title or summary.")
+        clean_title = None
+        if title is not None:
+            clean_title = sanitize_text(title, CAPS["title"])
+            if not clean_title:
+                raise StoreError("A title is required: say in plain words what the work was about.")
+        clean_summary = None
+        if summary is not None:
+            clean_summary = sanitize_text(summary, CAPS["summary"], multiline=True)
+            if not clean_summary:
+                raise StoreError("A summary is required: one to three plain sentences about "
+                                 "what was done.")
         with self._tx() as conn:
             self._ensure_revision_column(conn)
             row = self._row(conn, work_id)
@@ -2364,10 +2391,12 @@ class Store:
                 raise StoreError("This entry changed in the meantime; please reopen it.")
             now = self._now()
             ts = _iso(now)
+            next_title = clean_title if clean_title is not None else row["title"]
+            next_summary = clean_summary if clean_summary is not None else row["summary"]
             conn.execute(
                 "UPDATE works SET title = ?, summary = ?, updated_at = ?, "
                 "revision = COALESCE(revision, 0) + 1 WHERE id = ?",
-                (clean_title, clean_summary, ts, work_id),
+                (next_title, next_summary, ts, work_id),
             )
             updated = self._row(conn, work_id)
         self._fix_wal_modes()
@@ -2402,10 +2431,20 @@ class Store:
             finally:
                 self._conn.execute("PRAGMA secure_delete = OFF")
             if deleted > 0:
-                try:
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-                except sqlite3.OperationalError:
-                    pass
+                wal_truncated = False
+                for attempt in range(4):
+                    try:
+                        res = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        if res is not None and int(res[0]) == 0:
+                            wal_truncated = True
+                            break
+                    except sqlite3.OperationalError:
+                        pass
+                    if attempt < 3:
+                        time.sleep(0.02)
+                self.last_delete_wal_truncated = wal_truncated
+            else:
+                self.last_delete_wal_truncated = True
         return deleted > 0
 
     def _window(self, days, topic, agent, now: int, *, allow_all: bool = False, day=None):
@@ -3622,5 +3661,13 @@ def open_store(data_dir: str | None = None, *, clock=None, proc_root: str = "/pr
     finally:
         os.umask(old)
     store = Store(conn, directory, db_path, clock=clock, proc_root=proc_root)
+    with store._lock:
+        have = {row[1] for row in conn.execute("PRAGMA table_info(works)")}
+        trig = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='works_bump_revision'"
+        ).fetchone()
+        if "revision" not in have or trig is None:
+            with store._tx() as tx_conn:
+                store._ensure_revision_column(tx_conn)
     store._fix_wal_modes()
     return store
