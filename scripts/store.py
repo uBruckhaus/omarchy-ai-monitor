@@ -2256,7 +2256,8 @@ class Store:
             input_tokens=None, output_tokens=None, cache_read_tokens=None,
             cache_write_tokens=None, reasoning_tokens=None, cost_usd=None,
             repo_name=None, repo_branch=None, git_base_sha=None,
-            git_head_sha=None, github_url=None) -> dict:
+            git_head_sha=None, github_url=None,
+            owner_pid=None, owner_starttime=None) -> dict:
         clean_title = sanitize_text(title, CAPS["title"])
         if not clean_title:
             raise StoreError("A title is required: say in plain words what the work was about.")
@@ -2292,6 +2293,8 @@ class Store:
             effective_duration = duration
         clean_agent = agent_label(sanitize_text(agent, CAPS["agent"])) or None
         clean_client = sanitize_text(client, CAPS["client"]) or None
+        pid = _owner_pid(owner_pid)
+        st = _owner_starttime(owner_starttime) if pid is not None else None
         collect = token_collection_for(clean_client) and token_collection_for(clean_agent)
         values = {
             "title": clean_title,
@@ -2319,8 +2322,8 @@ class Store:
             "cache_write_tokens": _tokens("cache_write_tokens", cache_write_tokens) if collect else None,
             "reasoning_tokens": _tokens("reasoning_tokens", reasoning_tokens) if collect else None,
             "cost_usd": _cost(cost_usd) if collect else None,
-            "owner_pid": None,
-            "owner_starttime": None,
+            "owner_pid": pid,
+            "owner_starttime": st,
             "repo_name": sanitize_text(repo_name, CAPS["repo_name"]) or None,
             "repo_branch": sanitize_text(repo_branch, CAPS["repo_branch"]) or None,
             "git_base_sha": clean_git_sha(git_base_sha),
@@ -2623,8 +2626,12 @@ class Store:
             (MANUAL_ENTRY_CLIENT,),
         )
         latest_title: dict[str, str] = {}
+        last_receiving: dict[str, str] = {}
+        alive_cache: dict[tuple, bool] = {}
         recent_rows = self._read(
-            "SELECT COALESCE(agent, client, '') AS sample_name, title FROM works "
+            "SELECT COALESCE(agent, client, '') AS sample_name, title, "
+            "COALESCE(updated_at, ended_at, started_at) AS ref_at, "
+            "owner_pid, owner_starttime FROM works "
             "WHERE COALESCE(client, '') != ? AND TRIM(COALESCE(agent, client, '')) != '' "
             "ORDER BY COALESCE(updated_at, ended_at, started_at) DESC, id DESC LIMIT 60",
             (MANUAL_ENTRY_CLIENT,),
@@ -2632,8 +2639,14 @@ class Store:
         for row in recent_rows:
             sample = str(row["sample_name"] or "")
             k = agent_key(sample) or _normalize_agent_slug(sample)
-            if k and k not in latest_title:
+            if not k:
+                continue
+            if k not in latest_title:
                 latest_title[k] = str(row["title"] or "")
+            if k not in last_receiving and self._row_owner_alive(row, alive_cache):
+                ref_at = str(row["ref_at"] or "")
+                if ref_at:
+                    last_receiving[k] = ref_at
         merged: dict[str, dict] = {}
         for row in agg_rows:
             sample = str(row["sample_name"] or "")
@@ -2641,12 +2654,14 @@ class Store:
             if not k:
                 continue
             last_at = str(row["last_at"] or "")
+            last_recv = last_receiving.get(k)
             works_n = int(row["works"] or 0)
             has_open = bool(row["has_open"])
             prev = merged.get(k)
             if prev is None:
                 merged[k] = {
                     "last_at": last_at,
+                    "last_receiving_at": last_recv,
                     "last_title": latest_title.get(k, ""),
                     "works": works_n,
                     "has_open": has_open,
@@ -2654,6 +2669,8 @@ class Store:
             else:
                 if last_at >= prev["last_at"]:
                     prev["last_at"] = last_at
+                if last_recv and (not prev["last_receiving_at"] or last_recv >= prev["last_receiving_at"]):
+                    prev["last_receiving_at"] = last_recv
                 prev["last_title"] = latest_title.get(k, prev["last_title"])
                 prev["works"] += works_n
                 prev["has_open"] = prev["has_open"] or has_open
@@ -3450,6 +3467,15 @@ class Store:
             return False
         return starttime is None or proc_start == starttime
 
+    def _row_owner_alive(self, row, alive_cache: dict) -> bool:
+        pid = row["owner_pid"]
+        if pid is None:
+            return True
+        owner = (pid, row["owner_starttime"])
+        if owner not in alive_cache:
+            alive_cache[owner] = self._owner_alive(*owner)
+        return alive_cache[owner]
+
     @_guard
     def auto_close_orphans(self) -> int:
         """Close open works whose owner process is gone. Reads /proc only; never signals."""
@@ -3459,10 +3485,7 @@ class Store:
         alive = {}
         dead = []
         for row in rows:
-            owner = (row["owner_pid"], row["owner_starttime"])
-            if owner not in alive:
-                alive[owner] = self._owner_alive(*owner)
-            if not alive[owner]:
+            if not self._row_owner_alive(row, alive):
                 dead.append(row["id"])
         closed = 0
         if not dead:

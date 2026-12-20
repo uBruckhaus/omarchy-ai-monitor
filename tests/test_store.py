@@ -2294,6 +2294,24 @@ class SchemaV5AndParityTest(StoreTestCase):
         self.assertEqual(act["claude"]["last_title"], "Midnight span")
         self.assertEqual(act["claude"]["works"], 1)
 
+    def test_agent_activity_summary_ignores_dead_owner_pid_for_receiving(self):
+        import pathlib
+        fake_proc = pathlib.Path(self.tmp.name) / "fake_proc_recv"
+        (fake_proc / "3001").mkdir(parents=True)
+        (fake_proc / "3001" / "stat").write_text(
+            "3001 (claude) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 555 0 0\n",
+            encoding="utf-8",
+        )
+        self.proc = str(fake_proc)
+        s = self.open()
+        s.log("Closed agy", "Done.", agent="Antigravity", owner_pid=3002, owner_starttime=666)
+        s.log("Open claude", "Done.", agent="Claude Code", owner_pid=3001, owner_starttime=555)
+        act = s.agent_activity_summary()
+        self.assertEqual(act["agy"]["works"], 1)
+        self.assertTrue(act["agy"]["last_at"])
+        self.assertIsNone(act["agy"]["last_receiving_at"])
+        self.assertIsNotNone(act["claude"]["last_receiving_at"])
+
     def test_stats_data_includes_coverage_topic_tokens_and_daily_usage(self):
         s = self.open()
         s.log("With usage", "A", topic="Docs", agent="Claude Code", duration_minutes=10,

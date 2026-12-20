@@ -109,18 +109,19 @@ class FakeStore:
     def log(self, title, summary, *, topic=None, highlights=None, outcome="done", agent=None,
             model=None, client=None, started_at=None, duration_minutes=5, tags=None,
             input_tokens=None, output_tokens=None, cache_read_tokens=None,
-            cache_write_tokens=None, reasoning_tokens=None, cost_usd=None):
+            cache_write_tokens=None, reasoning_tokens=None, cost_usd=None,
+            owner_pid=None, owner_starttime=None):
         self._record("log", title, summary, topic=topic, highlights=highlights, outcome=outcome,
                      agent=agent, model=model, client=client, started_at=started_at,
                      duration_minutes=duration_minutes, tags=tags, input_tokens=input_tokens,
                      output_tokens=output_tokens, cache_read_tokens=cache_read_tokens,
                      cache_write_tokens=cache_write_tokens, reasoning_tokens=reasoning_tokens,
-                     cost_usd=cost_usd)
+                     cost_usd=cost_usd, owner_pid=owner_pid, owner_starttime=owner_starttime)
         self.counter += 1
         work = {"id": "w-test-%d" % self.counter, "title": title, "summary": summary,
                 "topic": topic or "General", "status": "done", "outcome": outcome,
                 "agent": agent, "client": client, "active_seconds": duration_minutes * 60,
-                "started_at": started_at or "2026-12-05T09:00:00Z", "owner_pid": None}
+                "started_at": started_at or "2026-12-05T09:00:00Z", "owner_pid": owner_pid}
         self.works[work["id"]] = work
         return dict(work)
 

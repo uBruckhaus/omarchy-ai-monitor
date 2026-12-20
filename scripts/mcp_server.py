@@ -929,6 +929,8 @@ class MCPServer:
             cache_write_tokens=a.get("cache_write_tokens"),
             reasoning_tokens=a.get("reasoning_tokens"),
             cost_usd=a.get("cost_usd"),
+            owner_pid=self.owner_pid,
+            owner_starttime=self.owner_starttime,
             **self._git_kwargs(a))
         text = "Logged work %s: %s." % (work.get("id"), work.get("title"))
         return _tool_ok(text, _own_work(work))

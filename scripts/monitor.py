@@ -1090,16 +1090,22 @@ def _sanitize_agent_activity(raw: dict, now_ts: int) -> tuple[dict, int]:
         if not ck:
             continue
         last_at = _clean_opt(info.get("last_at"), STR_CAPS["timestamp"])
+        last_receiving_at = (
+            _clean_opt(info.get("last_receiving_at"), STR_CAPS["timestamp"])
+            if "last_receiving_at" in info
+            else last_at
+        )
         has_open = bool(info.get("has_open"))
         is_receiving = has_open
-        if not is_receiving and last_at:
-            last_ts = reports._parse_iso_ts(last_at)
+        if not is_receiving and last_receiving_at:
+            last_ts = reports._parse_iso_ts(last_receiving_at)
             if last_ts is not None and (now_ts - last_ts) <= window:
                 is_receiving = True
         if is_receiving:
             receiving_count += 1
         out[ck] = {
             "last_at": last_at,
+            "last_receiving_at": last_receiving_at,
             "last_title": clean_text(info.get("last_title"), STR_CAPS["title"]),
             "works": _clean_int(info.get("works"), 0),
             "has_open": has_open,
@@ -1783,8 +1789,8 @@ class Monitor:
                 next_expiry = None
                 window = store_module.RECEIVING_WINDOW_SECONDS
                 for info in agent_activity.values():
-                    if info.get("receiving") and not info.get("has_open") and info.get("last_at"):
-                        last_ts = reports._parse_iso_ts(info["last_at"])
+                    if info.get("receiving") and not info.get("has_open") and info.get("last_receiving_at"):
+                        last_ts = reports._parse_iso_ts(info["last_receiving_at"])
                         if last_ts is not None:
                             exp = last_ts + window + 1
                             if exp > now_ts and (next_expiry is None or exp < next_expiry):
