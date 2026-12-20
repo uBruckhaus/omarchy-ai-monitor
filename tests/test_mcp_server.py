@@ -440,6 +440,8 @@ class ToolTests(ServerTestCase):
         self.assertEqual(kwargs["agent"], "claude-code")
         self.assertEqual(kwargs["client"], "claude-code/2.1.0")
         self.assertEqual(kwargs["duration_minutes"], 15)
+        self.assertEqual(kwargs["owner_pid"], 4242)
+        self.assertEqual(kwargs["owner_starttime"], 777)
 
     def test_work_log_default_duration(self):
         self.call("work_log", {"title": "t", "summary": "s"})

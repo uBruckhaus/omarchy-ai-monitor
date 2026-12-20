@@ -2628,10 +2628,10 @@ class Store:
         latest_title: dict[str, str] = {}
         last_receiving: dict[str, str] = {}
         alive_cache: dict[tuple, bool] = {}
+        cutoff = _iso(self._now() - RECEIVING_WINDOW_SECONDS - 60)
         recent_rows = self._read(
-            "SELECT COALESCE(agent, client, '') AS sample_name, title, "
-            "COALESCE(updated_at, ended_at, started_at) AS ref_at, "
-            "owner_pid, owner_starttime FROM works "
+            "SELECT COALESCE(agent, client, '') AS sample_name, title "
+            "FROM works "
             "WHERE COALESCE(client, '') != ? AND TRIM(COALESCE(agent, client, '')) != '' "
             "ORDER BY COALESCE(updated_at, ended_at, started_at) DESC, id DESC LIMIT 60",
             (MANUAL_ENTRY_CLIENT,),
@@ -2639,11 +2639,21 @@ class Store:
         for row in recent_rows:
             sample = str(row["sample_name"] or "")
             k = agent_key(sample) or _normalize_agent_slug(sample)
-            if not k:
-                continue
-            if k not in latest_title:
+            if k and k not in latest_title:
                 latest_title[k] = str(row["title"] or "")
-            if k not in last_receiving and self._row_owner_alive(row, alive_cache):
+        receiving_rows = self._read(
+            "SELECT COALESCE(agent, client, '') AS sample_name, "
+            "COALESCE(updated_at, ended_at, started_at) AS ref_at, "
+            "owner_pid, owner_starttime FROM works "
+            "WHERE COALESCE(client, '') != ? AND TRIM(COALESCE(agent, client, '')) != '' "
+            "AND COALESCE(updated_at, ended_at, started_at) >= ? "
+            "ORDER BY COALESCE(updated_at, ended_at, started_at) DESC, id DESC LIMIT 200",
+            (MANUAL_ENTRY_CLIENT, cutoff),
+        )
+        for row in receiving_rows:
+            sample = str(row["sample_name"] or "")
+            k = agent_key(sample) or _normalize_agent_slug(sample)
+            if k and k not in last_receiving and self._row_owner_alive(row, alive_cache):
                 ref_at = str(row["ref_at"] or "")
                 if ref_at:
                     last_receiving[k] = ref_at
