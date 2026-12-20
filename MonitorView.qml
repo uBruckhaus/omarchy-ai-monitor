@@ -214,6 +214,7 @@ PanelKeyCatcher {
   property bool quickLogUrgent: false
   property bool quickLogBusy: false
   property string handoffCopiedId: ""
+  property string handoffCopyFailedId: ""
   // Finished work Edit / Delete inline state
   property string editingWorkId: ""
   property string editingWorkReq: ""
@@ -1022,9 +1023,10 @@ PanelKeyCatcher {
   property string exportMessage: ""
   property bool exportUrgent: false
   property bool historyCopied: false
+  property bool historyCopyFailed: false
   property bool sortNowOpen: false
   property string cardGroupPickerId: ""
-  Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.copiedKey = ""; root.handoffCopiedId = ""; root.impactPromptCopied = "" } }
+  Timer { id: copiedTimer; interval: 1600; onTriggered: { root.historyCopied = false; root.historyCopyFailed = false; root.copiedKey = ""; root.handoffCopiedId = ""; root.handoffCopyFailedId = ""; root.impactPromptCopied = "" } }
   Timer { id: searchDebounce; interval: 260; onTriggered: root.requestHistory() }
 
   function requestHistory(append) {
@@ -1161,10 +1163,10 @@ PanelKeyCatcher {
   }
   function copyForAi(work) {
     var txt = Model.formatHandoffText(work, root.isDeveloper)
-    if (txt && root.copyText(txt)) {
-      root.handoffCopiedId = work.id || "copied"
-      copiedTimer.restart()
-    }
+    if (!txt) return
+    root.handoffCopiedId = ""
+    root.handoffCopyFailedId = ""
+    root.copyText(txt, true, { kind: "handoff", id: work.id || "copied" })
   }
   function parseLocalEndedAt(raw) {
     var txt = String(raw || "").trim()
@@ -1250,7 +1252,9 @@ PanelKeyCatcher {
     return lines.join("\n") + "\n"
   }
   function copyHistory() {
-    if (root.copyText(root.historyAsText())) { root.historyCopied = true; copiedTimer.restart() }
+    root.historyCopied = false
+    root.historyCopyFailed = false
+    root.copyText(root.historyAsText(), true, { kind: "history" })
   }
   function saveHistory(fmt) {
     var chosen = fmt === "csv" ? "csv" : "markdown"
@@ -1610,44 +1614,91 @@ PanelKeyCatcher {
   // All clipboard writes go to `wl-copy` through stdin, never as an argument: wl-copy
   // stays alive as the clipboard owner and its command line is readable by other local
   // accounts in /proc/<pid>/cmdline. Closing stdin (stdinEnabled = false) ends the text.
+  // Private journal copies (handoff recaps, history digests) pass `--sensitive` so
+  // compatible clipboard history managers skip recording them; requires wl-clipboard
+  // with `--sensitive` support.
   property string copiedKey: ""
   property string clipboardQueue: ""
   property bool clipboardQueued: false
+  property bool clipboardQueuedSensitive: false
+  property var clipboardQueuedTag: null
   Process {
     id: clipboardWriter
     command: ["wl-copy"]
     stdinEnabled: true
     property string text: ""
+    property var activeTag: null
     onStarted: {
       clipboardWriter.write(clipboardWriter.text)
       clipboardWriter.text = ""
       clipboardWriter.stdinEnabled = false
     }
-    onExited: {
+    onExited: function(exitCode, exitStatus) {
       clipboardWriter.stdinEnabled = true
+      var tag = clipboardWriter.activeTag
+      clipboardWriter.activeTag = null
+      var ok = exitCode === 0
+      if (tag) {
+        if (ok) {
+          if (tag.kind === "handoff") {
+            root.handoffCopyFailedId = ""
+            root.handoffCopiedId = tag.id
+            copiedTimer.restart()
+          } else if (tag.kind === "history") {
+            root.historyCopyFailed = false
+            root.historyCopied = true
+            copiedTimer.restart()
+          } else if (tag.kind === "snippet") {
+            root.copiedKey = tag.key
+            copiedTimer.restart()
+          } else if (tag.kind === "impact") {
+            root.impactPromptCopied = "1"
+            copiedTimer.restart()
+          }
+        } else {
+          if (tag.kind === "handoff") {
+            root.handoffCopiedId = ""
+            root.handoffCopyFailedId = tag.id
+            copiedTimer.restart()
+          } else if (tag.kind === "history") {
+            root.historyCopied = false
+            root.historyCopyFailed = true
+            copiedTimer.restart()
+          }
+        }
+      }
       if (root.clipboardQueued) {
         root.clipboardQueued = false
         var next = root.clipboardQueue
+        var nextSensitive = root.clipboardQueuedSensitive
+        var nextTag = root.clipboardQueuedTag
         root.clipboardQueue = ""
-        root.copyText(next)
+        root.clipboardQueuedSensitive = false
+        root.clipboardQueuedTag = null
+        root.copyText(next, nextSensitive, nextTag)
       }
     }
   }
-  function copyText(text) {
+  function copyText(text, sensitive, tag) {
     var value = String(text || "").slice(0, 262144)
     if (value === "") return false
+    var isSensitive = sensitive === true
     if (clipboardWriter.running) {
       root.clipboardQueue = value
       root.clipboardQueued = true
+      root.clipboardQueuedSensitive = isSensitive
+      root.clipboardQueuedTag = tag || null
       return true
     }
+    clipboardWriter.command = isSensitive ? ["wl-copy", "--sensitive"] : ["wl-copy"]
+    clipboardWriter.activeTag = tag || null
     clipboardWriter.text = value
     clipboardWriter.stdinEnabled = true
     clipboardWriter.running = true
     return true
   }
   function copySnippet(key, text) {
-    if (root.copyText(text)) { root.copiedKey = key; copiedTimer.restart() }
+    root.copyText(text, false, { kind: "snippet", key: key })
   }
 
   // ------------------------------------------------------------------ small parts
@@ -2185,13 +2236,15 @@ PanelKeyCatcher {
         Row {
           spacing: Style.space(6)
           Button {
-            text: root.handoffCopiedId === card.work.id ? root.t("copiedForAi") : root.t("copyForAi")
+            text: root.handoffCopyFailedId === card.work.id
+              ? root.t("copyFailed")
+              : (root.handoffCopiedId === card.work.id ? root.t("copiedForAi") : root.t("copyForAi"))
             iconText: root.glyph(root.handoffCopiedId === card.work.id ? 0xF012C : 0xF018F)
             bordered: true
             radius: root.corners.control
             fontSize: Style.font.caption * 0.92
             iconSize: Style.font.caption * 0.92
-            foreground: root.fg
+            foreground: root.handoffCopyFailedId === card.work.id ? Commons.Color.urgent : root.fg
             fontFamily: root.font
             tooltipText: root.t("copyForAiTip")
             onClicked: root.copyForAi(card.work)
@@ -2216,6 +2269,15 @@ PanelKeyCatcher {
             fontFamily: root.font
             onClicked: root.confirmDeleteWork(card.work)
           }
+        }
+        Text {
+          width: parent.width
+          text: root.t("copyForAiClipboardNote")
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.caption * 0.86
         }
         // Inline edit form for finished work
         Rectangle {
@@ -2790,11 +2852,11 @@ PanelKeyCatcher {
   component HistoryActions: Row {
     spacing: Style.space(8)
     Button {
-      text: root.historyCopied ? root.t("copied") : root.t("copyText")
+      text: root.historyCopyFailed ? root.t("copyFailed") : (root.historyCopied ? root.t("copied") : root.t("copyText"))
       iconText: root.glyph(root.historyCopied ? 0xF012C : 0xF018F)
       bordered: true
       radius: root.corners.control
-      foreground: root.fg
+      foreground: root.historyCopyFailed ? Commons.Color.urgent : root.fg
       fontFamily: root.font
       enabled: root.historyData.length > 0 && !root.historyStale && !root.historyLoading
       tooltipText: root.t("copyTextTip")
@@ -6395,10 +6457,7 @@ PanelKeyCatcher {
                   fontFamily: root.font
                   enabled: !!(root.impactStatusData && root.impactStatusData.research_prompt)
                   onClicked: {
-                    if (root.copyText(root.impactStatusData.research_prompt)) {
-                      root.impactPromptCopied = "1"
-                      copiedTimer.restart()
-                    }
+                    root.copyText(root.impactStatusData.research_prompt, false, { kind: "impact" })
                   }
                 }
                 Button {

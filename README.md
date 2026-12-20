@@ -14,7 +14,7 @@ An Omarchy bar widget and pop-out window that keeps a clean, searchable diary of
 - **Live data-reception indicators:** A green indicator in the bar icon and on the Map shows when an assistant is actively sending data, expiring automatically once the cooldown window ends.
 - **Edit & delete finished entries:** Fix a title or summary inline (preserving `<`, `>`, `&` on untouched fields) or delete a finished entry from Today or History (database-trigger revision-checked; retries WAL truncation and reports honestly if concurrent readers keep WAL cleanup pending; never exposed to connected assistants over MCP).
 - **Connect by dragging (or 1 click):** Click **Connect detected assistants** on the Welcome card, or drag an agent onto **AI Journal** in the middle of the Map. AI Journal updates the config safely, saves a backup, and **Undo** puts it back.
-- **Copy for another AI:** Never re-explain your work when switching assistants. One click on any task card copies a clean handoff recap ready to paste into any chat.
+- **Copy for another AI:** Never re-explain your work when switching assistants. One click on any task card copies a clean handoff recap ready to paste into any chat (passes `--sensitive` so compatible clipboard managers skip history; the text remains available to paste until the clipboard is replaced or cleared).
 - **Private topics stay private:** Switch any topic off in Settings → Topics and AI Journal stores nothing about it from then on. Everything stays 100% local on your machine.
 - **Where you want it:** A quick look from the bar, or the same pages as a normal window you can move, tile, or maximize.
 - **Built-in help in 8 languages** (English, German, French, Spanish, Italian, Portuguese, Dutch, Polish).
@@ -259,7 +259,11 @@ To remove it:
 
 AI Monitor makes **no network connections** and asks for no network
 permission. It runs `python3` helpers from its own folder and `wl-copy` for
-the clipboard (text is passed on stdin, never on a command line).
+the clipboard (text is passed on stdin, never on a command line; handoff
+recaps and history text copies pass `--sensitive` — requiring `wl-clipboard`
+with `--sensitive` support — so compatible clipboard managers skip recording
+them, while the text remains available to paste until the clipboard is replaced
+or cleared).
 
 **Files it reads, and when**
 

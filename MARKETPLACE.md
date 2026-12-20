@@ -50,7 +50,7 @@ https://github.com/uBruckhaus/omarchy-ai-monitor
 ubruckhaus.ai-monitor
 
 ### Version
-0.3.32
+0.3.33
 
 ### Category
 Tools
@@ -60,7 +60,7 @@ A private, plain-language journal of what your AI assistants do — with live re
 
 ### Maintainer Notes (Capabilities & Privacy)
 - **No network access:** AI Journal makes zero network connections. External URLs (`https://github.com`, `https://gitlab.com`, `https://codeberg.org` only, validated by regex without `..`) are opened in the user's browser only on explicit click.
-- **Local helper processes:** Runs `python3` (stdlib only) helpers from its own plugin folder (`scripts/monitor.py`, `scripts/mcp_server.py`, `scripts/clip_paste.py`, `shot_save.py`) and `wl-copy` (text passed via stdin only). `scripts/clip_paste.py` runs argv-only `wl-paste --type text --no-newline` with a 2 s monotonic deadline and 64 KiB cap (no shell), triggered only on explicit `Ctrl+V` / `Shift+Insert` inside the factor-table JSON paste field.
+- **Local helper processes:** Runs `python3` (stdlib only) helpers from its own plugin folder (`scripts/monitor.py`, `scripts/mcp_server.py`, `scripts/clip_paste.py`, `shot_save.py`) and `wl-copy` (text passed via stdin only; `--sensitive` is passed for handoff recaps and history text copies — requiring `wl-clipboard` with `--sensitive` support — so compatible clipboard managers skip recording them, while the text remains on the active clipboard until replaced or cleared). `scripts/clip_paste.py` runs argv-only `wl-paste --type text --no-newline` with a 2 s monotonic deadline and 64 KiB cap (no shell), triggered only on explicit `Ctrl+V` / `Shift+Insert` inside the factor-table JSON paste field.
 - **Agent config edits (user-initiated only):** Connect / Disconnect / Undo modifies only the chosen agent's MCP config and rule file, saving `<file>.ai-monitor.bak` first and refusing symlinks or foreign/group-writable files.
 - **Shared local storage:** Uses `~/.local/share/ai-monitor/ai-monitor.sqlite3` (`0700`/`0600`) and `~/.config/ai-monitor/` (`config.json`, `impact_factors.json`, `impact_factors.prev.json`, `impact_factors.lock`; `0600`, `O_NOFOLLOW`/`fstat`, `fcntl.flock`, atomic writes), shared with Maprisma AI Journal.
 ```
