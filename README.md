@@ -94,14 +94,14 @@ another workspace; it opens at its last size, and Esc there only goes back.
 
 1. Click the bar icon and open the **Map** tab.
 2. Drag your agent onto AI Monitor in the middle (or click the agent and press
-   **Connect**; Codex and Goose show copy-and-paste steps instead). A line
+   **Connect**; manual add-on agents show copy-and-paste steps instead). A line
    shows that it is connected. Close the agent and start it again, so it
    notices the change.
 3. Work as usual. When the agent finishes a task, it writes a short note, and
    the task appears under **Today**.
 
 Agents that connect with one click: Claude Code, Antigravity, Gemini CLI,
-OpenCode, GitHub Copilot CLI, LM Studio and Pi. Codex and Goose are set up by
+OpenCode, GitHub Copilot CLI, LM Studio, Codex, Goose and Pi. Manual add-on agents are set up by
 hand: click them on the Map and their card shows two short texts with **Copy**
 buttons and where to paste them. If Maprisma agent add-ons are installed on the
 computer, any installed or connected add-on agent also appears automatically on
@@ -243,7 +243,7 @@ To remove it:
 
 1. **Disconnect your agents first** (Map → drag each agent away, or press
    Disconnect). Otherwise their settings keep an `ai-monitor` entry that points
-   to the removed plugin folder. For Codex, Goose and any hand-configured
+   to the removed plugin folder. For any hand-configured
    add-on agents, delete the lines you
    pasted.
 2. `omarchy plugin remove ubruckhaus.ai-monitor`
@@ -334,8 +334,8 @@ for Claude Code):
 | OpenCode | `~/.config/opencode/opencode.json` (`mcp`; `opencode.jsonc` is only checked for) | `~/.config/opencode/AGENTS.md` |
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` (`mcpServers`) | `~/.copilot/copilot-instructions.md` |
 | LM Studio | `~/.lmstudio/mcp.json` (`mcpServers`) | none |
-| Codex (by hand) | `~/.codex/config.toml` (`[mcp_servers.ai-monitor]`) | `~/.codex/AGENTS.md` |
-| Goose (by hand) | `~/.config/goose/config.yaml` (`extensions.ai-monitor`) | `~/.config/goose/.goosehints` |
+| Codex | `~/.codex/config.toml` (`[mcp_servers.ai-monitor]`) | `~/.codex/AGENTS.md` |
+| Goose | `~/.config/goose/config.yaml` (`extensions.ai-monitor`) | `~/.config/goose/.goosehints` |
 | Pi | `~/.pi/agent/mcp.json` (`mcpServers`, with `"exposure": "direct"`) | `~/.pi/agent/AGENTS.md` |
 | Installed Maprisma agent add-ons (dynamic) | `[mcp].path` from `agent.toml` (bounded inside `~` or `$XDG_CONFIG_HOME`; one-click only for standard JSON configs, copy-and-paste for TOML, YAML, dotted-key, or hook-managed configs) | none |
 
@@ -352,7 +352,7 @@ for Claude Code):
 - **Undo** reverses the last connect or disconnect.
 - Symlinked, foreign-owned, group-writable or damaged settings files are not
   touched; the Map shows the reason instead. AI Monitor never changes the
-  agents set up by hand (Codex, Goose, or manual add-on agents); you paste their texts yourself and
+  agents set up by hand (manual add-on agents); you paste their texts yourself and
   delete them to disconnect.
 
 ## For developers

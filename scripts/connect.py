@@ -133,11 +133,11 @@ _AGENTS = (
      "bins": ("lms",), "dirs": (("home", ".lmstudio"),),
      "config": ("home", ".lmstudio/mcp.json"), "key": "mcpServers", "style": "plain",
      "rule": None, "max": MAX_BYTES},
-    {"id": "codex", "label": "Codex", "mode": "manual",
+    {"id": "codex", "label": "Codex", "mode": "auto",
      "bins": ("codex",), "dirs": (("home", ".codex"),),
      "config": ("home", ".codex/config.toml"), "key": "mcp_servers", "style": "toml",
      "rule": ("home", ".codex/AGENTS.md"), "max": MAX_BYTES},
-    {"id": "goose", "label": "Goose", "mode": "manual",
+    {"id": "goose", "label": "Goose", "mode": "auto",
      "bins": ("goose",), "dirs": (("xdg", "goose"),),
      "config": ("xdg", "goose/config.yaml"), "key": "extensions", "style": "yaml",
      "rule": ("xdg", "goose/.goosehints"), "max": MAX_BYTES},
@@ -1096,7 +1096,639 @@ class _Data:
 # The four basic changes
 # --------------------------------------------------------------------------
 
-def _add_entry(spec, ctx, data) -> bool:
+# --------------------------------------------------------------------------
+# Structured TOML (Codex) & YAML (Goose) editing (stdlib only)
+# --------------------------------------------------------------------------
+
+def _is_structured(spec) -> bool:
+    return spec["style"] in ("toml", "yaml")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i]
+    return line
+
+
+def _parse_yaml_scalar(raw: str):
+    s = raw.strip()
+    if s.lower() == "true":
+        return True
+    if s.lower() == "false":
+        return False
+    if s in ("null", "~", ""):
+        return None
+    if s == "[]":
+        return []
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return parsed
+        except ValueError:
+            pass
+        # Simple comma-separated YAML flow list outside quotes.
+        items = []
+        cur = []
+        in_q = None
+        esc = False
+        for ch in inner:
+            if esc:
+                cur.append(ch)
+                esc = False
+                continue
+            if in_q == '"' and ch == "\\":
+                cur.append(ch)
+                esc = True
+                continue
+            if ch in ('"', "'") and (in_q is None or in_q == ch):
+                in_q = None if in_q == ch else ch
+                cur.append(ch)
+                continue
+            if ch == "," and in_q is None:
+                part = "".join(cur).strip()
+                if not part:
+                    raise ValueError("empty flow list item")
+                items.append(_parse_yaml_scalar(part))
+                cur = []
+                continue
+            cur.append(ch)
+        if in_q is not None:
+            raise ValueError("unterminated quote in flow list")
+        last = "".join(cur).strip()
+        if not last:
+            raise ValueError("trailing comma in flow list")
+        items.append(_parse_yaml_scalar(last))
+        return items
+    if s == "{}":
+        return {}
+    if re.fullmatch(r"-?[0-9]+", s):
+        return int(s)
+    if (s.startswith('"') and s.endswith('"') and len(s) >= 2) or (s.startswith("'") and s.endswith("'") and len(s) >= 2):
+        if s.startswith('"'):
+            try:
+                return json.loads(s)
+            except ValueError as exc:
+                raise ValueError("bad double-quoted yaml string") from exc
+        return s[1:-1].replace("''", "'")
+    if s.startswith(('"', "'")):
+        raise ValueError("unterminated quoted yaml string")
+    if s[0] in ("[", "]", "{", "}", "&", "*", "!", "|", ">") or ": " in s or s.endswith(":"):
+        raise ValueError("unsupported yaml syntax")
+    return s
+
+
+def _yaml_unquote_key(raw: str) -> str:
+    s = raw.strip()
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        if s.startswith('"'):
+            return json.loads(s)
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _read_yaml_structured(text: str, key: str):
+    """Parse top-level `key` and its `ai-monitor` child from simple YAML.
+
+    Returns (has_group, group_is_empty_flow, group_span, entry_dict_or_None, entry_span, child_indent).
+    group_span / entry_span are (start_offset, end_offset) character offsets in text.
+    """
+    if not text.lstrip("\ufeff").strip():
+        return False, False, None, None, None, 2
+    lines = text.splitlines(keepends=True)
+    offsets = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+    offsets.append(pos)
+
+    group_idx = None
+    group_empty_flow = False
+    seen_root = False
+    expect_block = False
+    seen_root_keys = set()
+    indent_scopes = []
+    block_scalar_indent = None
+    for idx, ln in enumerate(lines):
+        if idx == 0 and ln.startswith("\ufeff"):
+            ln = ln[1:]
+        if "\t" in ln[:len(ln) - len(ln.lstrip(" \t"))]:
+            raise ValueError("tab indentation")
+        if block_scalar_indent is not None:
+            if not ln.strip():
+                continue
+            cur_ind = len(ln) - len(ln.lstrip(" "))
+            if cur_ind > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+        clean = _strip_yaml_comment(ln).rstrip("\r\n")
+        stripped = clean.strip()
+        if not stripped:
+            continue
+        if stripped == "---" and not seen_root and group_idx is None:
+            continue
+        if stripped in ("---", "..."):
+            raise ValueError("multi-doc yaml")
+        indent = len(ln) - len(ln.lstrip(" "))
+        if indent == 0:
+            seen_root = True
+            indent_scopes.clear()
+            if stripped.startswith(("{", "[", "-")):
+                raise ValueError("unsupported top-level yaml document")
+            if ":" not in clean:
+                raise ValueError("bad top-level yaml line")
+            k_raw, rest = clean.split(":", 1)
+            if rest and not rest[0].isspace():
+                raise ValueError("bad top-level yaml mapping separator")
+            k_name = _yaml_unquote_key(k_raw)
+            if k_name in seen_root_keys:
+                raise ValueError("duplicate top-level yaml key")
+            seen_root_keys.add(k_name)
+            rest_s = rest.strip()
+            expect_block = rest_s == ""
+            if k_name == key:
+                if rest_s == "{}":
+                    group_idx = idx
+                    group_empty_flow = True
+                elif rest_s == "":
+                    group_idx = idx
+                else:
+                    raise ValueError("unsupported group value")
+            elif rest_s in ("|", "|-", "|+", ">", ">-", ">+"):
+                block_scalar_indent = 0
+            elif rest_s:
+                _parse_yaml_scalar(rest_s)
+        else:
+            if not seen_root:
+                raise ValueError("indented root unsupported")
+            while indent_scopes and indent_scopes[-1][0] > indent:
+                indent_scopes.pop()
+            if not indent_scopes or indent_scopes[-1][0] < indent:
+                if not expect_block:
+                    raise ValueError("unexpected nested yaml indentation")
+                indent_scopes.append([indent, None, set()])
+            scope = indent_scopes[-1]
+            if stripped == "-" or stripped.startswith("- "):
+                if scope[1] == "map":
+                    raise ValueError("mixed mapping and sequence in yaml")
+                scope[1] = "seq"
+                if stripped.startswith("- "):
+                    _parse_yaml_scalar(stripped[2:])
+                expect_block = stripped == "-"
+            elif ":" in stripped:
+                if scope[1] == "seq":
+                    raise ValueError("mixed sequence and mapping in yaml")
+                scope[1] = "map"
+                fk_sub_raw, frest = stripped.split(":", 1)
+                if frest and not frest[0].isspace():
+                    raise ValueError("bad indented yaml mapping separator")
+                fk_sub = _yaml_unquote_key(fk_sub_raw)
+                if fk_sub in scope[2]:
+                    raise ValueError("duplicate indented yaml key")
+                scope[2].add(fk_sub)
+                frest_s = frest.strip()
+                if frest_s in ("|", "|-", "|+", ">", ">-", ">+"):
+                    block_scalar_indent = indent
+                    expect_block = False
+                else:
+                    if frest_s:
+                        _parse_yaml_scalar(frest_s)
+                    expect_block = frest_s == ""
+            else:
+                raise ValueError("bad indented yaml line")
+
+    if group_idx is None:
+        # Validate remaining lines don't have obvious syntax errors like unclosed '['.
+        for ln in lines:
+            clean = _strip_yaml_comment(ln).strip()
+            if clean and (clean.endswith("[") or clean.endswith("{")):
+                raise ValueError("unclosed flow syntax")
+        return False, False, None, None, None, 2
+
+    if group_empty_flow:
+        return True, True, (offsets[group_idx], offsets[group_idx + 1]), None, None, 2
+
+    # Find extent of group's children.
+    group_end_idx = group_idx + 1
+    child_indent = None
+    while group_end_idx < len(lines):
+        ln = lines[group_end_idx]
+        clean = _strip_yaml_comment(ln).rstrip("\r\n")
+        if not clean.strip():
+            group_end_idx += 1
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if indent == 0:
+            break
+        if child_indent is None:
+            child_indent = indent
+        group_end_idx += 1
+    if child_indent is None:
+        child_indent = 2
+
+    # Trim trailing blank/comment lines from group_end_idx.
+    while group_end_idx > group_idx + 1 and not _strip_yaml_comment(lines[group_end_idx - 1]).strip():
+        group_end_idx -= 1
+
+    # Look for SERVER_NAME as direct child of group.
+    entry_idx = None
+    other_children = False
+    i = group_idx + 1
+    while i < group_end_idx:
+        ln = lines[i]
+        clean = _strip_yaml_comment(ln).rstrip("\r\n")
+        if not clean.strip():
+            i += 1
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if indent < child_indent:
+            raise ValueError("inconsistent group indentation")
+        if indent == child_indent:
+            stripped = clean.strip()
+            if stripped == "-" or stripped.startswith("- "):
+                raise ValueError("sequence in group unsupported")
+            if ":" not in stripped:
+                raise ValueError("bad child entry")
+            k_raw, rest = stripped.split(":", 1)
+            k_name = _yaml_unquote_key(k_raw)
+            if k_name == SERVER_NAME:
+                if rest.strip() not in ("", "{}"):
+                    raise ValueError("unsupported entry value")
+                entry_idx = i
+                break
+            else:
+                other_children = True
+        i += 1
+
+    # Check if there are other children after entry_idx too.
+    if entry_idx is None:
+        return True, False, (offsets[group_idx], offsets[group_end_idx]), None, None, child_indent
+
+    entry_end_idx = entry_idx + 1
+    while entry_end_idx < group_end_idx:
+        ln = lines[entry_end_idx]
+        clean = _strip_yaml_comment(ln).rstrip("\r\n")
+        if not clean.strip():
+            entry_end_idx += 1
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if indent <= child_indent:
+            break
+        entry_end_idx += 1
+
+    # Exclude trailing blank/comment lines from entry span so adjacent extension comments survive.
+    while entry_end_idx > entry_idx + 1 and not _strip_yaml_comment(lines[entry_end_idx - 1]).strip():
+        entry_end_idx -= 1
+
+    # Parse entry fields.
+    entry_dict = {}
+    j = entry_idx + 1
+    while j < entry_end_idx:
+        ln = lines[j]
+        clean = _strip_yaml_comment(ln).rstrip("\r\n")
+        if not clean.strip():
+            j += 1
+            continue
+        stripped = clean.strip()
+        if ":" not in stripped:
+            raise ValueError("bad entry field")
+        fk_raw, frest = stripped.split(":", 1)
+        fk = _yaml_unquote_key(fk_raw)
+        if fk in entry_dict:
+            raise ValueError("duplicate entry field")
+        frest_s = frest.strip()
+        if frest_s == "":
+            # Could be a block list (e.g. args:\n  - foo)
+            field_indent = len(ln) - len(ln.lstrip(" "))
+            items = []
+            k = j + 1
+            while k < entry_end_idx:
+                sub_ln = lines[k]
+                sub_clean = _strip_yaml_comment(sub_ln).rstrip("\r\n")
+                if not sub_clean.strip():
+                    k += 1
+                    continue
+                sub_indent = len(sub_ln) - len(sub_ln.lstrip(" "))
+                if sub_indent <= field_indent:
+                    break
+                sub_s = sub_clean.strip()
+                if not sub_s.startswith("- "):
+                    raise ValueError("nested dict in entry unsupported")
+                items.append(_parse_yaml_scalar(sub_s[2:]))
+                k += 1
+            entry_dict[fk] = items
+            j = k
+            continue
+        entry_dict[fk] = _parse_yaml_scalar(frest_s)
+        j += 1
+
+    # Check if any other children exist after entry_end_idx.
+    for k in range(entry_end_idx, group_end_idx):
+        if _strip_yaml_comment(lines[k]).strip():
+            other_children = True
+            break
+
+    return (
+        True,
+        not other_children,
+        (offsets[group_idx], offsets[group_end_idx]),
+        entry_dict,
+        (offsets[entry_idx], offsets[entry_end_idx]),
+        child_indent,
+    )
+
+
+def _read_structured(text: str, spec, show: str):
+    try:
+        if spec["style"] == "toml":
+            root = tomllib.loads(text) if text.strip() else {}
+            if not isinstance(root, dict):
+                raise ValueError("not a dict")
+            group = root.get(spec["key"])
+            if spec["key"] in root and not isinstance(group, dict):
+                raise ValueError("group not a dict")
+            entry = group.get(SERVER_NAME) if isinstance(group, dict) else None
+            if isinstance(group, dict) and SERVER_NAME in group and not isinstance(entry, dict):
+                raise ValueError("entry not a dict")
+            return entry
+        _, _, _, entry, _, _ = _read_yaml_structured(text, spec["key"])
+        return entry
+    except (ValueError, tomllib.TOMLDecodeError, RecursionError) as exc:
+        raise ConnectError(
+            f"Cannot safely read {show}. Check its {spec['style'].upper()} syntax and {spec['key']} section."
+        ) from exc
+
+
+def _structured_kind(entry: dict, spec) -> str:
+    if spec["style"] == "yaml" and spec["key"] == "extensions":
+        if entry.get("type") != "stdio" or entry.get("name") not in (None, SERVER_NAME):
+            return "foreign"
+    normalized = {**entry, "command": entry.get("cmd")} if spec["style"] == "yaml" else entry
+    return _entry_kind(normalized, spec["style"])
+
+
+def _edit_toml(text: str, old, nxt, state: dict, key: str) -> str:
+    newline = "\r\n" if "\r\n" in text else "\n"
+    if old is not None:
+        block = re.compile(
+            rf"^[ \t]*\[[ \t]*{re.escape(key)}[ \t]*\.[ \t]*(?:{re.escape(SERVER_NAME)}|\"{re.escape(SERVER_NAME)}\"|'{re.escape(SERVER_NAME)}')[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?\n"
+            r"(?:(?:[ \t]*(?:command|enabled)[ \t]*=[^\r\n]*|[ \t]*args[ \t]*=[ \t]*(?:\[[^\]]*\]|[^\r\n]*)|[ \t]*(?:#[^\r\n]*)?)(?:\r?\n|$))*",
+            re.MULTILINE,
+        )
+        matches = list(block.finditer(text))
+        if len(matches) != 1:
+            raise ValueError("cannot locate unique toml block")
+        m = matches[0]
+        # Trim trailing blank/comment lines so comments belonging to subsequent tables survive.
+        end = m.end()
+        lines_after = text[m.start():end].splitlines(keepends=True)
+        while len(lines_after) > 1 and not lines_after[-1].split("#", 1)[0].strip():
+            end -= len(lines_after.pop())
+        # Ensure the matched block reaches EOF or the next TOML table header.
+        tail = text[end:].lstrip(" \t\r\n")
+        if tail and not tail.startswith(("[", "#")):
+            raise ValueError("unrecognized trailing lines in toml block")
+        # Preserve any user comment lines inside the table body.
+        kept_comments = "".join(
+            ln for ln in text[m.start():end].splitlines(keepends=True)[1:]
+            if ln.strip().startswith("#")
+        )
+        text = text[:m.start()] + kept_comments + text[end:]
+        if not kept_comments and state.get("added_newline") and m.start() == len(text) and text.endswith(newline):
+            text = text[:-len(newline)]
+    if nxt is None:
+        return text
+    separator = bool(text) and not text.endswith("\n")
+    state["added_newline"] = separator
+    lines_out = [f"[{key}.{SERVER_NAME}]"]
+    lines_out.append(f"command = {json.dumps(nxt['command'], ensure_ascii=False)}")
+    if "args" in nxt:
+        lines_out.append(f"args = {json.dumps(nxt['args'], ensure_ascii=False)}")
+    if "enabled" in nxt:
+        lines_out.append(f"enabled = {'true' if nxt['enabled'] else 'false'}")
+    body = newline.join(lines_out) + newline
+    return f"{text}{newline if separator else ''}{body}"
+
+
+def _format_yaml_entry(nxt: dict, indent: int, newline: str) -> str:
+    pad = " " * indent
+    sub = " " * (indent + 2)
+    out = [f"{pad}{SERVER_NAME}:"]
+    if "enabled" in nxt:
+        out.append(f"{sub}enabled: {'true' if nxt['enabled'] else 'false'}")
+    if "type" in nxt:
+        out.append(f"{sub}type: {nxt['type']}")
+    if "name" in nxt:
+        out.append(f"{sub}name: {nxt['name']}")
+    if "cmd" in nxt:
+        out.append(f"{sub}cmd: {json.dumps(nxt['cmd'], ensure_ascii=False)}")
+    if "args" in nxt:
+        out.append(f"{sub}args: {json.dumps(nxt['args'], ensure_ascii=False)}")
+    if "envs" in nxt:
+        out.append(f"{sub}envs: {{}}")
+    if "timeout" in nxt:
+        out.append(f"{sub}timeout: {nxt['timeout']}")
+    return newline.join(out) + newline
+
+
+def _edit_yaml(text: str, nxt, state: dict, key: str) -> str:
+    newline = "\r\n" if "\r\n" in text else "\n"
+    has_group, empty_or_only_ours, group_span, old, entry_span, child_indent = _read_yaml_structured(text, key)
+    if nxt is None:
+        if old is None:
+            return text
+        entry_comments = [
+            ln for ln in text[entry_span[0]:entry_span[1]].splitlines(keepends=True)[1:]
+            if ln.strip().startswith("#")
+        ]
+        if empty_or_only_ours:
+            first_nl = text.find("\n", group_span[0], group_span[1])
+            hdr = text[group_span[0]:group_span[1]] if first_nl == -1 else text[group_span[0]:first_nl + 1]
+            inner_comments = ""
+            if entry_span is not None and entry_span[0] > group_span[0] + len(hdr):
+                between = text[group_span[0] + len(hdr):entry_span[0]]
+                kept = [ln.lstrip(" ") for ln in between.splitlines(keepends=True) if ln.strip().startswith("#")]
+                inner_comments = "".join(kept)
+            kept_entry_comments = "".join(ln.lstrip(" ") for ln in entry_comments)
+            all_comments = inner_comments + kept_entry_comments
+            if state.get("created_container"):
+                res = text[:group_span[0]] + all_comments + text[group_span[1]:]
+                if not all_comments and state.get("added_newline") and group_span[0] == len(res) and res.endswith(newline):
+                    res = res[:-len(newline)]
+                return res
+            hdr_clean = hdr.rstrip("\r\n")
+            comment_part = ""
+            stripped_hdr = _strip_yaml_comment(hdr_clean)
+            if len(stripped_hdr) < len(hdr_clean):
+                comment_part = hdr_clean[len(stripped_hdr):]
+                if comment_part and not comment_part[0].isspace():
+                    comment_part = " " + comment_part
+            prefix_bom = "\ufeff" if hdr_clean.startswith("\ufeff") else ""
+            return text[:group_span[0]] + f"{prefix_bom}{key}: {{}}{comment_part}{newline}{all_comments}" + text[group_span[1]:]
+        return text[:entry_span[0]] + "".join((" " * child_indent) + ln.lstrip(" ") for ln in entry_comments) + text[entry_span[1]:]
+    if old is not None:
+        block = _format_yaml_entry(nxt, child_indent, newline)
+        kept_comments = "".join(
+            ln for ln in text[entry_span[0]:entry_span[1]].splitlines(keepends=True)[1:]
+            if ln.strip().startswith("#")
+        )
+        return text[:entry_span[0]] + kept_comments + block + text[entry_span[1]:]
+    if not has_group:
+        separator = bool(text) and not text.endswith("\n")
+        state["added_newline"] = separator
+        block = _format_yaml_entry(nxt, 2, newline)
+        return f"{text}{newline if separator else ''}{key}:{newline}{block}"
+    if empty_or_only_ours:
+        block = _format_yaml_entry(nxt, child_indent, newline)
+        hdr = text[group_span[0]:group_span[1]].rstrip("\r\n")
+        stripped_hdr = _strip_yaml_comment(hdr)
+        comment_part = hdr[len(stripped_hdr):] if len(stripped_hdr) < len(hdr) else ""
+        if comment_part and not comment_part[0].isspace():
+            comment_part = " " + comment_part
+        prefix_bom = "\ufeff" if hdr.startswith("\ufeff") else ""
+        return text[:group_span[0]] + f"{prefix_bom}{key}:{comment_part}{newline}{block}" + text[group_span[1]:]
+    # Insert right after the `extensions:` line.
+    first_nl = text.find("\n", group_span[0])
+    insert_at = len(text) if first_nl == -1 else first_nl + 1
+    prefix_nl = newline if first_nl == -1 else ""
+    block = _format_yaml_entry(nxt, child_indent, newline)
+    return text[:insert_at] + prefix_nl + block + text[insert_at:]
+
+
+def _validate_structured_entry(entry: dict, spec, defaults: dict, msg: str) -> None:
+    allowed = set(defaults.keys()) | {"enabled"}
+    if any(k not in allowed for k in entry.keys()):
+        raise ConnectError(msg)
+    if "enabled" in entry and not isinstance(entry["enabled"], bool):
+        raise ConnectError(msg)
+    if "args" in entry and (not isinstance(entry["args"], list) or not all(isinstance(x, str) for x in entry["args"])):
+        raise ConnectError(msg)
+    if spec["style"] == "yaml":
+        if (
+            entry.get("type") != "stdio"
+            or entry.get("name") != SERVER_NAME
+            or (entry.get("envs") is not None and (not isinstance(entry.get("envs"), dict) or len(entry["envs"]) > 0))
+            or ("timeout" in entry and (not isinstance(entry["timeout"], int) or isinstance(entry["timeout"], bool)))
+        ):
+            raise ConnectError(msg)
+
+
+def _edit_structured(spec, ctx, data, *, add: bool, override=None, prev_out=None) -> bool:
+    path = ctx.path(spec["config"])
+    problem = _config_problem(spec, ctx, path)
+    if problem:
+        raise ConnectError(problem)
+    show = ctx.show(path)
+    cmd = server_command()
+    goose = spec["style"] == "yaml"
+    defaults = (
+        {"enabled": True, "type": "stdio", "name": SERVER_NAME, "cmd": cmd[0], "args": cmd[1:], "envs": {}, "timeout": 300}
+        if goose
+        else {"command": cmd[0], "args": cmd[1:]}
+    )
+    state_holder = {}
+
+    def transform(text):
+        if prev_out is not None:
+            prev_out.pop("prev_entry", None)
+        state = data.file_state(path)
+        state_holder["state"] = state
+        raw = text or ""
+        old = _read_structured(raw, spec, show)
+        if old is None and not add:
+            return None
+        if old is not None:
+            kind = _structured_kind(old, spec)
+            if kind == "foreign":
+                raise ConnectError(_foreign_problem(spec, ctx, path))
+            _validate_structured_entry(old, spec, defaults, f"The AI Monitor entry in {show} has custom settings. Edit it by hand.")
+            if add and override is None and old.get("enabled") is not False and kind == "current":
+                return None
+        if override is not None:
+            if _structured_kind(override, spec) == "foreign":
+                raise ConnectError(f"Cannot restore an unsupported entry in {show}.")
+            _validate_structured_entry(override, spec, defaults, f"Cannot restore an unsupported entry in {show}.")
+        try:
+            if prev_out is not None and old is not None:
+                prev_out["prev_entry"] = dict(old)
+            if old is None:
+                state["created_file"] = text is None
+                if goose:
+                    has_group, _, _, _, _, _ = _read_yaml_structured(raw, spec["key"])
+                    state["created_container"] = not has_group
+                else:
+                    root = tomllib.loads(raw) if raw.strip() else {}
+                    state["created_container"] = spec["key"] not in root
+            nxt = (override if override is not None else defaults) if add else None
+            if add and override is None and goose and old is not None and "timeout" in old:
+                nxt = {**nxt, "timeout": old["timeout"]}
+            if goose:
+                result = _edit_yaml(raw, nxt, state, spec["key"])
+                actual = _read_structured(result, spec, show)
+                if add and actual != nxt:
+                    raise ValueError("post-edit mismatch")
+                if not add and actual is not None:
+                    raise ValueError("post-remove mismatch")
+            else:
+                old_root = tomllib.loads(raw) if raw.strip() else {}
+                expected_root = {k: (dict(v) if isinstance(v, dict) else v) for k, v in old_root.items()}
+                grp = dict(expected_root.get(spec["key"]) or {})
+                if add:
+                    grp[SERVER_NAME] = nxt
+                    expected_root[spec["key"]] = grp
+                else:
+                    grp.pop(SERVER_NAME, None)
+                    explicit_hdr = bool(re.search(
+                        rf"^[ \t]*\[[ \t]*(?:{re.escape(spec['key'])}|\"{re.escape(spec['key'])}\"|'{re.escape(spec['key'])}')[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$",
+                        raw,
+                        re.MULTILINE,
+                    ))
+                    if not grp and not explicit_hdr:
+                        expected_root.pop(spec["key"], None)
+                    elif spec["key"] in expected_root:
+                        expected_root[spec["key"]] = grp
+                result = _edit_toml(raw, old, nxt, state, spec["key"])
+                actual_root = tomllib.loads(result) if result.strip() else {}
+                if actual_root != expected_root:
+                    raise ValueError("post-edit toml root mismatch")
+            if len(result.encode("utf-8")) > spec["max"]:
+                raise ValueError("max size exceeded")
+            if not add and state.get("created_file") and result.strip() in ("", "{}"):
+                return _DELETE
+            return result
+        except ConnectError:
+            raise
+        except Exception as exc:
+            raise ConnectError(f"Cannot safely update {show}. Use the manual setup guide.") from exc
+
+    changed = _edit(path, spec["max"], ctx, transform)
+    if changed:
+        data.set_file_state(path, state_holder["state"] if add else {})
+    return changed
+
+
+def _add_entry(spec, ctx, data, *, override=None, prev_out=None) -> bool:
+    if _is_structured(spec):
+        return _edit_structured(spec, ctx, data, add=True, override=override, prev_out=prev_out)
     path = ctx.path(spec["config"])
     problem = _config_problem(spec, ctx, path)
     if problem:
@@ -1139,6 +1771,8 @@ def _add_entry(spec, ctx, data) -> bool:
 
 
 def _remove_entry(spec, ctx, data) -> bool:
+    if _is_structured(spec):
+        return _edit_structured(spec, ctx, data, add=False)
     path = ctx.path(spec["config"])
     show, key = ctx.show(path), spec["key"]
     state = data.file_state(path)
@@ -1389,6 +2023,18 @@ def _json_state(spec, ctx):
         text, _st = _read(path, spec["max"], ctx)
         if text is None or not text.strip():
             return False, None
+        if _is_structured(spec):
+            entry = _read_structured(text, spec, ctx.show(path))
+            if entry is None:
+                return False, None
+            kind = _structured_kind(entry, spec)
+            if kind == "foreign":
+                return False, _foreign_problem(spec, ctx, path)
+            if "enabled" in entry and not isinstance(entry["enabled"], bool):
+                return False, f"The AI Monitor entry in {ctx.show(path)} has custom settings. Edit it by hand."
+            if entry.get("enabled") is False:
+                return False, None
+            return True, None
         doc = _JsonDoc(text, spec["key"], ctx.show(path))
     except ConnectError as exc:
         return False, str(exc)
@@ -1552,7 +2198,8 @@ def known_agent_ids(*, home=None) -> tuple:
 
 
 def _do(spec, ctx, data, *, add_entry=False, add_rule=False, add_perms=False,
-        remove_entry=False, remove_rule=False, remove_perms=False):
+        remove_entry=False, remove_rule=False, remove_perms=False,
+        entry_override=None, prev_out=None):
     """Apply the requested changes; returns (entry_changed, rule_changed, perms_changed, error, warning).
 
     error: the rule could not be added after the entry was changed.
@@ -1572,9 +2219,15 @@ def _do(spec, ctx, data, *, add_entry=False, add_rule=False, add_perms=False,
     error = None
     warnings = []
     if add_entry:
-        entry_changed = _add_entry(spec, ctx, data)
+        if _is_structured(spec):
+            entry_changed = _add_entry(spec, ctx, data, override=entry_override, prev_out=prev_out)
+        else:
+            entry_changed = _add_entry(spec, ctx, data)
     elif remove_entry:
-        entry_changed = _remove_entry(spec, ctx, data)
+        if _is_structured(spec):
+            entry_changed = _edit_structured(spec, ctx, data, add=False, prev_out=prev_out)
+        else:
+            entry_changed = _remove_entry(spec, ctx, data)
     if add_rule and has_rule:
         try:
             rule_changed = _add_rule(spec, ctx, data)
@@ -1605,13 +2258,15 @@ def _do(spec, ctx, data, *, add_entry=False, add_rule=False, add_perms=False,
     return entry_changed, rule_changed, perms_changed, error, warning
 
 
-def _finish(spec, ctx, data, action, entry_changed, rule_changed, perms_changed, error, warning):
+def _finish(spec, ctx, data, action, entry_changed, rule_changed, perms_changed, error, warning, prev_entry=None):
     if entry_changed or rule_changed or perms_changed:
         try:
             rec = {"action": action, "agent": spec["id"],
                    "entry": entry_changed, "rule": rule_changed}
             if perms_changed:
                 rec["perms"] = True
+            if prev_entry is not None:
+                rec["prev_entry"] = prev_entry
             data.push(rec)
         except ConnectError:
             pass  # the change itself is done; only Undo will not know about it
@@ -1634,8 +2289,9 @@ def connect(agent_id, *, with_rule=True, home=None) -> dict:
     if not _installed(spec, ctx):
         raise ConnectError(f"{spec['label']} is not installed on this computer.")
     data = _Data(ctx)
-    result = _do(spec, ctx, data, add_entry=True, add_rule=bool(with_rule), add_perms=True)
-    return _finish(spec, ctx, data, "connect", *result)
+    prev_out = {}
+    result = _do(spec, ctx, data, add_entry=True, add_rule=bool(with_rule), add_perms=True, prev_out=prev_out)
+    return _finish(spec, ctx, data, "connect", *result, prev_entry=prev_out.get("prev_entry"))
 
 
 def disconnect(agent_id, *, home=None) -> dict:
@@ -1649,8 +2305,9 @@ def disconnect(agent_id, *, home=None) -> dict:
         raise ConnectError(f"{spec['label']} was connected by hand. To disconnect it, delete the "
                            "AI Monitor lines from its files again (see the guide).")
     data = _Data(ctx)
-    result = _do(spec, ctx, data, remove_entry=True, remove_rule=True, remove_perms=True)
-    return _finish(spec, ctx, data, "disconnect", *result)
+    prev_out = {}
+    result = _do(spec, ctx, data, remove_entry=True, remove_rule=True, remove_perms=True, prev_out=prev_out)
+    return _finish(spec, ctx, data, "disconnect", *result, prev_entry=prev_out.get("prev_entry"))
 
 
 def undo(*, home=None):
@@ -1667,12 +2324,21 @@ def undo(*, home=None):
         if spec["mode"] != "auto":
             data.pop()  # never written by us: a damaged or hand-edited journal
             continue
+        prev_entry = last.get("prev_entry") if isinstance(last.get("prev_entry"), dict) else None
         if last.get("action") == "connect":
-            changed = _do(spec, ctx, data, remove_entry=bool(last.get("entry")),
-                          remove_rule=bool(last.get("rule")),
-                          remove_perms=bool(last.get("perms")))
+            if prev_entry is not None and _is_structured(spec):
+                changed = _do(spec, ctx, data,
+                              add_entry=bool(last.get("entry")),
+                              entry_override=prev_entry,
+                              remove_rule=bool(last.get("rule")),
+                              remove_perms=bool(last.get("perms")))
+            else:
+                changed = _do(spec, ctx, data, remove_entry=bool(last.get("entry")),
+                              remove_rule=bool(last.get("rule")),
+                              remove_perms=bool(last.get("perms")))
         elif last.get("action") == "disconnect":
             changed = _do(spec, ctx, data, add_entry=bool(last.get("entry")),
+                          entry_override=prev_entry,
                           add_rule=bool(last.get("rule")),
                           add_perms=bool(last.get("perms")))
         else:
@@ -1702,28 +2368,29 @@ def guide(agent_id, *, home=None) -> dict:
         snippet = (f"[{spec['key']}.{SERVER_NAME}]\n"
                    f"command = {json.dumps(cmd, ensure_ascii=False)}\n"
                    "args = []\n")
-        steps = [
-            f"Open the file {config} in a text editor. If it does not exist yet, create it. "
-            "The folder name starts with a dot, so your file manager may hide it.",
-            "Copy the settings below, paste them at the end of the file and save it.",
-        ]
-        if rule is not None:
+        if spec["mode"] != "auto":
+            steps = [
+                f"Open the file {config} in a text editor. If it does not exist yet, create it. "
+                "The folder name starts with a dot, so your file manager may hide it.",
+                "Copy the settings below, paste them at the end of the file and save it.",
+            ]
+            if rule is not None:
+                steps.append(
+                    f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
+                    "at the end and save it."
+                )
             steps.append(
-                f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
-                "at the end and save it."
+                f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
+                "for each task."
             )
-        steps.append(
-            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
-            "for each task."
-        )
-        steps.append(
-            "To disconnect later, delete the pasted lines from both files again."
-            if rule is not None
-            else "To disconnect later, delete the pasted lines from the file again."
-        )
-        return {"title": f"Connect {label} to AI Monitor", "steps": steps,
-                "config_snippet": snippet, "rule_text": RULE_BLOCK if rule is not None else ""}
-    if spec["style"] == "yaml":
+            steps.append(
+                "To disconnect later, delete the pasted lines from both files again."
+                if rule is not None
+                else "To disconnect later, delete the pasted lines from the file again."
+            )
+            return {"title": f"Connect {label} to AI Monitor", "steps": steps,
+                    "config_snippet": snippet, "rule_text": RULE_BLOCK if rule is not None else ""}
+    elif spec["style"] == "yaml":
         if spec["key"] == "extensions":
             snippet = ("extensions:\n"
                        f"  {SERVER_NAME}:\n"
@@ -1739,31 +2406,32 @@ def guide(agent_id, *, home=None) -> dict:
                        f"  {SERVER_NAME}:\n"
                        f"    command: {json.dumps(cmd, ensure_ascii=False)}\n"
                        "    args: []\n")
-        steps = [
-            f"Open the file {config} in a text editor. If it does not exist yet, create it. "
-            "The folder name starts with a dot, so your file manager may hide it.",
-            f"If the file already has a line that says {spec['key']}:, paste the settings below "
-            "without their first line, directly under that line. Otherwise paste all of them "
-            "at the end of the file.",
-            "Keep the spaces at the start of each line exactly as they are, then save the file.",
-        ]
-        if rule is not None:
+        if spec["mode"] != "auto":
+            steps = [
+                f"Open the file {config} in a text editor. If it does not exist yet, create it. "
+                "The folder name starts with a dot, so your file manager may hide it.",
+                f"If the file already has a line that says {spec['key']}:, paste the settings below "
+                "without their first line, directly under that line. Otherwise paste all of them "
+                "at the end of the file.",
+                "Keep the spaces at the start of each line exactly as they are, then save the file.",
+            ]
+            if rule is not None:
+                steps.append(
+                    f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
+                    "at the end and save it."
+                )
             steps.append(
-                f"Open the file {rule} (create it if it does not exist yet), paste the rule text "
-                "at the end and save it."
+                f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
+                "for each task."
             )
-        steps.append(
-            f"Close {label} and start it again. From now on it writes a short note to AI Monitor "
-            "for each task."
-        )
-        steps.append(
-            "To disconnect later, delete the pasted lines from both files again."
-            if rule is not None
-            else "To disconnect later, delete the pasted lines from the file again."
-        )
-        return {"title": f"Connect {label} to AI Monitor", "steps": steps,
-                "config_snippet": snippet, "rule_text": RULE_BLOCK if rule is not None else ""}
-    if spec["style"] == "json-manual":
+            steps.append(
+                "To disconnect later, delete the pasted lines from both files again."
+                if rule is not None
+                else "To disconnect later, delete the pasted lines from the file again."
+            )
+            return {"title": f"Connect {label} to AI Monitor", "steps": steps,
+                    "config_snippet": snippet, "rule_text": RULE_BLOCK if rule is not None else ""}
+    elif spec["style"] == "json-manual":
         nested = {SERVER_NAME: _entry("plain")}
         for seg in reversed(spec["key"].split(".")):
             if seg:
@@ -1779,8 +2447,9 @@ def guide(agent_id, *, home=None) -> dict:
             "config_snippet": snippet,
             "rule_text": "",
         }
-    snippet = json.dumps({spec["key"]: {SERVER_NAME: _entry(spec["style"])}},
-                         indent=2, ensure_ascii=False) + "\n"
+    else:
+        snippet = json.dumps({spec["key"]: {SERVER_NAME: _entry(spec["style"])}},
+                             indent=2, ensure_ascii=False) + "\n"
     where = f'Connect adds an entry named "{SERVER_NAME}" to the "{spec["key"]}" section of {config}'
     if rule is None:
         # LM Studio: no rule file; the server's own start-up instructions tell it what to do.

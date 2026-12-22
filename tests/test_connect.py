@@ -20,8 +20,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import connect  # noqa: E402
 from connect import ConnectError  # noqa: E402
 
-AUTO = ("claude", "agy", "gemini", "opencode", "copilot", "lmstudio", "pi")
-MANUAL = ("codex", "goose")
+AUTO = ("claude", "agy", "gemini", "opencode", "copilot", "lmstudio", "codex", "goose", "pi")
+MANUAL = ()
 BUILTINS = ("claude", "agy", "gemini", "opencode", "copilot", "lmstudio", "codex", "goose", "pi")
 KEYS = {"id", "label", "mode", "installed", "connected", "rule", "config_path", "rule_path", "problem"}
 CMD = connect.server_command()
@@ -186,29 +186,169 @@ class DetectTest(ConnectTestCase):
         self.assertTrue(all(a["config_path"].startswith(self.home + os.sep) for a in result))
         self.assertTrue(result[0]["installed"])
 
-    def test_manual_agents_detect_connected(self):
-        self.install("codex", "goose")
-        self.write(".codex/config.toml", 'model = "x"\n\n[mcp_servers.ai-monitor]\ncommand = "/x"\n')
-        self.write(".config/goose/config.yaml",
-                   "extensions:\n  developer:\n    enabled: true\n  ai-monitor:\n    cmd: /x\n")
-        self.write(".codex/AGENTS.md", "Mine\n\n" + connect.RULE_BLOCK + "\n")
-        codex, goose = self.entry("codex"), self.entry("goose")
-        self.assertTrue(codex["connected"])
-        self.assertTrue(codex["rule"])
-        self.assertTrue(goose["connected"])
-        self.write(".config/goose/config.yaml", "ai-monitor:\n  x: 1\nextensions:\n  other: {}\n")
+    def test_structured_agents_connect_disconnect_undo(self):
+        for agent, rel, original in (
+            ("codex", ".codex/config.toml", '# user settings\n[mcp_servers.other]\ncommand = "other"\n'),
+            ("goose", ".config/goose/config.yaml", "# user settings\nextensions:\n  other:\n    enabled: true\n"),
+        ):
+            with self.subTest(agent=agent):
+                self.install(agent)
+                self.write(rel, original)
+                self.assertEqual(self.entry(agent)["mode"], "auto")
+                connect.connect(agent, home=self.home)
+                self.assertTrue(self.entry(agent)["connected"])
+                self.assertTrue(self.entry(agent)["rule"])
+                self.assertEqual(self.read(rel + ".ai-monitor.bak").decode("utf-8"), original)
+                saved = self.read(rel)
+                connect.connect(agent, home=self.home)
+                self.assertEqual(self.read(rel), saved)
+                connect.disconnect(agent, home=self.home)
+                self.assertEqual(self.read(rel).decode("utf-8"), original)
+                self.assertFalse(self.entry(agent)["connected"])
+                connect.undo(home=self.home)
+                self.assertTrue(self.entry(agent)["connected"])
+                connect.disconnect(agent, home=self.home)
+                os.unlink(self.p(rel))
+                connect.connect(agent, home=self.home)
+                self.assertTrue(self.entry(agent)["connected"])
+                connect.undo(home=self.home)
+                self.assertFalse(os.path.exists(self.p(rel)))
+                self.write(rel, "invalid: [")
+                with self.assertRaises(ConnectError):
+                    connect.connect(agent, home=self.home)
+                self.assertEqual(self.read(rel).decode("utf-8"), "invalid: [")
+        # Flow-mapping YAML, indented YAML root, and malformed YAML with extensions: {} are rejected.
+        for bad_yaml in (
+            "{GOOSE_MODEL: example}\n",
+            "  GOOSE_MODEL: example\n  extensions: {}\n",
+            "GOOSE_MODEL: [broken\nextensions: {}\n",
+            "extensions:\n  other:\n    args: [broken\n",
+            'GOOSE_MODEL: "unfinished\n',
+            "extensions:\n  - name: other\n",
+            "extensions:\n  ai-monitor:\n    cmd: /bin/true\n    cmd: " + json.dumps(CMD[0]) + "\n",
+            "extensions: {}\n  other:\n    enabled: true\n",
+            "GOOSE_MODEL: a\nGOOSE_MODEL: b\n",
+            "GOOSE_MODEL: example: broken\n",
+            "GOOSE_MODEL:example\n",
+            "extensions:\n  other:\n    enabled: true\n      unexpected: value\n",
+            "extensions:\n  other:\n    enabled: true\n    - broken\n",
+        ):
+            self.write(".config/goose/config.yaml", bad_yaml)
+            with self.assertRaises(ConnectError):
+                connect.connect("goose", home=self.home)
+            self.assertEqual(self.read(".config/goose/config.yaml").decode("utf-8"), bad_yaml)
+        # UTF-8 BOM + comment on extensions: {} are preserved.
+        bom_goose = "\ufeffextensions: {} # keep comment\n"
+        self.write(".config/goose/config.yaml", bom_goose)
+        connect.connect("goose", home=self.home)
+        self.assertTrue(self.entry("goose")["connected"])
+        connect.disconnect("goose", home=self.home)
+        self.assertEqual(self.read(".config/goose/config.yaml").decode("utf-8"), bom_goose)
+        # Unquoted URL with '&' in unrelated extension and inner comment in ai-monitor survive disconnect.
+        self.write(".config/goose/config.yaml", "extensions:\n  other:\n    url: https://example.com?a=1&b=2\n  ai-monitor:\n    enabled: true\n    type: stdio\n    name: ai-monitor\n    # inner goose comment\n    cmd: " + json.dumps(CMD[0]) + "\n    args: []\n    envs: {}\n    timeout: 300\n")
+        self.assertTrue(self.entry("goose")["connected"])
+        connect.disconnect("goose", home=self.home)
+        self.assertIn("# inner goose comment", self.read(".config/goose/config.yaml").decode("utf-8"))
+        # Leading ---, quoted '&'/'*' in other extensions, and enabled: False are handled cleanly.
+        self.write(".config/goose/config.yaml", '---\nextensions:\n  other:\n    url: "https://example.com?a=1&b=*"\n  ai-monitor:\n    enabled: False\n    type: stdio\n    name: ai-monitor\n    cmd: ' + json.dumps(CMD[0]) + '\n    args: []\n    envs: {}\n    timeout: 300\n')
         self.assertFalse(self.entry("goose")["connected"])
-        self.write(".codex/config.toml", "this is = = not toml")
-        self.assertIn("TOML", self.entry("codex")["problem"])
+        connect.connect("goose", home=self.home)
+        self.assertTrue(self.entry("goose")["connected"])
+        connect.undo(home=self.home)
+        self.assertFalse(self.entry("goose")["connected"])
+        # Block scalar in unrelated Goose extension is allowed, and non-boolean enabled in Codex is flagged.
+        self.write(".config/goose/config.yaml", "extensions:\n  other:\n    description: |\n      my extension\n")
+        connect.connect("goose", home=self.home)
+        self.assertTrue(self.entry("goose")["connected"])
+        self.write(".codex/config.toml", f'[mcp_servers.ai-monitor]\ncommand = {json.dumps(CMD[0])}\nargs = []\nenabled = "false"\n')
+        self.assertFalse(self.entry("codex")["connected"])
+        self.assertIsNotNone(self.entry("codex")["problem"])
+        # Disabled foreign Codex entry reports conflict problem.
+        self.write(".codex/config.toml", '[mcp_servers.ai-monitor]\ncommand = "/bin/true"\nargs = []\nenabled = false\n')
+        self.assertFalse(self.entry("codex")["connected"])
+        self.assertIsNotNone(self.entry("codex")["problem"])
+        # Non-boolean enabled in Codex is rejected before journaling.
+        self.write(".codex/config.toml", f'[mcp_servers.ai-monitor]\ncommand = {json.dumps(CMD[0])}\nargs = []\nenabled = 2026-01-01\n')
+        with self.assertRaises(ConnectError):
+            connect.disconnect("codex", home=self.home)
+        # Quoted Codex parent table ["mcp_servers"] survives Disconnect.
+        self.write(".codex/config.toml", '["mcp_servers"]\n')
+        connect.connect("codex", home=self.home)
+        connect.disconnect("codex", home=self.home)
+        self.assertEqual(self.read(".codex/config.toml").decode("utf-8"), '["mcp_servers"]\n')
+        # Multiline TOML args array disconnects cleanly.
+        self.write(".codex/config.toml", f'[mcp_servers.ai-monitor]\ncommand = {json.dumps(CMD[0])}\nargs = [\n]\n')
+        connect.disconnect("codex", home=self.home)
+        self.assertFalse(self.entry("codex")["connected"])
+        # Quoted Codex table header and inner comment survive Disconnect.
+        quoted_codex = f'[mcp_servers."ai-monitor"]\ncommand = {json.dumps(CMD[0])}\n# inner comment\nargs = []\n'
+        self.write(".codex/config.toml", quoted_codex)
+        connect.disconnect("codex", home=self.home)
+        self.assertFalse(self.entry("codex")["connected"])
+        self.assertEqual(self.read(".codex/config.toml").decode("utf-8"), "# inner comment\n")
+        # Flow lists in unrelated Goose extensions are allowed.
+        self.write(".config/goose/config.yaml", 'extensions:\n  other:\n    args: ["--port", "8080"]\n')
+        connect.connect("goose", home=self.home)
+        self.assertTrue(self.entry("goose")["connected"])
+        connect.disconnect("goose", home=self.home)
+        self.assertEqual(self.read(".config/goose/config.yaml").decode("utf-8"), 'extensions:\n  other:\n    args: ["--port", "8080"]\n')
+        # Partial Codex entry (omitted args) disconnects and undoes cleanly, even with CRLF explicit [mcp_servers].
+        partial_codex = f"[mcp_servers]\r\n[mcp_servers.ai-monitor]\r\ncommand = {json.dumps(CMD[0])}\r\n"
+        self.write(".codex/config.toml", partial_codex)
+        connect.disconnect("codex", home=self.home)
+        self.assertFalse(self.entry("codex")["connected"])
+        connect.undo(home=self.home)
+        self.assertTrue(self.entry("codex")["connected"])
+        # Comment above existing Goose extension and no-trailing-newline Goose file survive round-trip.
+        goose_with_comment = "extensions:\n  # keep me\n  other:\n    enabled: true\n"
+        self.write(".config/goose/config.yaml", goose_with_comment)
+        connect.connect("goose", home=self.home)
+        connect.disconnect("goose", home=self.home)
+        self.assertEqual(self.read(".config/goose/config.yaml").decode("utf-8"), goose_with_comment)
+        goose_no_nl = "GOOSE_MODEL: example"
+        self.write(".config/goose/config.yaml", goose_no_nl)
+        connect.connect("goose", home=self.home)
+        connect.disconnect("goose", home=self.home)
+        self.assertEqual(self.read(".config/goose/config.yaml").decode("utf-8"), goose_no_nl)
+        # Manually configured Codex server without created_container disconnects cleanly and preserves trailing comments.
+        manual_codex = f"[mcp_servers.ai-monitor]\ncommand = {json.dumps(CMD[0])}\nargs = []\n\n# Project settings\n[projects.example]\n"
+        self.write(".codex/config.toml", manual_codex)
+        connect.disconnect("codex", home=self.home)
+        self.assertFalse(self.entry("codex")["connected"])
+        self.assertEqual(self.read(".codex/config.toml").decode("utf-8"), "\n# Project settings\n[projects.example]\n")
+        # Reconnecting a disabled Goose entry with custom timeout preserves timeout and Undo restores disabled state.
+        disabled_goose = "extensions:\n  ai-monitor:\n    enabled: false\n    type: stdio\n    name: ai-monitor\n    cmd: " + json.dumps(CMD[0]) + "\n    args: []\n    envs: {}\n    timeout: 600\n"
+        self.write(".config/goose/config.yaml", disabled_goose)
+        connect.connect("goose", home=self.home)
+        self.assertTrue(self.entry("goose")["connected"])
+        self.assertIn("timeout: 600", self.read(".config/goose/config.yaml").decode("utf-8"))
+        connect.undo(home=self.home)
+        self.assertFalse(self.entry("goose")["connected"])
+        self.assertIn("enabled: false", self.read(".config/goose/config.yaml").decode("utf-8"))
+        # Comment-only extensions: with ai-monitor disconnects to extensions: {} cleanly.
+        self.write(".config/goose/config.yaml", "extensions:\n  # my comment\n  ai-monitor:\n    enabled: true\n    type: stdio\n    name: ai-monitor\n    cmd: " + json.dumps(CMD[0]) + "\n    args: []\n    envs: {}\n    timeout: 300\n")
+        connect.disconnect("goose", home=self.home)
+        self.assertIn("extensions: {}", self.read(".config/goose/config.yaml").decode("utf-8"))
 
-    def test_manual_agents_cannot_be_connected_automatically(self):
-        self.install(*MANUAL)
-        for agent in MANUAL:
+    def test_structured_agents_protect_foreign_and_custom_entries(self):
+        self.install("codex", "goose")
+        self.write(".codex/config.toml", 'model = "x"\n\n[mcp_servers.ai-monitor]\ncommand = "/bin/true"\nargs = []\n')
+        self.write(".config/goose/config.yaml",
+                   "extensions:\n  developer:\n    enabled: true\n  ai-monitor:\n    cmd: /bin/true\n    args: []\n")
+        codex, goose = self.entry("codex"), self.entry("goose")
+        self.assertFalse(codex["connected"])
+        self.assertIsNotNone(codex["problem"])
+        self.assertFalse(goose["connected"])
+        self.assertIsNotNone(goose["problem"])
+        for agent in ("codex", "goose"):
             with self.assertRaises(ConnectError):
                 connect.connect(agent, home=self.home)
             with self.assertRaises(ConnectError):
                 connect.disconnect(agent, home=self.home)
-        self.assertEqual(self.all_files(), [])
+        self.write(".config/goose/config.yaml", "ai-monitor:\n  x: 1\nextensions:\n  other: {}\n")
+        self.assertFalse(self.entry("goose")["connected"])
+        self.write(".codex/config.toml", "this is = = not toml")
+        self.assertIn("TOML", self.entry("codex")["problem"])
 
     def test_unknown_and_not_installed(self):
         with self.assertRaises(ConnectError):
@@ -234,6 +374,8 @@ EXISTING = {
     # Odd spacing kept as is.
     "copilot": '{ "mcpServers" : { "gh" : { "type" : "local" , "command" : "gh" } } , "k":1 }\n',
     "lmstudio": '{\n  "mcpServers": {}\n}',
+    "codex": 'model = "x"\n\n[mcp_servers.other]\ncommand = "other"\n',
+    "goose": "extensions:\n  other:\n    enabled: true\n",
     "pi": '{\n  "mcpServers": {}\n}\n',
 }
 RULES = {
@@ -259,7 +401,13 @@ class RoundTripTest(ConnectTestCase):
                 self.assertTrue(result["connected"])
                 self.assertEqual(result["rule"], agent != "lmstudio")
                 self.assertIsNone(result["problem"])
-                json.loads(self.read(self.config_rel(agent)))  # still valid JSON
+                content = self.read(self.config_rel(agent)).decode("utf-8")
+                if agent == "codex":
+                    tomllib.loads(content)
+                elif agent == "goose":
+                    connect._read_yaml_structured(content, "extensions")
+                else:
+                    json.loads(content)  # still valid JSON
         for agent in AUTO:
             connect.disconnect(agent, home=self.home)
         for rel, data in snapshot.items():
@@ -695,25 +843,37 @@ class ReviewFixesTest(ConnectTestCase):
         self.assertNotIn("warning", connect.disconnect("claude", home=self.home))
 
     # 3 -------------------------------------------------------------------
+    def _write_manual_addon(self, addon_id="manual-tool"):
+        self.write(
+            f".local/lib/maprisma/addons/agent-{addon_id}/agent.toml",
+            f'command = "{addon_id}"\n'
+            'name = "Manual Tool"\n'
+            'data = ["~/.config/manual-tool"]\n'
+            '[mcp]\n'
+            'path = "~/.config/manual-tool/config.yaml"\n'
+            'format = "yaml"\n',
+        )
+        os.makedirs(self.p(".config/manual-tool"), mode=0o700, exist_ok=True)
+
     def test_undo_skips_and_drops_manual_agent_entries(self):
-        self.install("lmstudio", "codex", "goose")
-        self.write(".config/goose/config.yaml", "extensions:\n  other:\n    enabled: true\n")
-        self.write(".config/goose/.goosehints", "hints\n")
+        self.install("lmstudio")
+        self._write_manual_addon("manual-a")
+        self._write_manual_addon("manual-b")
+        self.assertEqual(self.entry("manual-a")["mode"], "manual")
         connect.connect("lmstudio", home=self.home)
         journal = self.p(self.DATA + "/connect-undo.json")
         with open(journal) as fh:
             payload = json.load(fh)
         payload["actions"] += [
-            {"action": "connect", "agent": "goose", "entry": True, "rule": True},
-            {"action": "disconnect", "agent": "codex", "entry": True, "rule": True},
+            {"action": "connect", "agent": "manual-a", "entry": True, "rule": True},
+            {"action": "disconnect", "agent": "manual-b", "entry": True, "rule": True},
         ]
         with open(journal, "w") as fh:
             json.dump(payload, fh)
         before = {rel: self.read(rel) for rel in self.all_files() if not rel.startswith(".local/")}
         result = connect.undo(home=self.home)
         self.assertEqual((result["id"], result["undone"]), ("lmstudio", "connect"))
-        self.assertFalse(os.path.exists(self.p(".codex/config.toml")))
-        self.assertFalse(os.path.exists(self.p(".codex/AGENTS.md")))
+        self.assertFalse(os.path.exists(self.p(".config/manual-tool/config.yaml")))
         after = {rel: self.read(rel) for rel in self.all_files()
                  if not rel.startswith(".local/") and rel != ".lmstudio/mcp.json"}
         before.pop(".lmstudio/mcp.json", None)
@@ -721,15 +881,17 @@ class ReviewFixesTest(ConnectTestCase):
         self.assertEqual(self._journal(), [])
 
     def test_do_refuses_manual_agents(self):
-        self.install("codex")
+        self._write_manual_addon("manual-a")
+        self.write(".config/manual-tool/config.yaml", "")
         ctx = connect._Ctx(self.home)
+        self.assertEqual(connect._spec("manual-a", ctx)["mode"], "manual")
         data = connect._Data(ctx)
         for kwargs in ({"add_entry": True}, {"remove_entry": True}, {"add_rule": True},
                        {"remove_rule": True}):
             with self.subTest(**kwargs):
                 with self.assertRaises(ConnectError):
-                    connect._do(connect._spec("codex"), ctx, data, **kwargs)
-        self.assertEqual(self.all_files(), [])
+                    connect._do(connect._spec("manual-a", ctx), ctx, data, **kwargs)
+        self.assertEqual(self.read(".config/manual-tool/config.yaml"), b"")
 
     # 4 -------------------------------------------------------------------
     def test_failed_backup_is_removed_again(self):
@@ -848,20 +1010,22 @@ class GuideTest(ConnectTestCase):
             self.assertIn('"ai-monitor"', g["steps"][0])
             if a["rule_path"]:
                 self.assertIn(a["rule_path"], g["steps"][0])
-            json.loads(g["config_snippet"])
+            if agent == "codex":
+                tomllib.loads(g["config_snippet"])
+            elif agent == "goose":
+                self.assertTrue(g["config_snippet"].startswith("extensions:\n  ai-monitor:\n"))
+            else:
+                json.loads(g["config_snippet"])
         self.assertIn("Gemini CLI", connect.guide("agy", home=self.home)["steps"][0])
 
     def test_manual_snippets(self):
         codex = connect.guide("codex", home=self.home)
         parsed = tomllib.loads(codex["config_snippet"])
         self.assertEqual(parsed["mcp_servers"]["ai-monitor"], {"command": CMD[0], "args": []})
-        self.assertGreaterEqual(len(codex["steps"]), 4)
-        self.assertIn(self.p(".codex/config.toml"), codex["steps"][0])
         goose = connect.guide("goose", home=self.home)
         self.assertTrue(goose["config_snippet"].startswith("extensions:\n  ai-monitor:\n"))
         self.assertIn(f"cmd: {json.dumps(CMD[0])}", goose["config_snippet"])
         self.assertIn("type: stdio", goose["config_snippet"])
-        self.assertIn(self.p(".config/goose/.goosehints"), " ".join(goose["steps"]))
         # A pasted Codex snippet + rule are detected as connected.
         self.install("codex")
         self.write(".codex/config.toml", codex["config_snippet"])
